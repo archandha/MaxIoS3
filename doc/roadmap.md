@@ -238,6 +238,17 @@ This removes every restriction above at once and makes the key namespace fully
 S3-faithful. It is a storage-format change and needs a migration path for
 existing data, so it is its own piece of work rather than a patch.
 
+### Replace chrono
+
+RUSTSEC-2026-0543 marks `chrono` as unmaintained. It is an informational
+advisory, not a vulnerability, and the CI audit ignores it explicitly rather
+than silently.
+
+Replacing it means touching every timestamp in the metadata layer, both SQL
+backends and the S3 date formats in responses, so it is its own piece of work.
+`jiff` and `time` are the suggested replacements. Worth doing before the crate
+turns into an actual advisory.
+
 ---
 
 ## Known limitations
