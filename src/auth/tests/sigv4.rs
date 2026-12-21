@@ -96,3 +96,57 @@ fn test_parse_query_missing_date() {
     query.remove("X-Amz-Date");
     assert!(SigV4Params::parse_query(&query).is_err());
 }
+
+// ── Malformed Credential must not panic ───────────────────────────────────────
+//
+// These inputs reached `cred_parts[1]` on a one-element vector and panicked the
+// worker task, so the client saw a dropped connection instead of a 403. They are
+// reachable without any credentials at all.
+
+#[test]
+fn test_parse_credential_without_slash_is_error_not_panic() {
+    let header = "AWS4-HMAC-SHA256 Credential=NOSLASH,SignedHeaders=host,Signature=deadbeef";
+    assert!(SigV4Params::parse(header).is_err());
+}
+
+#[test]
+fn test_parse_credential_empty_is_error_not_panic() {
+    let header = "AWS4-HMAC-SHA256 Credential=,SignedHeaders=host,Signature=deadbeef";
+    assert!(SigV4Params::parse(header).is_err());
+}
+
+#[test]
+fn test_parse_query_credential_without_slash_is_error_not_panic() {
+    let mut query = base_presign_query();
+    query.insert("X-Amz-Credential".into(), "NOSLASH".into());
+    assert!(SigV4Params::parse_query(&query).is_err());
+}
+
+#[test]
+fn test_parse_query_credential_empty_is_error_not_panic() {
+    let mut query = base_presign_query();
+    query
+        .insert("X-Amz-Credential".into(), String::new())
+        .unwrap();
+    assert!(SigV4Params::parse_query(&query).is_err());
+}
+
+#[test]
+fn test_parse_credential_with_slash_still_splits_correctly() {
+    let header = "AWS4-HMAC-SHA256 Credential=AKIA123/20260101/us-east-1/s3/aws4_request,\
+                  SignedHeaders=host,Signature=deadbeef";
+    let params = SigV4Params::parse(header).expect("well-formed header must parse");
+    assert_eq!(params.access_key, "AKIA123");
+    assert_eq!(
+        params.credential_scope,
+        "20260101/us-east-1/s3/aws4_request"
+    );
+}
+
+#[test]
+fn test_parse_rejects_non_sigv4_algorithm_without_slicing() {
+    // Shorter than the "AWS4-HMAC-SHA256 " prefix: a byte-index slice would
+    // have been out of range here.
+    assert!(SigV4Params::parse("AWS4").is_err());
+    assert!(SigV4Params::parse("").is_err());
+}
