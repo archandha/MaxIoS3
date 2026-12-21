@@ -150,3 +150,33 @@ fn test_parse_rejects_non_sigv4_algorithm_without_slicing() {
     assert!(SigV4Params::parse("AWS4").is_err());
     assert!(SigV4Params::parse("").is_err());
 }
+
+// ── Constant-time signature comparison ───────────────────────────────────────
+
+#[test]
+fn test_signatures_match_accepts_identical() {
+    assert!(super::signatures_match(b"abc123", b"abc123"));
+    assert!(super::signatures_match(b"", b""));
+}
+
+#[test]
+fn test_signatures_match_rejects_different_content() {
+    assert!(!super::signatures_match(b"abc123", b"abc124"));
+    // Differing in the very first byte must be rejected just as surely as
+    // differing in the last; the point of the helper is that it costs the same.
+    assert!(!super::signatures_match(b"Xbc123", b"abc123"));
+}
+
+#[test]
+fn test_signatures_match_rejects_different_lengths() {
+    assert!(!super::signatures_match(b"abc", b"abc123"));
+    assert!(!super::signatures_match(b"abc123", b"abc"));
+    assert!(!super::signatures_match(b"", b"a"));
+}
+
+#[test]
+fn test_signatures_match_rejects_prefix() {
+    // A correct prefix must not be accepted: this is exactly the case a
+    // timing attack walks towards.
+    assert!(!super::signatures_match(b"abc123def", b"abc123"));
+}
