@@ -23,6 +23,7 @@ pub async fn get_object(
     State(state): State<Arc<AppState>>,
     headers: axum::http::HeaderMap,
 ) -> Result<impl IntoResponse, S3Error> {
+    super::validate_names(&bucket, Some(&key))?;
     tracing::info!(bucket = %bucket, key = %key, query = ?all_query, "GET Object");
 
     if all_query.iter().any(|(k, _)| k == "uploadId") {
@@ -461,6 +462,7 @@ pub async fn delete_object(
     State(state): State<Arc<AppState>>,
     headers: axum::http::HeaderMap,
 ) -> Result<impl IntoResponse, S3Error> {
+    super::validate_names(&bucket, Some(&key))?;
     // x-minio-force-delete: delete all objects matching key as prefix
     let force_delete = headers
         .get("x-minio-force-delete")

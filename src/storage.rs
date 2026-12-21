@@ -18,6 +18,68 @@ pub(crate) fn is_real_sha256(s: &str) -> bool {
     s.len() == 64 && s.chars().all(|c| c.is_ascii_hexdigit())
 }
 
+/// Rejects a bucket name that cannot be used as a single directory name.
+///
+/// S3 bucket names are already far more restrictive than this; the point here
+/// is only that the name must not reach outside the storage root.
+pub fn validate_bucket_name(name: &str) -> Result<()> {
+    if name.is_empty() || name.len() > 63 {
+        return Err(anyhow!("Invalid bucket name: must be 1-63 characters"));
+    }
+    if name == "." || name == ".." {
+        return Err(anyhow!(
+            "Invalid bucket name: '{}' is a path component",
+            name
+        ));
+    }
+    if name.contains('/') || name.contains('\\') || name.contains('\0') {
+        return Err(anyhow!(
+            "Invalid bucket name: must not contain a path separator or NUL"
+        ));
+    }
+    Ok(())
+}
+
+/// Rejects an object key that would escape the bucket directory.
+///
+/// In S3 a key is an opaque string, so `a/../b` is a perfectly legal *name*.
+/// This backend stores keys as filesystem paths, though, where the same string
+/// is a traversal. Rather than silently rewriting the caller's key we refuse
+/// it, which is what MinIO does as well.
+///
+/// Three distinct escapes are blocked:
+///   - an absolute key, because `PathBuf::push("/etc/passwd")` discards the
+///     prefix built so far and yields `/etc/passwd` outright,
+///   - any `..` component, which walks upwards,
+///   - a backslash, which is a separator on Windows and would make the check
+///     platform-dependent.
+pub fn validate_object_key(key: &str) -> Result<()> {
+    if key.is_empty() {
+        return Err(anyhow!("Invalid object key: must not be empty"));
+    }
+    if key.len() > 1024 {
+        return Err(anyhow!("Invalid object key: must be at most 1024 bytes"));
+    }
+    if key.contains('\0') {
+        return Err(anyhow!("Invalid object key: must not contain NUL"));
+    }
+    if key.starts_with('/') {
+        return Err(anyhow!("Invalid object key: must not be absolute"));
+    }
+    if key.contains('\\') {
+        return Err(anyhow!("Invalid object key: must not contain a backslash"));
+    }
+    if key
+        .split('/')
+        .any(|component| component == ".." || component == ".")
+    {
+        return Err(anyhow!(
+            "Invalid object key: must not contain a '.' or '..' path component"
+        ));
+    }
+    Ok(())
+}
+
 /// The StorageEngine trait defines how data is physically stored.
 #[async_trait]
 pub trait StorageEngine: Send + Sync {
@@ -112,7 +174,16 @@ impl FileSystemStorage {
         Self { root, temp }
     }
 
-    fn get_path(&self, bucket: &str, key: &str) -> std::path::PathBuf {
+    /// Maps a bucket and key onto a path below the storage root.
+    ///
+    /// Returns an error rather than a path for any name that would escape the
+    /// root. Every filesystem operation in this engine goes through here, so
+    /// this is the single place that has to hold: a handler that forgets to
+    /// validate cannot reach the filesystem around it.
+    fn get_path(&self, bucket: &str, key: &str) -> Result<std::path::PathBuf> {
+        validate_bucket_name(bucket)?;
+        validate_object_key(key)?;
+
         let mut path = self.root.join(bucket);
         if key.ends_with('/') {
             // If the key ends with a slash, it's a directory marker in S3.
@@ -122,19 +193,21 @@ impl FileSystemStorage {
         } else {
             path.push(key);
         }
-        path
+        Ok(path)
     }
 }
 
 #[async_trait]
 impl StorageEngine for FileSystemStorage {
     async fn create_bucket(&self, name: &str) -> Result<()> {
+        validate_bucket_name(name)?;
         let bucket_path = self.root.join(name);
         tokio::fs::create_dir_all(bucket_path).await?;
         Ok(())
     }
 
     async fn delete_bucket(&self, name: &str) -> Result<()> {
+        validate_bucket_name(name)?;
         let bucket_path = self.root.join(name);
         if bucket_path.exists() {
             tokio::fs::remove_dir_all(bucket_path).await?;
@@ -149,7 +222,7 @@ impl StorageEngine for FileSystemStorage {
         body: Body,
         expected_checksum: &str,
     ) -> Result<(u64, String)> {
-        let file_path = self.get_path(bucket, key);
+        let file_path = self.get_path(bucket, key)?;
 
         if let Some(parent) = file_path.parent() {
             tokio::fs::create_dir_all(parent).await?;
@@ -186,19 +259,19 @@ impl StorageEngine for FileSystemStorage {
     }
 
     async fn get(&self, bucket: &str, key: &str) -> Result<Body> {
-        let file_path = self.get_path(bucket, key);
+        let file_path = self.get_path(bucket, key)?;
         let file = tokio::fs::File::open(file_path).await?;
         let stream = ReaderStream::new(file);
         Ok(Body::from_stream(stream))
     }
 
     async fn exists(&self, bucket: &str, key: &str) -> Result<bool> {
-        let file_path = self.get_path(bucket, key);
+        let file_path = self.get_path(bucket, key)?;
         Ok(tokio::fs::metadata(file_path).await.is_ok())
     }
 
     async fn delete(&self, bucket: &str, key: &str) -> Result<()> {
-        let file_path = self.get_path(bucket, key);
+        let file_path = self.get_path(bucket, key)?;
         if file_path.exists() {
             tokio::fs::remove_file(file_path).await?;
         }
@@ -254,7 +327,7 @@ impl StorageEngine for FileSystemStorage {
         key: &str,
         part_numbers: Vec<u32>,
     ) -> Result<u64> {
-        let file_path = self.get_path(bucket, key);
+        let file_path = self.get_path(bucket, key)?;
 
         // Ensure parent directory exists
         if let Some(parent) = file_path.parent() {
@@ -288,8 +361,8 @@ impl StorageEngine for FileSystemStorage {
         dst_bucket: &str,
         dst_key: &str,
     ) -> Result<()> {
-        let src_path = self.get_path(src_bucket, src_key);
-        let dst_path = self.get_path(dst_bucket, dst_key);
+        let src_path = self.get_path(src_bucket, src_key)?;
+        let dst_path = self.get_path(dst_bucket, dst_key)?;
 
         if let Some(parent) = dst_path.parent() {
             tokio::fs::create_dir_all(parent).await?;
@@ -306,7 +379,7 @@ impl StorageEngine for FileSystemStorage {
         data: bytes::Bytes,
         expected_checksum: &str,
     ) -> Result<(u64, String)> {
-        let file_path = self.get_path(bucket, key);
+        let file_path = self.get_path(bucket, key)?;
         if let Some(parent) = file_path.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
@@ -332,7 +405,7 @@ impl StorageEngine for FileSystemStorage {
         upload_id: &str,
         part_number: u32,
     ) -> Result<(u64, String)> {
-        let src_path = self.get_path(src_bucket, src_key);
+        let src_path = self.get_path(src_bucket, src_key)?;
         let upload_path = self.temp.join(upload_id);
         tokio::fs::create_dir_all(&upload_path).await?;
         let part_path = upload_path.join(part_number.to_string());
@@ -411,6 +484,143 @@ mod tests {
         let mut hash = "a".repeat(63);
         hash.push('g'); // 'g' is not a hex digit
         assert!(!is_real_sha256(&hash));
+    }
+
+    // ── Path traversal ────────────────────────────────────────────────────────
+
+    #[test]
+    fn test_key_with_parent_component_is_rejected() {
+        assert!(validate_object_key("../escaped.txt").is_err());
+        assert!(validate_object_key("a/../../escaped.txt").is_err());
+        assert!(validate_object_key("a/b/..").is_err());
+        assert!(validate_object_key("..").is_err());
+    }
+
+    #[test]
+    fn test_absolute_key_is_rejected() {
+        // PathBuf::push with an absolute path discards everything before it,
+        // so this would otherwise resolve to /etc/passwd exactly.
+        assert!(validate_object_key("/etc/passwd").is_err());
+        assert!(validate_object_key("/").is_err());
+    }
+
+    #[test]
+    fn test_key_with_current_dir_component_is_rejected() {
+        assert!(validate_object_key("./x").is_err());
+        assert!(validate_object_key("a/./b").is_err());
+    }
+
+    #[test]
+    fn test_key_with_backslash_is_rejected() {
+        assert!(validate_object_key("a\\..\\b").is_err());
+    }
+
+    #[test]
+    fn test_key_with_nul_is_rejected() {
+        assert!(validate_object_key("a\0b").is_err());
+    }
+
+    #[test]
+    fn test_ordinary_keys_are_accepted() {
+        // Dots are fine as long as they are not a whole path component.
+        assert!(validate_object_key("file.txt").is_ok());
+        assert!(validate_object_key("dir/sub/file.tar.gz").is_ok());
+        assert!(validate_object_key("..hidden").is_ok());
+        assert!(validate_object_key("a..b/c").is_ok());
+        assert!(validate_object_key("prefix/").is_ok());
+        assert!(validate_object_key("ümlaut übergreifend").is_ok());
+    }
+
+    #[test]
+    fn test_bucket_name_traversal_is_rejected() {
+        assert!(validate_bucket_name("..").is_err());
+        assert!(validate_bucket_name(".").is_err());
+        assert!(validate_bucket_name("a/b").is_err());
+        assert!(validate_bucket_name("").is_err());
+        assert!(validate_bucket_name("ok-bucket").is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_put_bytes_cannot_escape_storage_root() {
+        let (storage, dir) = make_storage();
+        storage.create_bucket("bkt").await.unwrap();
+
+        let data = bytes::Bytes::from("PWNED");
+        let result = storage
+            .put_bytes("bkt", "../../escaped.txt", data, "UNSIGNED-PAYLOAD")
+            .await;
+
+        assert!(result.is_err(), "traversal key must be refused");
+        // Nothing may have been written outside the root, at any depth.
+        let parent = dir.path().parent().unwrap();
+        assert!(!parent.join("escaped.txt").exists());
+        assert!(!dir.path().join("escaped.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn test_put_stream_cannot_escape_storage_root() {
+        let (storage, dir) = make_storage();
+        storage.create_bucket("bkt").await.unwrap();
+
+        let result = storage
+            .put(
+                "bkt",
+                "a/../../escaped.txt",
+                Body::from("PWNED"),
+                "UNSIGNED-PAYLOAD",
+            )
+            .await;
+
+        assert!(result.is_err(), "traversal key must be refused");
+        assert!(!dir.path().parent().unwrap().join("escaped.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn test_absolute_key_cannot_replace_the_path() {
+        let (storage, _dir) = make_storage();
+        storage.create_bucket("bkt").await.unwrap();
+
+        let data = bytes::Bytes::from("PWNED");
+        assert!(storage
+            .put_bytes(
+                "bkt",
+                "/tmp/maxios3-should-not-exist",
+                data,
+                "UNSIGNED-PAYLOAD"
+            )
+            .await
+            .is_err());
+        assert!(!std::path::Path::new("/tmp/maxios3-should-not-exist").exists());
+    }
+
+    #[tokio::test]
+    async fn test_get_and_delete_reject_traversal_keys() {
+        let (storage, _dir) = make_storage();
+        storage.create_bucket("bkt").await.unwrap();
+
+        assert!(storage.get("bkt", "../../../etc/passwd").await.is_err());
+        assert!(storage.delete("bkt", "../../../etc/passwd").await.is_err());
+        assert!(storage.exists("bkt", "../../../etc/passwd").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_copy_rejects_traversal_in_either_side() {
+        let (storage, _dir) = make_storage();
+        storage.create_bucket("bkt").await.unwrap();
+        let data = bytes::Bytes::from("x");
+        storage
+            .put_bytes("bkt", "src.txt", data, "UNSIGNED-PAYLOAD")
+            .await
+            .unwrap();
+
+        assert!(storage
+            .copy("bkt", "src.txt", "bkt", "../out.txt")
+            .await
+            .is_err());
+        assert!(storage
+            .copy("bkt", "../../etc/passwd", "bkt", "out.txt")
+            .await
+            .is_err());
     }
 
     // ── FileSystemStorage ─────────────────────────────────────────────────────
