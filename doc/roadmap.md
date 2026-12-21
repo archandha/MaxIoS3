@@ -266,6 +266,23 @@ Real S3 treats keys as opaque strings and accepts all of these. In practice no
 common client produces them. The restriction disappears once the storage layout
 is hash-based, as described above.
 
+### Bucket ownership is coarse
+
+The bucket owner is recorded as the access key that issued `CreateBucket`, and
+is what exempts the owner from a bucket policy that does not mention them. Two
+consequences:
+
+- Ownership cannot be transferred, and there is no API to read or change it.
+  Correcting it means an `UPDATE` against the metadata database.
+- A bucket created before ownership was recorded has no owner. The migration
+  deliberately does not invent one: guessing would hand someone an exemption
+  they were never granted. Until such a bucket is given an owner by hand, a
+  policy on it must allow every access explicitly, including the creator's.
+
+The `Owner` element in `ListBuckets` and `ListObjects` responses is still the
+hardcoded `admin` and does not reflect the recorded owner. Objects have no owner
+of their own at all; the bucket's owner is the only ownership the server tracks.
+
 ---
 
 ## Non-Goals

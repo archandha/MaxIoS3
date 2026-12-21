@@ -30,11 +30,19 @@ impl PostgresMetadata {
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS buckets (
                 name TEXT PRIMARY KEY,
+                owner TEXT,
                 created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
             )",
         )
         .execute(&pool)
         .await?;
+
+        // Databases created before ownership was recorded have no owner column.
+        // CREATE TABLE IF NOT EXISTS leaves an existing table untouched, so the
+        // column has to be added separately or every read of it would fail.
+        sqlx::query("ALTER TABLE buckets ADD COLUMN IF NOT EXISTS owner TEXT")
+            .execute(&pool)
+            .await?;
 
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS objects (
@@ -147,9 +155,10 @@ impl PostgresMetadata {
 
 #[async_trait]
 impl BucketMetadataEngine for PostgresMetadata {
-    async fn create_bucket(&self, name: &str) -> Result<()> {
-        sqlx::query("INSERT INTO buckets (name) VALUES ($1) ON CONFLICT DO NOTHING")
+    async fn create_bucket(&self, name: &str, owner: &str) -> Result<()> {
+        sqlx::query("INSERT INTO buckets (name, owner) VALUES ($1, $2) ON CONFLICT DO NOTHING")
             .bind(name)
+            .bind(owner)
             .execute(&self.pool)
             .await?;
         Ok(())
@@ -172,18 +181,27 @@ impl BucketMetadataEngine for PostgresMetadata {
     }
 
     async fn list_buckets(&self) -> Result<Vec<S3BucketMetadata>> {
-        let rows = sqlx::query("SELECT name, created_at FROM buckets")
+        let rows = sqlx::query("SELECT name, owner, created_at FROM buckets")
             .fetch_all(&self.pool)
             .await?;
         rows.into_iter()
             .map(|r| {
                 Ok(S3BucketMetadata {
                     name: r.try_get("name")?,
+                    owner: r.try_get("owner")?,
                     created_at: r.try_get("created_at")?,
                 })
             })
             .collect::<Result<Vec<_>, sqlx::Error>>()
             .map_err(Into::into)
+    }
+
+    async fn get_bucket_owner(&self, bucket: &str) -> Result<Option<String>> {
+        let row = sqlx::query("SELECT owner FROM buckets WHERE name = $1")
+            .bind(bucket)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row.and_then(|r| r.get::<Option<String>, _>("owner")))
     }
 
     async fn bucket_exists(&self, name: &str) -> Result<bool> {
