@@ -31,6 +31,26 @@ pub fn validate_names(bucket: &str, key: Option<&str>) -> Result<(), S3Error> {
     Ok(())
 }
 
+/// Escapes text for interpolation into an XML element.
+///
+/// Most responses go through quick_xml, which escapes on its own. A handful are
+/// assembled by hand with format!, and those carry values the client chose:
+/// object tags above all, which are arbitrary user strings. Without escaping, a
+/// tag value containing `<` produces a response that is not well-formed XML, so
+/// the client fails to parse a reply to a request that in fact succeeded — and
+/// a value crafted with closing and opening tags can forge elements the server
+/// never wrote.
+///
+/// `&` has to be replaced first, or it would corrupt the entities introduced by
+/// the replacements after it.
+pub fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
 pub mod admin;
 pub mod bucket;
 pub mod multipart;
@@ -436,4 +456,48 @@ pub async fn validate_policy(
         // For simplicity, we'll just enforce Deny for now if explicitly denied.
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // ── xml_escape ────────────────────────────────────────────────────────────
+
+    #[test]
+    fn test_xml_escape_handles_each_metacharacter() {
+        assert_eq!(xml_escape("<"), "&lt;");
+        assert_eq!(xml_escape(">"), "&gt;");
+        assert_eq!(xml_escape("&"), "&amp;");
+        assert_eq!(xml_escape("\""), "&quot;");
+        assert_eq!(xml_escape("'"), "&apos;");
+    }
+
+    #[test]
+    fn test_xml_escape_does_not_double_escape_its_own_output() {
+        // `&` must be replaced first. Were it replaced last, the ampersands
+        // introduced by the earlier replacements would be escaped again and
+        // "<" would come out as "&amp;lt;".
+        assert_eq!(xml_escape("<a>"), "&lt;a&gt;");
+        assert_eq!(xml_escape("&amp;"), "&amp;amp;");
+    }
+
+    #[test]
+    fn test_xml_escape_leaves_ordinary_text_alone() {
+        assert_eq!(xml_escape("plain value"), "plain value");
+        assert_eq!(xml_escape("STANDARD"), "STANDARD");
+        assert_eq!(xml_escape("ümlaut"), "ümlaut");
+        assert_eq!(xml_escape(""), "");
+    }
+
+    #[test]
+    fn test_xml_escape_neutralises_a_forged_element() {
+        // The case that matters: a tag value that tries to close its element
+        // and open others must not survive as markup.
+        let hostile = "x</Value></Tag><Tag><Key>injected</Key><Value>y";
+        let escaped = xml_escape(hostile);
+        assert!(!escaped.contains('<'), "escaped output still contains '<'");
+        assert!(!escaped.contains('>'), "escaped output still contains '>'");
+        assert!(escaped.contains("&lt;/Value&gt;"));
+    }
 }

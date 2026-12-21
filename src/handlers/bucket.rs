@@ -578,12 +578,7 @@ pub async fn list_objects(
     }
 
     // XML-escape a string value
-    fn xml_escape(s: &str) -> String {
-        s.replace('&', "&amp;")
-            .replace('<', "&lt;")
-            .replace('>', "&gt;")
-            .replace('"', "&quot;")
-    }
+    use super::xml_escape;
 
     let common_prefixes_encoded: Vec<CommonPrefixEntry> = common_prefixes
         .into_iter()

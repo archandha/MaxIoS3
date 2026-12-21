@@ -78,7 +78,10 @@ pub async fn get_object(
             .iter()
             .any(|a| a.eq_ignore_ascii_case("ETag"))
         {
-            format!("<ETag>{}</ETag>", meta.checksum.trim_matches('"'))
+            format!(
+                "<ETag>{}</ETag>",
+                super::xml_escape(meta.checksum.trim_matches('"'))
+            )
         } else {
             String::new()
         };
@@ -98,7 +101,7 @@ pub async fn get_object(
         {
             format!(
                 "<StorageClass>{}</StorageClass>",
-                meta.storage_class.as_deref().unwrap_or("STANDARD")
+                super::xml_escape(meta.storage_class.as_deref().unwrap_or("STANDARD"))
             )
         } else {
             String::new()
@@ -113,16 +116,28 @@ pub async fn get_object(
                 if let Ok(mmap) = serde_json::from_str::<HashMap<String, String>>(mj) {
                     let mut parts = String::new();
                     if let Some(v) = mmap.get("x-amz-checksum-crc32") {
-                        parts.push_str(&format!("<ChecksumCRC32>{}</ChecksumCRC32>", v));
+                        parts.push_str(&format!(
+                            "<ChecksumCRC32>{}</ChecksumCRC32>",
+                            super::xml_escape(v)
+                        ));
                     }
                     if let Some(v) = mmap.get("x-amz-checksum-crc32c") {
-                        parts.push_str(&format!("<ChecksumCRC32C>{}</ChecksumCRC32C>", v));
+                        parts.push_str(&format!(
+                            "<ChecksumCRC32C>{}</ChecksumCRC32C>",
+                            super::xml_escape(v)
+                        ));
                     }
                     if let Some(v) = mmap.get("x-amz-checksum-sha1") {
-                        parts.push_str(&format!("<ChecksumSHA1>{}</ChecksumSHA1>", v));
+                        parts.push_str(&format!(
+                            "<ChecksumSHA1>{}</ChecksumSHA1>",
+                            super::xml_escape(v)
+                        ));
                     }
                     if let Some(v) = mmap.get("x-amz-checksum-sha256") {
-                        parts.push_str(&format!("<ChecksumSHA256>{}</ChecksumSHA256>", v));
+                        parts.push_str(&format!(
+                            "<ChecksumSHA256>{}</ChecksumSHA256>",
+                            super::xml_escape(v)
+                        ));
                     }
                     if !parts.is_empty() {
                         format!("<Checksum>{}</Checksum>", parts)
@@ -229,7 +244,11 @@ pub async fn get_object(
                         let tag_entries: String = tags
                             .iter()
                             .map(|(k, v)| {
-                                format!("<Tag><Key>{}</Key><Value>{}</Value></Tag>", k, v)
+                                format!(
+                                    "<Tag><Key>{}</Key><Value>{}</Value></Tag>",
+                                    super::xml_escape(k),
+                                    super::xml_escape(v)
+                                )
                             })
                             .collect();
                         format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Tagging><TagSet>{}</TagSet></Tagging>", tag_entries)
