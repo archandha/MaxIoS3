@@ -102,6 +102,23 @@ pub trait StorageEngine: Send + Sync {
     /// Returns a stream to read the object efficiently (Streaming).
     async fn get(&self, bucket: &str, key: &str) -> Result<Body>;
 
+    /// Streams a byte range of an object, inclusive of both bounds.
+    ///
+    /// Returns the body together with the exact number of bytes it will yield,
+    /// so the caller can set Content-Length without reading the object first.
+    /// The range is clamped to the object; `start` beyond the end is an error,
+    /// which the caller turns into 416.
+    async fn get_range(
+        &self,
+        bucket: &str,
+        key: &str,
+        start: u64,
+        end_inclusive: u64,
+    ) -> Result<(Body, u64)>;
+
+    /// The object's size on disk, without reading it.
+    async fn size(&self, bucket: &str, key: &str) -> Result<u64>;
+
     /// Checks if an object exists.
     async fn exists(&self, bucket: &str, key: &str) -> Result<bool>;
 
@@ -263,6 +280,42 @@ impl StorageEngine for FileSystemStorage {
         let file = tokio::fs::File::open(file_path).await?;
         let stream = ReaderStream::new(file);
         Ok(Body::from_stream(stream))
+    }
+
+    async fn get_range(
+        &self,
+        bucket: &str,
+        key: &str,
+        start: u64,
+        end_inclusive: u64,
+    ) -> Result<(Body, u64)> {
+        use tokio::io::{AsyncReadExt, AsyncSeekExt};
+
+        let file_path = self.get_path(bucket, key)?;
+        let mut file = tokio::fs::File::open(&file_path).await?;
+        let total = file.metadata().await?.len();
+
+        if start >= total {
+            return Err(anyhow!(
+                "Range start {} is at or past the end of a {} byte object",
+                start,
+                total
+            ));
+        }
+
+        // Clamp the upper bound: a client may ask for more than exists, which
+        // S3 answers with what there is rather than an error.
+        let end = end_inclusive.min(total.saturating_sub(1));
+        let length = end - start + 1;
+
+        file.seek(std::io::SeekFrom::Start(start)).await?;
+        let stream = ReaderStream::new(file.take(length));
+        Ok((Body::from_stream(stream), length))
+    }
+
+    async fn size(&self, bucket: &str, key: &str) -> Result<u64> {
+        let file_path = self.get_path(bucket, key)?;
+        Ok(tokio::fs::metadata(file_path).await?.len())
     }
 
     async fn exists(&self, bucket: &str, key: &str) -> Result<bool> {
@@ -484,6 +537,104 @@ mod tests {
         let mut hash = "a".repeat(63);
         hash.push('g'); // 'g' is not a hex digit
         assert!(!is_real_sha256(&hash));
+    }
+
+    // ── Range reads ───────────────────────────────────────────────────────────
+
+    async fn seeded(storage: &FileSystemStorage, body: &str) {
+        storage.create_bucket("bkt").await.unwrap();
+        storage
+            .put_bytes(
+                "bkt",
+                "obj",
+                bytes::Bytes::from(body.to_owned()),
+                "UNSIGNED-PAYLOAD",
+            )
+            .await
+            .unwrap();
+    }
+
+    async fn read_body(body: Body) -> Vec<u8> {
+        axum::body::to_bytes(body, usize::MAX)
+            .await
+            .unwrap()
+            .to_vec()
+    }
+
+    #[tokio::test]
+    async fn test_get_range_returns_the_requested_slice() {
+        let (storage, _dir) = make_storage();
+        seeded(&storage, "0123456789").await;
+
+        let (body, len) = storage.get_range("bkt", "obj", 2, 5).await.unwrap();
+        assert_eq!(len, 4);
+        assert_eq!(read_body(body).await, b"2345");
+    }
+
+    #[tokio::test]
+    async fn test_get_range_first_and_last_byte() {
+        let (storage, _dir) = make_storage();
+        seeded(&storage, "0123456789").await;
+
+        let (body, len) = storage.get_range("bkt", "obj", 0, 0).await.unwrap();
+        assert_eq!(len, 1);
+        assert_eq!(read_body(body).await, b"0");
+
+        let (body, len) = storage.get_range("bkt", "obj", 9, 9).await.unwrap();
+        assert_eq!(len, 1);
+        assert_eq!(read_body(body).await, b"9");
+    }
+
+    #[tokio::test]
+    async fn test_get_range_end_past_eof_is_clamped() {
+        // S3 serves what exists rather than failing, so asking for more than
+        // the object holds must return the tail, with the honest length.
+        let (storage, _dir) = make_storage();
+        seeded(&storage, "0123456789").await;
+
+        let (body, len) = storage.get_range("bkt", "obj", 7, 999).await.unwrap();
+        assert_eq!(len, 3);
+        assert_eq!(read_body(body).await, b"789");
+    }
+
+    #[tokio::test]
+    async fn test_get_range_whole_object() {
+        let (storage, _dir) = make_storage();
+        seeded(&storage, "0123456789").await;
+
+        let (body, len) = storage.get_range("bkt", "obj", 0, 9).await.unwrap();
+        assert_eq!(len, 10);
+        assert_eq!(read_body(body).await, b"0123456789");
+    }
+
+    #[tokio::test]
+    async fn test_get_range_start_past_eof_is_error_not_panic() {
+        // The handler turns this into 416. Previously the handler clamped only
+        // the upper bound and then sliced start..=end, which panicked on the
+        // reversed range.
+        let (storage, _dir) = make_storage();
+        seeded(&storage, "0123456789").await;
+
+        assert!(storage.get_range("bkt", "obj", 10, 20).await.is_err());
+        assert!(storage.get_range("bkt", "obj", 999, 1999).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_get_range_rejects_traversal_key() {
+        let (storage, _dir) = make_storage();
+        seeded(&storage, "0123456789").await;
+        assert!(storage
+            .get_range("bkt", "../../etc/passwd", 0, 1)
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn test_size_reports_byte_length() {
+        let (storage, _dir) = make_storage();
+        seeded(&storage, "0123456789").await;
+        assert_eq!(storage.size("bkt", "obj").await.unwrap(), 10);
+        assert!(storage.size("bkt", "missing").await.is_err());
     }
 
     // ── Path traversal ────────────────────────────────────────────────────────
