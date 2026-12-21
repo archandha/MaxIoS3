@@ -1,9 +1,9 @@
-/// Authentication and request signing for the MaxIOs3 server.
-/// This file implements the AWS Signature Version 4 (SigV4) validation logic.
-/// It includes parsing of authorization headers and query parameters,
-/// as well as the construction of canonical requests and string-to-sign components.
+//! Authentication and request signing for the MaxIOs3 server.
+//! This file implements the AWS Signature Version 4 (SigV4) validation logic.
+//! It includes parsing of authorization headers and query parameters,
+//! as well as the construction of canonical requests and string-to-sign components.
 
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, Mac, KeyInit};
 use sha2::{Digest, Sha256};
 use anyhow::{Result, anyhow};
 use std::collections::HashMap;
@@ -108,12 +108,19 @@ impl SigV4Params {
 
 pub struct SignatureValidator;
 
+impl Default for SignatureValidator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl SignatureValidator {
     pub fn new() -> Self {
         Self
     }
 
     /// Validates the request signature
+    #[allow(clippy::too_many_arguments)] // Axum/SigV4 signature inputs
     pub fn validate(
         &self,
         method: &str,

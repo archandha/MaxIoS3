@@ -4,7 +4,9 @@
 *.log
 .env*
 !.env.example
-Cargo.lock
+# Cargo.lock is intentionally committed: maxios3 ships a binary, so the
+# lock file is what makes a build reproducible (and `cargo build --locked`
+# in CI depends on it). Only libraries leave it out.
 Cargo.lock.backup
 .idea
 .vscode

@@ -1,7 +1,7 @@
-/// Physical storage abstraction for the MaxIOs3 server.
-/// This file defines the `StorageEngine` trait and its `FileSystemStorage` implementation.
-/// It handles the actual reading and writing of object data to the local filesystem,
-/// including support for multipart uploads and checksum verification.
+//! Physical storage abstraction for the MaxIOs3 server.
+//! This file defines the `StorageEngine` trait and its `FileSystemStorage` implementation.
+//! It handles the actual reading and writing of object data to the local filesystem,
+//! including support for multipart uploads and checksum verification.
 
 use async_trait::async_trait;
 use futures::StreamExt;

@@ -1,7 +1,7 @@
-/// Request handlers for S3 object-level operations.
-/// This file contains Axum handlers for retrieving (GET) and deleting (DELETE) individual objects.
-/// It ensures that requests are authenticated and authorized via bucket policies
-/// before interacting with the underlying storage and metadata engines.
+//! Request handlers for S3 object-level operations.
+//! This file contains Axum handlers for retrieving (GET) and deleting (DELETE) individual objects.
+//! It ensures that requests are authenticated and authorized via bucket policies
+//! before interacting with the underlying storage and metadata engines.
 
 use std::sync::Arc;
 use std::str::FromStr;
@@ -179,13 +179,13 @@ pub async fn get_object(
         .and_then(|s| s.strip_prefix("bytes="));
     let (range_start, range_end) = if let Some(range_str) = range_header {
         let parts: Vec<&str> = range_str.splitn(2, '-').collect();
-        if parts.get(0).map(|s| s.is_empty()).unwrap_or(false) {
+        if parts.first().map(|s| s.is_empty()).unwrap_or(false) {
             // Suffix range: bytes=-N means last N bytes
             let suffix_len: u64 = parts.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
             let start = total_size.saturating_sub(suffix_len);
             (Some(start), Some(total_size.saturating_sub(1)))
         } else {
-            let start: u64 = parts.get(0).and_then(|s| s.parse().ok()).unwrap_or(0);
+            let start: u64 = parts.first().and_then(|s| s.parse().ok()).unwrap_or(0);
             let end: u64 = parts.get(1).and_then(|s| if s.is_empty() { None } else { s.parse().ok() })
                 .unwrap_or(total_size.saturating_sub(1));
             (Some(start), Some(end))
@@ -199,7 +199,7 @@ pub async fn get_object(
     // Get full body then slice for range requests
     let body_bytes = {
         use http_body_util::BodyExt;
-        let full_body = state.storage.get(&bucket, &key).await.map_err(|e| S3Error::internal(e))?;
+        let full_body = state.storage.get(&bucket, &key).await.map_err(S3Error::internal)?;
         full_body.collect().await.map_err(|e| S3Error::internal(anyhow::anyhow!("{}", e)))?.to_bytes()
     };
 

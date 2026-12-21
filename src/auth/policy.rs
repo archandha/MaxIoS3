@@ -1,7 +1,7 @@
-/// Bucket policy evaluation for the MaxIOs3 server.
-/// This file implements the logic for parsing and evaluating S3-compatible JSON bucket policies.
-/// It supports matching principals, actions, and resources with wildcard support.
-/// The `PolicyEvaluator` determines if a request should be allowed or denied based on the defined policies.
+//! Bucket policy evaluation for the MaxIOs3 server.
+//! This file implements the logic for parsing and evaluating S3-compatible JSON bucket policies.
+//! It supports matching principals, actions, and resources with wildcard support.
+//! The `PolicyEvaluator` determines if a request should be allowed or denied based on the defined policies.
 
 use serde_json::Value;
 use crate::metadata::bucket::BucketPolicy;
@@ -84,8 +84,7 @@ impl PolicyEvaluator {
             return true;
         }
         // Simple wildcard match: handle "*" at the end
-        if pattern.ends_with('*') {
-            let prefix = &pattern[..pattern.len() - 1];
+        if let Some(prefix) = pattern.strip_suffix('*') {
             return text.starts_with(prefix);
         }
         pattern == text

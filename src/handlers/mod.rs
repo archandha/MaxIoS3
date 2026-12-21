@@ -1,25 +1,10 @@
-/// Shared utilities and module definitions for S3 request handlers.
-/// This file provides common functions for validating authentication and bucket policies.
-/// It acts as a central point for coordinating access control before specific handlers are executed.
+//! Shared utilities and module definitions for S3 request handlers.
+//! This file provides common functions for validating authentication and bucket policies.
+//! It acts as a central point for coordinating access control before specific handlers are executed.
 
 use std::collections::HashMap;
 use axum::http::StatusCode;
 use crate::{AppState, SigV4Params, S3Error, S3ErrorCode, S3User};
-
-/// URL percent-encode a string (spaces become %20, other special chars become %XX).
-/// Matches the encoding used by minio-go SigV2 canonical resource construction
-/// (url.Values.Encode() with '+' replaced by '%20').
-fn query_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' |
-            b'-' | b'_' | b'.' | b'~' => out.push(b as char),
-            _ => out.push_str(&format!("%{:02X}", b)),
-        }
-    }
-    out
-}
 
 pub mod admin;
 pub mod bucket;
@@ -88,7 +73,7 @@ pub async fn validate_auth(
     tracing::debug!(method = %method, uri = %uri, payload_hash = %auth_payload_hash, "Validating Auth");
 
     let is_valid = state.auth.validate(method, uri, query, &header_map, &params, auth_payload_hash, &user.secret_key)
-        .map_err(|e| S3Error::internal(e))?;
+        .map_err(S3Error::internal)?;
 
     if !is_valid {
         return Err(S3Error::new(S3ErrorCode::SignatureDoesNotMatch, "Signature mismatch or expired", StatusCode::FORBIDDEN));
@@ -146,7 +131,7 @@ async fn validate_auth_sigv2_header(
     };
 
     let is_valid = state.auth.validate_sigv2_header(method, &canonical_resource, &header_map, signature, &user.secret_key)
-        .map_err(|e| S3Error::internal(e))?;
+        .map_err(S3Error::internal)?;
 
     if !is_valid {
         return Err(S3Error::new(S3ErrorCode::SignatureDoesNotMatch, "SigV2 signature mismatch", StatusCode::FORBIDDEN));
@@ -211,7 +196,7 @@ async fn validate_auth_sigv2(
     };
 
     let is_valid = state.auth.validate_sigv2_presigned(method, &canonical_resource, expires, signature, &user.secret_key)
-        .map_err(|e| S3Error::internal(e))?;
+        .map_err(S3Error::internal)?;
 
     if !is_valid {
         return Err(S3Error::new(S3ErrorCode::SignatureDoesNotMatch, "SigV2 signature mismatch or expired", StatusCode::FORBIDDEN));

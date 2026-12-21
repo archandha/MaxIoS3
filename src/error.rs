@@ -1,7 +1,7 @@
-/// Error handling for the MaxIOs3 server.
-/// This file defines the `S3Error` and `S3ErrorCode` enums for S3-compatible error responses.
-/// It implements `IntoResponse` for `S3Error`, allowing it to be returned directly from Axum handlers.
-/// Errors are serialized into the XML format expected by S3 clients.
+//! Error handling for the MaxIOs3 server.
+//! This file defines the `S3Error` and `S3ErrorCode` enums for S3-compatible error responses.
+//! It implements `IntoResponse` for `S3Error`, allowing it to be returned directly from Axum handlers.
+//! Errors are serialized into the XML format expected by S3 clients.
 
 use axum::{
     http::{header, StatusCode},

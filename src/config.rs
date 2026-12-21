@@ -1,6 +1,6 @@
-/// Configuration management for the MaxIOs3 server.
-/// This file defines the `Config` struct and its methods for loading settings from environment variables.
-/// It supports loading from a `.env` file and provides sensible defaults for all configuration options.
+//! Configuration management for the MaxIOs3 server.
+//! This file defines the `Config` struct and its methods for loading settings from environment variables.
+//! It supports loading from a `.env` file and provides sensible defaults for all configuration options.
 
 use std::env;
 

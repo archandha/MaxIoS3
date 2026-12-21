@@ -1,7 +1,7 @@
-/// Main entry point for the MaxIOs3 server.
-/// This file initializes the configuration, logging, storage, and metadata engines.
-/// It sets up the Axum router with S3-compatible routes and starts the server.
-/// It also spawns a background task for garbage collection of stale multipart uploads.
+//! Main entry point for the MaxIOs3 server.
+//! This file initializes the configuration, logging, storage, and metadata engines.
+//! It sets up the Axum router with S3-compatible routes and starts the server.
+//! It also spawns a background task for garbage collection of stale multipart uploads.
 
 use std::sync::Arc;
 
