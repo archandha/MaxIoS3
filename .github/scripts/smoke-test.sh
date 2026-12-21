@@ -36,6 +36,28 @@ cp_quiet "s3://$BUCKET/small.txt" "$WORK/small.out"
 cmp -s "$WORK/small.txt" "$WORK/small.out" || fail "small object differs after round trip"
 ok "small object round trip is byte-identical"
 
+step "Stored size matches the source (aws-chunked framing must be decoded)"
+# A server that fails to recognise the chunked framing writes the chunk headers
+# and trailer to disk along with the payload. The round trip above then returns
+# those bytes and every status code still says success, so check the size the
+# server reports against the file we sent. Modern AWS SDKs compute a checksum by
+# default and therefore frame even a tiny body this way.
+src_size="$(wc -c < "$WORK/small.txt")"
+got_size="$(s3 s3api head-object --bucket "$BUCKET" --key small.txt --query ContentLength --output text)"
+[ "$got_size" = "$src_size" ] || \
+    fail "stored size is $got_size, expected $src_size — chunked framing stored verbatim?"
+ok "stored size is $src_size bytes, as sent"
+
+step "Upload with an explicit trailing checksum"
+# Pins the behaviour regardless of what the installed CLI does by default.
+AWS_REQUEST_CHECKSUM_CALCULATION=when_supported \
+    s3 s3api put-object --bucket "$BUCKET" --key checksummed.txt \
+        --body "$WORK/small.txt" --checksum-algorithm CRC32 >/dev/null
+s3 s3api get-object --bucket "$BUCKET" --key checksummed.txt "$WORK/checksummed.out" >/dev/null
+cmp -s "$WORK/small.txt" "$WORK/checksummed.out" \
+    || fail "object uploaded with a trailing CRC32 differs after round trip"
+ok "trailing-checksum upload round trips intact"
+
 step "Multipart upload (16 MiB forces a real MPU)"
 head -c 16777216 /dev/urandom > "$WORK/big.bin"
 cp_quiet "$WORK/big.bin" "s3://$BUCKET/big.bin" --expected-size 16777216
@@ -76,6 +98,7 @@ ok "bad signature is refused"
 
 step "DeleteObject / DeleteBucket"
 s3 s3 rm "s3://$BUCKET/small.txt"
+s3 s3 rm "s3://$BUCKET/checksummed.txt"
 s3 s3 rm "s3://$BUCKET/big.bin"
 s3 s3 rb "s3://$BUCKET"
 s3 s3 ls | grep -q "$BUCKET" && fail "bucket still listed after DeleteBucket"

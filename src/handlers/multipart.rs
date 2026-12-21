@@ -50,6 +50,36 @@ fn validate_amz_checksum(algo: &str, data: &[u8], expected_b64: &str) -> Result<
     Ok(())
 }
 
+/// True when the request body carries AWS chunked framing and has to be decoded
+/// before it is stored.
+///
+/// `x-amz-content-sha256` names the framing. The original signed form is
+/// STREAMING-AWS4-HMAC-SHA256-PAYLOAD, but it is no longer the only one: since
+/// the AWS SDKs began computing a CRC32 by default they send
+/// STREAMING-UNSIGNED-PAYLOAD-TRAILER, and there are signed-trailer and ECDSA
+/// spellings besides. Every one of them starts with `STREAMING-`, so that is
+/// what we match on rather than a list that the next SDK release invalidates.
+///
+/// `Content-Encoding: aws-chunked` is checked as well, because it is the header
+/// that actually describes the body, and it may appear in a list such as
+/// `aws-chunked, gzip`.
+///
+/// Getting this wrong is silent: an undetected chunked body is written to disk
+/// with its chunk headers and trailer intact, so the object is corrupt but
+/// every status code says success.
+fn is_aws_chunked(payload_hash: &str, headers: &axum::http::HeaderMap) -> bool {
+    if payload_hash.starts_with("STREAMING-") {
+        return true;
+    }
+    headers
+        .get(axum::http::header::CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| {
+            v.split(',')
+                .any(|part| part.trim().eq_ignore_ascii_case("aws-chunked"))
+        })
+}
+
 /// Decode AWS SigV4 streaming chunked body format.
 /// Each chunk: `{hex-size};chunk-signature={sig}\r\n{data}\r\n`
 /// Final chunk: `0;chunk-signature={sig}\r\n\r\n`
@@ -372,7 +402,7 @@ pub async fn put_handler(
         }
 
         tracing::info!(upload_id = %upload_id, part = part_number, "Upload Part (Streaming)");
-        let (size, md5) = if expected_payload_hash == "STREAMING-AWS4-HMAC-SHA256-PAYLOAD" {
+        let (size, md5) = if is_aws_chunked(&expected_payload_hash, &headers) {
             let raw = axum::body::to_bytes(body, usize::MAX)
                 .await
                 .map_err(S3Error::internal)?;
@@ -651,7 +681,7 @@ pub async fn put_handler(
                         .map(|v| (*algo, v.to_string()))
                 });
 
-            let (size, md5) = if expected_payload_hash == "STREAMING-AWS4-HMAC-SHA256-PAYLOAD" {
+            let (size, md5) = if is_aws_chunked(&expected_payload_hash, &headers) {
                 let raw = axum::body::to_bytes(body, usize::MAX)
                     .await
                     .map_err(S3Error::internal)?;
@@ -1596,6 +1626,79 @@ mod tests {
     fn test_decode_multiple_chunks() {
         let input = b"5\r\nhello\r\n5\r\nworld\r\n0\r\n\r\n";
         assert_eq!(decode_aws_chunked(input).unwrap(), b"helloworld");
+    }
+
+    // ── is_aws_chunked ────────────────────────────────────────────────────────
+    //
+    // Only the original signed sentinel used to be recognised, so a body framed
+    // under any of the newer ones was stored with its chunk headers intact: a
+    // 14-byte file arrived as 63 bytes on disk and every status code said OK.
+
+    fn headers_with(name: &str, value: &str) -> axum::http::HeaderMap {
+        let mut h = axum::http::HeaderMap::new();
+        h.insert(
+            axum::http::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+            value.parse().unwrap(),
+        );
+        h
+    }
+
+    #[test]
+    fn test_is_aws_chunked_signed_payload() {
+        let h = axum::http::HeaderMap::new();
+        assert!(is_aws_chunked("STREAMING-AWS4-HMAC-SHA256-PAYLOAD", &h));
+    }
+
+    #[test]
+    fn test_is_aws_chunked_unsigned_trailer() {
+        // What current AWS SDKs send by default, now that they compute a CRC32.
+        let h = axum::http::HeaderMap::new();
+        assert!(is_aws_chunked("STREAMING-UNSIGNED-PAYLOAD-TRAILER", &h));
+    }
+
+    #[test]
+    fn test_is_aws_chunked_signed_trailer_and_ecdsa() {
+        let h = axum::http::HeaderMap::new();
+        assert!(is_aws_chunked(
+            "STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER",
+            &h
+        ));
+        assert!(is_aws_chunked(
+            "STREAMING-AWS4-ECDSA-P256-SHA256-PAYLOAD",
+            &h
+        ));
+        assert!(is_aws_chunked(
+            "STREAMING-AWS4-ECDSA-P256-SHA256-PAYLOAD-TRAILER",
+            &h
+        ));
+    }
+
+    #[test]
+    fn test_is_aws_chunked_via_content_encoding() {
+        let h = headers_with("content-encoding", "aws-chunked");
+        assert!(is_aws_chunked("UNSIGNED-PAYLOAD", &h));
+    }
+
+    #[test]
+    fn test_is_aws_chunked_content_encoding_in_a_list() {
+        let h = headers_with("content-encoding", "aws-chunked, gzip");
+        assert!(is_aws_chunked("UNSIGNED-PAYLOAD", &h));
+    }
+
+    #[test]
+    fn test_is_aws_chunked_content_encoding_case_insensitive() {
+        let h = headers_with("content-encoding", "AWS-Chunked");
+        assert!(is_aws_chunked("UNSIGNED-PAYLOAD", &h));
+    }
+
+    #[test]
+    fn test_is_not_aws_chunked_for_plain_bodies() {
+        let h = axum::http::HeaderMap::new();
+        assert!(!is_aws_chunked("UNSIGNED-PAYLOAD", &h));
+        assert!(!is_aws_chunked(&"a".repeat(64), &h));
+        // gzip alone is a content encoding, but not this framing.
+        let g = headers_with("content-encoding", "gzip");
+        assert!(!is_aws_chunked("UNSIGNED-PAYLOAD", &g));
     }
 
     // ── decode_aws_chunked: hostile size headers ──────────────────────────────
