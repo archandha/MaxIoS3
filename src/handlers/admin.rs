@@ -22,10 +22,15 @@ use std::sync::Arc;
 
 // ── Response type ─────────────────────────────────────────────────────────────
 
+/// What `listusers` reports about a user.
+///
+/// Deliberately carries no secretKey. The secret *is* the credential: anyone
+/// who reads it can sign requests as that user, so a listing endpoint must not
+/// hand out every secret in the system in a single response. MinIO's own
+/// ListUsers omits it for the same reason. maxios3 offers no way to read a
+/// secret back out — a lost secret is replaced with `adduser`.
 #[derive(Serialize)]
 struct UserInfo {
-    #[serde(rename = "secretKey")]
-    secret_key: String,
     status: &'static str,
     #[serde(rename = "userId")]
     user_id: String,
@@ -98,7 +103,6 @@ pub async fn list_users(
         .map(|u| {
             let status = if u.is_active { "enabled" } else { "disabled" };
             let info = UserInfo {
-                secret_key: u.secret_key,
                 status,
                 user_id: u.user_id,
                 created_at: u.created_at,
@@ -275,25 +279,28 @@ mod tests {
     #[test]
     fn test_user_info_serializes_field_names() {
         let info = UserInfo {
-            secret_key: "s3cr3t".into(),
             status: "enabled",
             user_id: "alice".into(),
             created_at: Utc::now(),
         };
         let json = serde_json::to_value(&info).unwrap();
-        assert!(json.get("secretKey").is_some(), "expected secretKey");
         assert!(json.get("userId").is_some(), "expected userId");
         assert!(json.get("createdAt").is_some(), "expected createdAt");
+        assert!(json.get("user_id").is_none(), "unexpected snake_case field");
+        // The listing must never carry the secret, under either spelling.
+        assert!(
+            json.get("secretKey").is_none(),
+            "listusers must not expose secretKey"
+        );
         assert!(
             json.get("secret_key").is_none(),
-            "unexpected snake_case field"
+            "listusers must not expose secret_key"
         );
     }
 
     #[test]
     fn test_user_info_status_enabled() {
         let info = UserInfo {
-            secret_key: "x".into(),
             status: "enabled",
             user_id: "u".into(),
             created_at: Utc::now(),
@@ -305,7 +312,6 @@ mod tests {
     #[test]
     fn test_user_info_status_disabled() {
         let info = UserInfo {
-            secret_key: "x".into(),
             status: "disabled",
             user_id: "u".into(),
             created_at: Utc::now(),

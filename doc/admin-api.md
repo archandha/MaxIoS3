@@ -31,19 +31,21 @@ Returns all user accounts as a JSON object keyed by `accessKey`.
 ```json
 {
   "alice": {
-    "secretKey": "s3cr3t",
     "status": "enabled",
     "userId": "alice",
     "createdAt": "2026-04-09T10:00:00Z"
   },
   "bob": {
-    "secretKey": "hunter2",
     "status": "disabled",
     "userId": "bob",
     "createdAt": "2026-04-01T08:00:00Z"
   }
 }
 ```
+
+Secret keys are **not** returned. There is no endpoint that reads a secret back
+out of the server; a secret that has been lost is replaced by calling `adduser`
+again for the same `accessKey`.
 
 ---
 
@@ -182,7 +184,11 @@ they work with any HTTP client that supports AWS request signing:
 
 - Only users with `userId == "admin"` can call these endpoints. There is
   currently no fine-grained role model — admin is all-or-nothing.
-- The `secretKey` is returned in plaintext by `listusers`. Restrict access to
-  the admin API accordingly (firewall, reverse proxy, etc.).
+- Secret keys are never returned by the API, but they are stored in plaintext
+  in the metadata database, because SigV4 requires the server to recompute the
+  HMAC from the secret itself. Protect the database file or the PostgreSQL
+  credentials accordingly.
+- `adduser` carries the new secret in the request body. The body is not covered
+  by the SigV4 signature on that route, so run the admin API over TLS.
 - Remove or rotate the default development credentials
   (`AKIAIOSFODNN7EXAMPLE`) before exposing the server to untrusted networks.
