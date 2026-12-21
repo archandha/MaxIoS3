@@ -69,8 +69,26 @@ fn decode_aws_chunked(data: &[u8]) -> anyhow::Result<Vec<u8>> {
         if chunk_size == 0 {
             break;
         }
-        result.extend_from_slice(&data[pos..pos + chunk_size]);
-        pos += chunk_size + 2; // skip data + trailing \r\n
+
+        // The size came out of a client-supplied header, so it may be larger
+        // than what follows, or large enough to overflow the addition. Either
+        // way the slice below would panic, so both are errors here. checked_add
+        // guards the overflow; the bound check guards the truncation.
+        let chunk_end = pos
+            .checked_add(chunk_size)
+            .filter(|end| *end <= data.len())
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Truncated AWS chunked body: chunk header at offset {} declares {} bytes, \
+                     but only {} bytes remain",
+                    pos,
+                    chunk_size,
+                    data.len().saturating_sub(pos)
+                )
+            })?;
+
+        result.extend_from_slice(&data[pos..chunk_end]);
+        pos = chunk_end + 2; // skip data + trailing \r\n
     }
     Ok(result)
 }
@@ -1578,6 +1596,57 @@ mod tests {
     fn test_decode_multiple_chunks() {
         let input = b"5\r\nhello\r\n5\r\nworld\r\n0\r\n\r\n";
         assert_eq!(decode_aws_chunked(input).unwrap(), b"helloworld");
+    }
+
+    // ── decode_aws_chunked: hostile size headers ──────────────────────────────
+    //
+    // The declared chunk size is attacker-controlled. Before these guards it was
+    // used directly as a slice bound, so an oversized value panicked the request
+    // task instead of returning an error.
+
+    #[test]
+    fn test_decode_chunk_size_larger_than_body_is_error_not_panic() {
+        // Declares 0xFF bytes but supplies 5.
+        let input = b"ff\r\nhello\r\n0\r\n\r\n";
+        assert!(decode_aws_chunked(input).is_err());
+    }
+
+    #[test]
+    fn test_decode_chunk_size_at_usize_max_is_error_not_panic() {
+        // pos + chunk_size overflows usize; checked_add has to catch it before
+        // the bound comparison is even meaningful.
+        let input = b"ffffffffffffffff\r\nhello\r\n0\r\n\r\n";
+        assert!(decode_aws_chunked(input).is_err());
+    }
+
+    #[test]
+    fn test_decode_chunk_size_one_byte_past_the_end_is_error_not_panic() {
+        // The off-by-one case: 6 declared, 5 available. No trailing CRLF, or
+        // those two bytes would satisfy the request and be read as data.
+        let input = b"6\r\nhello";
+        assert!(decode_aws_chunked(input).is_err());
+    }
+
+    #[test]
+    fn test_decode_chunk_size_exactly_filling_the_body_is_accepted() {
+        // The boundary on the valid side: the body ends right after the data,
+        // with no terminating chunk. The bound check must not reject this.
+        let input = b"5\r\nhello";
+        assert_eq!(decode_aws_chunked(input).unwrap(), b"hello");
+    }
+
+    #[test]
+    fn test_decode_non_hex_chunk_size_is_error_not_panic() {
+        let input = b"zz\r\nhello\r\n0\r\n\r\n";
+        assert!(decode_aws_chunked(input).is_err());
+    }
+
+    #[test]
+    fn test_decode_signed_chunk_header_still_parses() {
+        // The real format carries a chunk-signature after a semicolon; the size
+        // is the part before it. Guarding the size must not break that.
+        let input = b"5;chunk-signature=abc123\r\nhello\r\n0;chunk-signature=def\r\n\r\n";
+        assert_eq!(decode_aws_chunked(input).unwrap(), b"hello");
     }
 
     #[test]
