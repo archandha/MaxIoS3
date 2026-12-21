@@ -50,6 +50,57 @@ fn validate_amz_checksum(algo: &str, data: &[u8], expected_b64: &str) -> Result<
     Ok(())
 }
 
+/// Resolves one `&...;` reference that quick-xml reports separately.
+///
+/// Since 0.43 quick-xml no longer folds entity references into the surrounding
+/// text: `a&amp;b` arrives as Text("a"), GeneralRef("amp"), Text("b"). A reader
+/// loop that handles only Text therefore drops the entity without a word, which
+/// is how a tag value of `a&b <x>` came back as `abx`.
+///
+/// Handles the five predefined entities and numeric character references in
+/// both decimal and hexadecimal form. An unknown entity yields None and is
+/// skipped, which is what the previous behaviour did to every entity.
+fn resolve_xml_ref(raw: &str) -> Option<String> {
+    if let Some(number) = raw.strip_prefix('#') {
+        let code_point = match number.strip_prefix(['x', 'X']) {
+            Some(hex) => u32::from_str_radix(hex, 16).ok()?,
+            None => number.parse::<u32>().ok()?,
+        };
+        return char::from_u32(code_point).map(|c| c.to_string());
+    }
+    quick_xml::escape::resolve_predefined_entity(raw).map(|s| s.to_string())
+}
+
+/// Appends a piece of character data to whichever SelectObjectContent field the
+/// reader is currently inside.
+///
+/// Appending rather than assigning matters because quick-xml delivers text in
+/// as many pieces as there are entity references inside it.
+#[allow(clippy::too_many_arguments)] // one out-parameter per element of the request
+fn append_select_field(
+    current_tag: &str,
+    in_input: bool,
+    in_output: bool,
+    text: &str,
+    expression: &mut String,
+    file_header_info: &mut String,
+    in_field_delim: &mut String,
+    in_record_delim: &mut String,
+    out_field_delim: &mut String,
+    out_record_delim: &mut String,
+) {
+    let target = match current_tag {
+        "Expression" => expression,
+        "FileHeaderInfo" if in_input => file_header_info,
+        "FieldDelimiter" if in_input => in_field_delim,
+        "RecordDelimiter" if in_input => in_record_delim,
+        "FieldDelimiter" if in_output => out_field_delim,
+        "RecordDelimiter" if in_output => out_record_delim,
+        _ => return,
+    };
+    target.push_str(text);
+}
+
 /// True when the request body carries AWS chunked framing and has to be decoded
 /// before it is stored.
 ///
@@ -176,7 +227,10 @@ async fn put_object_tagging(
     let mut in_key = false;
     let mut in_val = false;
     let mut reader = quick_xml::Reader::from_str(body_str);
-    reader.config_mut().trim_text(true);
+    // Deliberately not trimming: a tag value may legitimately begin or end with
+    // a space, and trimming each text run also ate the spaces on either side of
+    // an entity. Text outside Key and Value is never accumulated anyway, so the
+    // whitespace between elements needs no trimming to be ignored.
     loop {
         match reader.read_event() {
             Ok(quick_xml::events::Event::Start(e)) => match e.name().as_ref() {
@@ -190,6 +244,16 @@ async fn put_object_tagging(
                 }
                 _ => {}
             },
+            Ok(quick_xml::events::Event::GeneralRef(e)) => {
+                if let Some(text) = resolve_xml_ref(&e) {
+                    if in_key {
+                        key_buf.push_str(&text);
+                    }
+                    if in_val {
+                        val_buf.push_str(&text);
+                    }
+                }
+            }
             Ok(quick_xml::events::Event::Text(e)) => {
                 let text = e.xml10_content().to_string();
                 if in_key {
@@ -1279,30 +1343,46 @@ async fn select_object_content(
                 if name == "OutputSerialization" {
                     in_output = false;
                 }
+                // Leaving an element clears the target. Without this, character
+                // data sitting between elements would be appended to whichever
+                // field was read last.
+                current_tag.clear();
+            }
+            Ok(quick_xml::events::Event::GeneralRef(e)) => {
+                // An entity splits the surrounding text into separate events,
+                // so each piece is appended. A SELECT expression almost always
+                // contains one: `WHERE a > 5` is written `a &gt; 5`, and
+                // assigning rather than appending truncated the expression at
+                // the comparison operator.
+                if let Some(text) = resolve_xml_ref(&e) {
+                    append_select_field(
+                        &current_tag,
+                        in_input,
+                        in_output,
+                        &text,
+                        &mut expression,
+                        &mut file_header_info,
+                        &mut in_field_delim,
+                        &mut in_record_delim,
+                        &mut out_field_delim,
+                        &mut out_record_delim,
+                    );
+                }
             }
             Ok(quick_xml::events::Event::Text(e)) => {
                 let text = e.xml10_content().to_string();
-                match current_tag.as_str() {
-                    "Expression" => {
-                        expression = text;
-                    }
-                    "FileHeaderInfo" if in_input => {
-                        file_header_info = text;
-                    }
-                    "FieldDelimiter" if in_input => {
-                        in_field_delim = text;
-                    }
-                    "RecordDelimiter" if in_input => {
-                        in_record_delim = text;
-                    }
-                    "FieldDelimiter" if in_output => {
-                        out_field_delim = text;
-                    }
-                    "RecordDelimiter" if in_output => {
-                        out_record_delim = text;
-                    }
-                    _ => {}
-                }
+                append_select_field(
+                    &current_tag,
+                    in_input,
+                    in_output,
+                    &text,
+                    &mut expression,
+                    &mut file_header_info,
+                    &mut in_field_delim,
+                    &mut in_record_delim,
+                    &mut out_field_delim,
+                    &mut out_record_delim,
+                );
             }
             Ok(quick_xml::events::Event::Eof) => break,
             Err(_) => break,
@@ -1626,6 +1706,112 @@ mod tests {
     fn test_decode_multiple_chunks() {
         let input = b"5\r\nhello\r\n5\r\nworld\r\n0\r\n\r\n";
         assert_eq!(decode_aws_chunked(input).unwrap(), b"helloworld");
+    }
+
+    // ── XML entity references ─────────────────────────────────────────────────
+    //
+    // quick-xml 0.43 reports an entity reference as its own GeneralRef event
+    // rather than folding it into the surrounding Text. Parsers that only
+    // handled Text dropped every entity silently: a tag value of `a&b <x>` was
+    // stored as `abx`, and a SELECT expression was truncated at its first
+    // `&gt;`.
+
+    #[test]
+    fn test_resolve_xml_ref_predefined_entities() {
+        assert_eq!(resolve_xml_ref("amp").as_deref(), Some("&"));
+        assert_eq!(resolve_xml_ref("lt").as_deref(), Some("<"));
+        assert_eq!(resolve_xml_ref("gt").as_deref(), Some(">"));
+        assert_eq!(resolve_xml_ref("quot").as_deref(), Some("\""));
+        assert_eq!(resolve_xml_ref("apos").as_deref(), Some("'"));
+    }
+
+    #[test]
+    fn test_resolve_xml_ref_numeric_character_references() {
+        assert_eq!(resolve_xml_ref("#60").as_deref(), Some("<"));
+        assert_eq!(resolve_xml_ref("#x3C").as_deref(), Some("<"));
+        assert_eq!(resolve_xml_ref("#x3c").as_deref(), Some("<"));
+        assert_eq!(resolve_xml_ref("#228").as_deref(), Some("ä"));
+    }
+
+    #[test]
+    fn test_resolve_xml_ref_rejects_nonsense() {
+        assert!(resolve_xml_ref("notanentity").is_none());
+        assert!(resolve_xml_ref("#xZZ").is_none());
+        assert!(resolve_xml_ref("#999999999").is_none());
+        assert!(resolve_xml_ref("").is_none());
+    }
+
+    #[test]
+    fn test_append_select_field_concatenates_pieces() {
+        // What the reader produces for `a &gt; 5`: three events.
+        let (mut expr, mut fhi) = (String::new(), String::new());
+        let (mut ifd, mut ird) = (String::new(), String::new());
+        let (mut ofd, mut ord_) = (String::new(), String::new());
+        for piece in ["a ", ">", " 5"] {
+            append_select_field(
+                "Expression",
+                true,
+                false,
+                piece,
+                &mut expr,
+                &mut fhi,
+                &mut ifd,
+                &mut ird,
+                &mut ofd,
+                &mut ord_,
+            );
+        }
+        assert_eq!(expr, "a > 5");
+    }
+
+    #[test]
+    fn test_append_select_field_routes_by_tag_and_section() {
+        let (mut expr, mut fhi) = (String::new(), String::new());
+        let (mut ifd, mut ird) = (String::new(), String::new());
+        let (mut ofd, mut ord_) = (String::new(), String::new());
+
+        // The same element name means different things inside Input and Output.
+        append_select_field(
+            "FieldDelimiter",
+            true,
+            false,
+            ";",
+            &mut expr,
+            &mut fhi,
+            &mut ifd,
+            &mut ird,
+            &mut ofd,
+            &mut ord_,
+        );
+        append_select_field(
+            "FieldDelimiter",
+            false,
+            true,
+            "|",
+            &mut expr,
+            &mut fhi,
+            &mut ifd,
+            &mut ird,
+            &mut ofd,
+            &mut ord_,
+        );
+        assert_eq!(ifd, ";");
+        assert_eq!(ofd, "|");
+
+        // An element nobody asked for is ignored rather than misfiled.
+        append_select_field(
+            "Unrelated",
+            true,
+            false,
+            "x",
+            &mut expr,
+            &mut fhi,
+            &mut ifd,
+            &mut ird,
+            &mut ofd,
+            &mut ord_,
+        );
+        assert!(expr.is_empty());
     }
 
     // ── is_aws_chunked ────────────────────────────────────────────────────────
