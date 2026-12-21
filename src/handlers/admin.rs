@@ -8,8 +8,8 @@
 //   DELETE /minio/v1/admin/removeuser?accessKey=X            — delete a user
 //   PUT    /minio/v1/admin/setuserinfo?accessKey=X&status=.. — enable or disable a user
 
-use std::sync::Arc;
-use std::collections::HashMap;
+use super::validate_auth;
+use crate::{AppState, S3Error, S3ErrorCode};
 use axum::{
     extract::{Query, State},
     http::StatusCode,
@@ -17,8 +17,8 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use crate::{AppState, S3Error, S3ErrorCode};
-use super::validate_auth;
+use std::collections::HashMap;
+use std::sync::Arc;
 
 // ── Response type ─────────────────────────────────────────────────────────────
 
@@ -54,11 +54,24 @@ async fn require_admin(
     headers: &axum::http::HeaderMap,
 ) -> Result<(), S3Error> {
     let (params, _) = validate_auth(state, method, uri, query, headers, "UNSIGNED-PAYLOAD").await?;
-    let user = state.user_meta.get_user(&params.access_key).await
+    let user = state
+        .user_meta
+        .get_user(&params.access_key)
+        .await
         .map_err(S3Error::internal)?
-        .ok_or_else(|| S3Error::new(S3ErrorCode::AccessDenied, "User not found", StatusCode::FORBIDDEN))?;
+        .ok_or_else(|| {
+            S3Error::new(
+                S3ErrorCode::AccessDenied,
+                "User not found",
+                StatusCode::FORBIDDEN,
+            )
+        })?;
     if user.user_id != "admin" {
-        return Err(S3Error::new(S3ErrorCode::AccessDenied, "Admin access required", StatusCode::FORBIDDEN));
+        return Err(S3Error::new(
+            S3ErrorCode::AccessDenied,
+            "Admin access required",
+            StatusCode::FORBIDDEN,
+        ));
     }
     Ok(())
 }
@@ -75,17 +88,24 @@ pub async fn list_users(
 ) -> Result<impl IntoResponse, S3Error> {
     require_admin(&state, method.as_str(), uri.path(), &all_query, &headers).await?;
 
-    let users = state.user_meta.list_users().await.map_err(S3Error::internal)?;
-    let map: HashMap<String, UserInfo> = users.into_iter().map(|u| {
-        let status = if u.is_active { "enabled" } else { "disabled" };
-        let info = UserInfo {
-            secret_key: u.secret_key,
-            status,
-            user_id: u.user_id,
-            created_at: u.created_at,
-        };
-        (u.access_key, info)
-    }).collect();
+    let users = state
+        .user_meta
+        .list_users()
+        .await
+        .map_err(S3Error::internal)?;
+    let map: HashMap<String, UserInfo> = users
+        .into_iter()
+        .map(|u| {
+            let status = if u.is_active { "enabled" } else { "disabled" };
+            let info = UserInfo {
+                secret_key: u.secret_key,
+                status,
+                user_id: u.user_id,
+                created_at: u.created_at,
+            };
+            (u.access_key, info)
+        })
+        .collect();
 
     Ok(axum::Json(map))
 }
@@ -102,17 +122,33 @@ pub async fn add_user(
 ) -> Result<impl IntoResponse, S3Error> {
     require_admin(&state, method.as_str(), uri.path(), &all_query, &headers).await?;
 
-    let access_key = all_query.iter()
+    let access_key = all_query
+        .iter()
         .find(|(k, _)| k == "accessKey")
         .map(|(_, v)| v.clone())
-        .ok_or_else(|| S3Error::new(S3ErrorCode::InvalidArgument, "Missing accessKey query parameter", StatusCode::BAD_REQUEST))?;
+        .ok_or_else(|| {
+            S3Error::new(
+                S3ErrorCode::InvalidArgument,
+                "Missing accessKey query parameter",
+                StatusCode::BAD_REQUEST,
+            )
+        })?;
 
-    let body_bytes = axum::body::to_bytes(body, usize::MAX).await
+    let body_bytes = axum::body::to_bytes(body, usize::MAX)
+        .await
         .map_err(S3Error::internal)?;
-    let req: AddUserRequest = serde_json::from_slice(&body_bytes)
-        .map_err(|e| S3Error::new(S3ErrorCode::InvalidArgument, format!("Invalid JSON body: {}", e), StatusCode::BAD_REQUEST))?;
+    let req: AddUserRequest = serde_json::from_slice(&body_bytes).map_err(|e| {
+        S3Error::new(
+            S3ErrorCode::InvalidArgument,
+            format!("Invalid JSON body: {}", e),
+            StatusCode::BAD_REQUEST,
+        )
+    })?;
 
-    state.user_meta.create_user(&access_key, &req.secret_key, &req.user_id).await
+    state
+        .user_meta
+        .create_user(&access_key, &req.secret_key, &req.user_id)
+        .await
         .map_err(S3Error::internal)?;
 
     Ok(StatusCode::OK)
@@ -128,12 +164,22 @@ pub async fn remove_user(
 ) -> Result<impl IntoResponse, S3Error> {
     require_admin(&state, method.as_str(), uri.path(), &all_query, &headers).await?;
 
-    let access_key = all_query.iter()
+    let access_key = all_query
+        .iter()
         .find(|(k, _)| k == "accessKey")
         .map(|(_, v)| v.clone())
-        .ok_or_else(|| S3Error::new(S3ErrorCode::InvalidArgument, "Missing accessKey query parameter", StatusCode::BAD_REQUEST))?;
+        .ok_or_else(|| {
+            S3Error::new(
+                S3ErrorCode::InvalidArgument,
+                "Missing accessKey query parameter",
+                StatusCode::BAD_REQUEST,
+            )
+        })?;
 
-    state.user_meta.delete_user(&access_key).await
+    state
+        .user_meta
+        .delete_user(&access_key)
+        .await
         .map_err(S3Error::internal)?;
 
     Ok(StatusCode::NO_CONTENT)
@@ -149,27 +195,49 @@ pub async fn set_user_status(
 ) -> Result<impl IntoResponse, S3Error> {
     require_admin(&state, method.as_str(), uri.path(), &all_query, &headers).await?;
 
-    let access_key = all_query.iter()
+    let access_key = all_query
+        .iter()
         .find(|(k, _)| k == "accessKey")
         .map(|(_, v)| v.clone())
-        .ok_or_else(|| S3Error::new(S3ErrorCode::InvalidArgument, "Missing accessKey query parameter", StatusCode::BAD_REQUEST))?;
+        .ok_or_else(|| {
+            S3Error::new(
+                S3ErrorCode::InvalidArgument,
+                "Missing accessKey query parameter",
+                StatusCode::BAD_REQUEST,
+            )
+        })?;
 
-    let status = all_query.iter()
+    let status = all_query
+        .iter()
         .find(|(k, _)| k == "status")
         .map(|(_, v)| v.clone())
-        .ok_or_else(|| S3Error::new(S3ErrorCode::InvalidArgument, "Missing status query parameter", StatusCode::BAD_REQUEST))?;
+        .ok_or_else(|| {
+            S3Error::new(
+                S3ErrorCode::InvalidArgument,
+                "Missing status query parameter",
+                StatusCode::BAD_REQUEST,
+            )
+        })?;
 
     let is_active = match status.as_str() {
-        "enabled"  => true,
+        "enabled" => true,
         "disabled" => false,
-        other => return Err(S3Error::new(
-            S3ErrorCode::InvalidArgument,
-            format!("Invalid status '{}': must be 'enabled' or 'disabled'", other),
-            StatusCode::BAD_REQUEST,
-        )),
+        other => {
+            return Err(S3Error::new(
+                S3ErrorCode::InvalidArgument,
+                format!(
+                    "Invalid status '{}': must be 'enabled' or 'disabled'",
+                    other
+                ),
+                StatusCode::BAD_REQUEST,
+            ))
+        }
     };
 
-    state.user_meta.set_user_active(&access_key, is_active).await
+    state
+        .user_meta
+        .set_user_active(&access_key, is_active)
+        .await
         .map_err(S3Error::internal)?;
 
     Ok(StatusCode::OK)
@@ -214,21 +282,34 @@ mod tests {
         };
         let json = serde_json::to_value(&info).unwrap();
         assert!(json.get("secretKey").is_some(), "expected secretKey");
-        assert!(json.get("userId").is_some(),    "expected userId");
+        assert!(json.get("userId").is_some(), "expected userId");
         assert!(json.get("createdAt").is_some(), "expected createdAt");
-        assert!(json.get("secret_key").is_none(), "unexpected snake_case field");
+        assert!(
+            json.get("secret_key").is_none(),
+            "unexpected snake_case field"
+        );
     }
 
     #[test]
     fn test_user_info_status_enabled() {
-        let info = UserInfo { secret_key: "x".into(), status: "enabled", user_id: "u".into(), created_at: Utc::now() };
+        let info = UserInfo {
+            secret_key: "x".into(),
+            status: "enabled",
+            user_id: "u".into(),
+            created_at: Utc::now(),
+        };
         let json = serde_json::to_value(&info).unwrap();
         assert_eq!(json["status"], "enabled");
     }
 
     #[test]
     fn test_user_info_status_disabled() {
-        let info = UserInfo { secret_key: "x".into(), status: "disabled", user_id: "u".into(), created_at: Utc::now() };
+        let info = UserInfo {
+            secret_key: "x".into(),
+            status: "disabled",
+            user_id: "u".into(),
+            created_at: Utc::now(),
+        };
         let json = serde_json::to_value(&info).unwrap();
         assert_eq!(json["status"], "disabled");
     }

@@ -3,12 +3,12 @@
 //! It includes parsing of authorization headers and query parameters,
 //! as well as the construction of canonical requests and string-to-sign components.
 
-use hmac::{Hmac, Mac, KeyInit};
-use sha2::{Digest, Sha256};
-use anyhow::{Result, anyhow};
-use std::collections::HashMap;
+use anyhow::{anyhow, Result};
+use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
+use hmac::{Hmac, KeyInit, Mac};
 use percent_encoding::percent_decode_str;
-use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 
 pub mod policy;
 
@@ -43,19 +43,23 @@ impl SigV4Params {
             }
         }
 
-        let credential = params.get("Credential").ok_or_else(|| anyhow!("Missing Credential"))?;
+        let credential = params
+            .get("Credential")
+            .ok_or_else(|| anyhow!("Missing Credential"))?;
         let cred_parts: Vec<&str> = credential.splitn(2, '/').collect();
 
         let access_key = cred_parts[0].to_string();
         let credential_scope = cred_parts[1].to_string();
 
-        let signed_headers = params.get("SignedHeaders")
+        let signed_headers = params
+            .get("SignedHeaders")
             .ok_or_else(|| anyhow!("Missing SignedHeaders"))?
             .split(';')
             .map(|s| s.to_string())
             .collect();
 
-        let signature = params.get("Signature")
+        let signature = params
+            .get("Signature")
             .ok_or_else(|| anyhow!("Missing Signature"))?
             .to_string();
 
@@ -72,27 +76,41 @@ impl SigV4Params {
 
     /// Parses SigV4 params from query string (for pre-signed URLs)
     pub fn parse_query(query: &HashMap<String, String>) -> Result<Self> {
-        let algorithm = query.get("X-Amz-Algorithm").ok_or_else(|| anyhow!("Missing X-Amz-Algorithm"))?;
+        let algorithm = query
+            .get("X-Amz-Algorithm")
+            .ok_or_else(|| anyhow!("Missing X-Amz-Algorithm"))?;
         if algorithm != "AWS4-HMAC-SHA256" {
             return Err(anyhow!("Unsupported algorithm: {}", algorithm));
         }
 
-        let credential = query.get("X-Amz-Credential").ok_or_else(|| anyhow!("Missing X-Amz-Credential"))?;
+        let credential = query
+            .get("X-Amz-Credential")
+            .ok_or_else(|| anyhow!("Missing X-Amz-Credential"))?;
         let cred_parts: Vec<&str> = credential.splitn(2, '/').collect();
         let access_key = cred_parts[0].to_string();
         let credential_scope = cred_parts[1].to_string();
 
-        let amz_date = query.get("X-Amz-Date").ok_or_else(|| anyhow!("Missing X-Amz-Date"))?.to_string();
-        let expires = query.get("X-Amz-Expires").ok_or_else(|| anyhow!("Missing X-Amz-Expires"))?
-            .parse::<u64>().map_err(|_| anyhow!("Invalid X-Amz-Expires"))?;
+        let amz_date = query
+            .get("X-Amz-Date")
+            .ok_or_else(|| anyhow!("Missing X-Amz-Date"))?
+            .to_string();
+        let expires = query
+            .get("X-Amz-Expires")
+            .ok_or_else(|| anyhow!("Missing X-Amz-Expires"))?
+            .parse::<u64>()
+            .map_err(|_| anyhow!("Invalid X-Amz-Expires"))?;
 
-        let signed_headers = query.get("X-Amz-SignedHeaders")
+        let signed_headers = query
+            .get("X-Amz-SignedHeaders")
             .ok_or_else(|| anyhow!("Missing X-Amz-SignedHeaders"))?
             .split(';')
             .map(|s| s.to_string())
             .collect();
 
-        let signature = query.get("X-Amz-Signature").ok_or_else(|| anyhow!("Missing X-Amz-Signature"))?.to_string();
+        let signature = query
+            .get("X-Amz-Signature")
+            .ok_or_else(|| anyhow!("Missing X-Amz-Signature"))?
+            .to_string();
 
         Ok(Self {
             access_key,
@@ -134,8 +152,11 @@ impl SignatureValidator {
         // 1. Check Expiration for Pre-signed URLs
         if params.is_presigned {
             if let (Some(amz_date), Some(expires)) = (&params.amz_date, params.expires) {
-                let request_time = chrono::DateTime::parse_from_str(&format!("{} +0000", amz_date), "%Y%m%dT%H%M%SZ %z")
-                    .map_err(|_| anyhow!("Invalid X-Amz-Date format"))?;
+                let request_time = chrono::DateTime::parse_from_str(
+                    &format!("{} +0000", amz_date),
+                    "%Y%m%dT%H%M%SZ %z",
+                )
+                .map_err(|_| anyhow!("Invalid X-Amz-Date format"))?;
                 let now = chrono::Utc::now();
                 let duration = now.signed_duration_since(request_time);
 
@@ -145,7 +166,8 @@ impl SignatureValidator {
             }
         }
 
-        let canonical_request = self.create_canonical_request(method, uri, query_params, headers, params, payload_hash);
+        let canonical_request =
+            self.create_canonical_request(method, uri, query_params, headers, params, payload_hash);
         let string_to_sign = self.create_string_to_sign(&canonical_request, headers, params)?;
         let signing_key = self.get_signing_key(&params.credential_scope, secret_key)?;
 
@@ -177,7 +199,8 @@ impl SignatureValidator {
             "/".to_string()
         } else {
             // S3 requires each path segment to be URI-encoded, but not the slashes
-            let encoded_path: String = uri.split('/')
+            let encoded_path: String = uri
+                .split('/')
                 .map(|s| {
                     let decoded = percent_decode_str(s).decode_utf8_lossy();
                     self.url_encode(&decoded)
@@ -200,17 +223,16 @@ impl SignatureValidator {
         };
 
         // 2. Canonical Query String
-        let mut sorted_params: Vec<_> = query_params.iter()
+        let mut sorted_params: Vec<_> = query_params
+            .iter()
             .map(|(k, v)| (self.url_encode(k), self.url_encode(v)))
             .collect();
         sorted_params.retain(|(k, _)| k != "X-Amz-Signature");
 
         // Sort by key, then by value
-        sorted_params.sort_by(|a, b| {
-            match a.0.cmp(&b.0) {
-                std::cmp::Ordering::Equal => a.1.cmp(&b.1),
-                other => other,
-            }
+        sorted_params.sort_by(|a, b| match a.0.cmp(&b.0) {
+            std::cmp::Ordering::Equal => a.1.cmp(&b.1),
+            other => other,
         });
 
         let canonical_query_string = sorted_params
@@ -275,9 +297,13 @@ impl SignatureValidator {
         params: &SigV4Params,
     ) -> Result<String> {
         let amz_date = if params.is_presigned {
-            params.amz_date.as_ref().ok_or_else(|| anyhow!("Missing amz_date in pre-signed params"))?
+            params
+                .amz_date
+                .as_ref()
+                .ok_or_else(|| anyhow!("Missing amz_date in pre-signed params"))?
         } else {
-            headers.get("x-amz-date")
+            headers
+                .get("x-amz-date")
                 .ok_or_else(|| anyhow!("Missing x-amz-date header"))?
         };
 
@@ -287,9 +313,7 @@ impl SignatureValidator {
 
         Ok(format!(
             "AWS4-HMAC-SHA256\n{}\n{}\n{}",
-            amz_date,
-            params.credential_scope,
-            hashed_request
+            amz_date, params.credential_scope, hashed_request
         ))
     }
 
@@ -331,10 +355,16 @@ impl SignatureValidator {
         type HmacSha1 = Hmac<Sha1>;
 
         // SigV2 Expires is an absolute Unix timestamp
-        let expires_ts: i64 = expires.parse().map_err(|_| anyhow!("Invalid Expires timestamp"))?;
+        let expires_ts: i64 = expires
+            .parse()
+            .map_err(|_| anyhow!("Invalid Expires timestamp"))?;
         let now = chrono::Utc::now().timestamp();
         if now > expires_ts {
-            tracing::debug!("SigV2 presigned URL expired: now={} > expires={}", now, expires_ts);
+            tracing::debug!(
+                "SigV2 presigned URL expired: now={} > expires={}",
+                now,
+                expires_ts
+            );
             return Ok(false);
         }
 
@@ -347,10 +377,16 @@ impl SignatureValidator {
         let calculated = BASE64_STANDARD.encode(hmac.finalize().into_bytes());
 
         // The provided signature may be URL-encoded (e.g., '+' → '%2B', '=' → '%3D')
-        let decoded_sig = percent_decode_str(signature).decode_utf8_lossy().to_string();
+        let decoded_sig = percent_decode_str(signature)
+            .decode_utf8_lossy()
+            .to_string();
 
         if calculated != decoded_sig {
-            tracing::debug!("SigV2 mismatch: calculated={}, expected={}", calculated, decoded_sig);
+            tracing::debug!(
+                "SigV2 mismatch: calculated={}, expected={}",
+                calculated,
+                decoded_sig
+            );
         }
 
         Ok(calculated == decoded_sig)
@@ -370,7 +406,10 @@ impl SignatureValidator {
         type HmacSha1 = Hmac<Sha1>;
 
         let content_md5 = headers.get("content-md5").map(|s| s.as_str()).unwrap_or("");
-        let content_type = headers.get("content-type").map(|s| s.as_str()).unwrap_or("");
+        let content_type = headers
+            .get("content-type")
+            .map(|s| s.as_str())
+            .unwrap_or("");
         // If x-amz-date is present, the Date line is empty (x-amz-date goes into AmzHeaders)
         let date = if headers.contains_key("x-amz-date") {
             ""
@@ -379,18 +418,23 @@ impl SignatureValidator {
         };
 
         // Canonicalized AMZ headers: x-amz-* sorted alphabetically, each ending with \n
-        let mut amz_headers: Vec<(String, String)> = headers.iter()
+        let mut amz_headers: Vec<(String, String)> = headers
+            .iter()
             .filter(|(k, _)| k.starts_with("x-amz-"))
             .map(|(k, v)| (k.clone(), v.trim().to_string()))
             .collect();
         amz_headers.sort_by(|a, b| a.0.cmp(&b.0));
         // Each amz header contributes "key:value\n" — note trailing newline
-        let canonicalized_amz = amz_headers.iter()
+        let canonicalized_amz = amz_headers
+            .iter()
             .map(|(k, v)| format!("{}:{}\n", k, v))
             .collect::<String>();
 
         // string-to-sign: METHOD\nMD5\nType\nDate\n{amz headers (each with \n)}Resource
-        let string_to_sign = format!("{}\n{}\n{}\n{}\n{}{}", method, content_md5, content_type, date, canonicalized_amz, uri);
+        let string_to_sign = format!(
+            "{}\n{}\n{}\n{}\n{}{}",
+            method, content_md5, content_type, date, canonicalized_amz, uri
+        );
 
         tracing::debug!("SigV2 header string-to-sign: {:?}", string_to_sign);
 
@@ -398,10 +442,16 @@ impl SignatureValidator {
         hmac.update(string_to_sign.as_bytes());
         let calculated = BASE64_STANDARD.encode(hmac.finalize().into_bytes());
 
-        let decoded_sig = percent_decode_str(signature).decode_utf8_lossy().to_string();
+        let decoded_sig = percent_decode_str(signature)
+            .decode_utf8_lossy()
+            .to_string();
 
         if calculated != decoded_sig {
-            tracing::debug!("SigV2 header mismatch: calculated={}, expected={}", calculated, decoded_sig);
+            tracing::debug!(
+                "SigV2 header mismatch: calculated={}, expected={}",
+                calculated,
+                decoded_sig
+            );
         }
 
         Ok(calculated == decoded_sig)

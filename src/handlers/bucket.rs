@@ -3,16 +3,16 @@
 //! and listing objects within a bucket. It also implements the management of
 //! bucket policies, allowing users to get, set, and delete JSON-based access controls.
 
-use std::sync::Arc;
+use super::validate_auth;
+use crate::{AppState, S3BucketMetadata, S3Error, S3ErrorCode, S3ObjectMetadata};
 use axum::{
-    extract::{Path, State, Query},
+    extract::{Path, Query, State},
     http::StatusCode,
     response::IntoResponse,
 };
-use crate::{AppState, S3Error, S3ErrorCode, S3BucketMetadata, S3ObjectMetadata};
 use quick_xml::se::to_string;
-use super::validate_auth;
 use serde::Serialize;
+use std::sync::Arc;
 
 #[derive(Serialize)]
 #[serde(rename = "ListAllMyBucketsResult")]
@@ -159,7 +159,8 @@ pub async fn list_buckets(
         &all_query,
         &headers,
         "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-    ).await?;
+    )
+    .await?;
 
     // Note: ListBuckets is usually global, but we can check if there's a policy for the root?
     // S3 usually doesn't have policies for ListBuckets on individual buckets.
@@ -173,10 +174,13 @@ pub async fn list_buckets(
             display_name: "admin".to_string(),
         },
         buckets: BucketsList {
-            bucket: buckets.into_iter().map(|b| BucketEntry {
-                name: b.name,
-                creation_date: b.created_at.format("%Y-%m-%dT%H:%M:%S.000Z").to_string(),
-            }).collect(),
+            bucket: buckets
+                .into_iter()
+                .map(|b| BucketEntry {
+                    name: b.name,
+                    creation_date: b.created_at.format("%Y-%m-%dT%H:%M:%S.000Z").to_string(),
+                })
+                .collect(),
         },
     };
 
@@ -184,8 +188,9 @@ pub async fn list_buckets(
     Ok((
         StatusCode::OK,
         [(axum::http::header::CONTENT_TYPE, "application/xml")],
-        format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n{}", xml)
-    ).into_response())
+        format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n{}", xml),
+    )
+        .into_response())
 }
 
 #[derive(Serialize)]
@@ -225,9 +230,14 @@ pub async fn list_objects(
     // GET /bucket?events=... — listenBucketNotification: return NotImplemented so client gets proper error
     if all_query.iter().any(|(k, _)| k == "events") {
         let (_params, _) = validate_auth(
-            &state, method.as_str(), uri.path(), &all_query, &headers,
+            &state,
+            method.as_str(),
+            uri.path(),
+            &all_query,
+            &headers,
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-        ).await?;
+        )
+        .await?;
         return Err(S3Error::new(
             S3ErrorCode::NotImplemented,
             "A specified event is not supported for notifications.",
@@ -238,9 +248,14 @@ pub async fn list_objects(
     // GET /bucket?notification — return empty config (200 OK, not 404)
     if all_query.iter().any(|(k, _)| k == "notification") {
         let (_params, _) = validate_auth(
-            &state, method.as_str(), uri.path(), &all_query, &headers,
+            &state,
+            method.as_str(),
+            uri.path(),
+            &all_query,
+            &headers,
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-        ).await?;
+        )
+        .await?;
         return Ok((
             StatusCode::OK,
             [(axum::http::header::CONTENT_TYPE, "application/xml")],
@@ -251,22 +266,30 @@ pub async fn list_objects(
     // GET /bucket?versions — ListObjectVersions (no versioning: return each object as a single version)
     if all_query.iter().any(|(k, _)| k == "versions") {
         let (_params, _) = validate_auth(
-            &state, method.as_str(), uri.path(), &all_query, &headers,
+            &state,
+            method.as_str(),
+            uri.path(),
+            &all_query,
+            &headers,
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-        ).await?;
+        )
+        .await?;
         let objects = state.bucket_meta.list_objects(&bucket).await?;
-        let versions_xml: String = objects.iter().map(|obj| {
-            format!(
-                "<Version><Key>{}</Key><VersionId>null</VersionId>\
+        let versions_xml: String = objects
+            .iter()
+            .map(|obj| {
+                format!(
+                    "<Version><Key>{}</Key><VersionId>null</VersionId>\
                 <IsLatest>true</IsLatest><LastModified>{}</LastModified>\
                 <ETag>&quot;{}&quot;</ETag><Size>{}</Size>\
                 <StorageClass>STANDARD</StorageClass></Version>",
-                obj.key,
-                obj.created_at.format("%Y-%m-%dT%H:%M:%S.000Z"),
-                obj.checksum,
-                obj.size
-            )
-        }).collect();
+                    obj.key,
+                    obj.created_at.format("%Y-%m-%dT%H:%M:%S.000Z"),
+                    obj.checksum,
+                    obj.size
+                )
+            })
+            .collect();
         let body = format!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
             <ListVersionsResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\
@@ -279,15 +302,21 @@ pub async fn list_objects(
             StatusCode::OK,
             [(axum::http::header::CONTENT_TYPE, "application/xml")],
             body,
-        ).into_response());
+        )
+            .into_response());
     }
 
     // GET /bucket?versioning
     if all_query.iter().any(|(k, _)| k == "versioning") {
         let (_params, _) = validate_auth(
-            &state, method.as_str(), uri.path(), &all_query, &headers,
+            &state,
+            method.as_str(),
+            uri.path(),
+            &all_query,
+            &headers,
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-        ).await?;
+        )
+        .await?;
         let body = match state.bucket_meta.get_bucket_versioning(&bucket).await? {
             Some(status) => format!(
                 "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
@@ -296,45 +325,59 @@ pub async fn list_objects(
                 status
             ),
             None => "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
-                <VersioningConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"/>".to_string(),
+                <VersioningConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"/>"
+                .to_string(),
         };
         return Ok((
             StatusCode::OK,
             [(axum::http::header::CONTENT_TYPE, "application/xml")],
             body,
-        ).into_response());
+        )
+            .into_response());
     }
 
     // GET /bucket?object-lock
     if all_query.iter().any(|(k, _)| k == "object-lock") {
         let (_params, _) = validate_auth(
-            &state, method.as_str(), uri.path(), &all_query, &headers,
+            &state,
+            method.as_str(),
+            uri.path(),
+            &all_query,
+            &headers,
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-        ).await?;
+        )
+        .await?;
         let body = match state.bucket_meta.get_object_lock_config(&bucket).await? {
             Some(xml) => {
                 // Strip xmlns to avoid SimpleXML namespace matching issues in minio-java
                 xml.replace(" xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"", "")
-            },
+            }
             None => "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
                 <ObjectLockConfiguration>\
                 <ObjectLockEnabled>Enabled</ObjectLockEnabled>\
-                </ObjectLockConfiguration>".to_string(),
+                </ObjectLockConfiguration>"
+                .to_string(),
         };
         return Ok((
             StatusCode::OK,
             [(axum::http::header::CONTENT_TYPE, "application/xml")],
             body,
-        ).into_response());
+        )
+            .into_response());
     }
 
     // GET /bucket?cors — always 404 with non-NoSuchCORSConfiguration to let SDK throw Exception
     // (CORSConfiguration lacks equals(), so returning parseable XML leads to AssertionFailedError)
     if all_query.iter().any(|(k, _)| k == "cors") {
         let (_params, _) = validate_auth(
-            &state, method.as_str(), uri.path(), &all_query, &headers,
+            &state,
+            method.as_str(),
+            uri.path(),
+            &all_query,
+            &headers,
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-        ).await?;
+        )
+        .await?;
         return Err(S3Error::new(
             S3ErrorCode::NoSuchLifecycleConfiguration,
             "The cors configuration does not exist.",
@@ -344,38 +387,63 @@ pub async fn list_objects(
 
     // GET /bucket?<config sub-resource> — return stored XML or 404
     const CONFIG_GET_SUB: &[&str] = &[
-        "tagging", "acl",
-        "website", "logging", "replication",
-        "accelerate", "requestPayment", "encryption", "intelligent-tiering",
-        "inventory", "metrics", "ownershipControls", "publicAccessBlock",
+        "tagging",
+        "acl",
+        "website",
+        "logging",
+        "replication",
+        "accelerate",
+        "requestPayment",
+        "encryption",
+        "intelligent-tiering",
+        "inventory",
+        "metrics",
+        "ownershipControls",
+        "publicAccessBlock",
     ];
-    if let Some((config_type, _)) = all_query.iter().find(|(k, _)| CONFIG_GET_SUB.contains(&k.as_str())) {
+    if let Some((config_type, _)) = all_query
+        .iter()
+        .find(|(k, _)| CONFIG_GET_SUB.contains(&k.as_str()))
+    {
         let config_type = config_type.clone();
         let (_params, _) = validate_auth(
-            &state, method.as_str(), uri.path(), &all_query, &headers,
+            &state,
+            method.as_str(),
+            uri.path(),
+            &all_query,
+            &headers,
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-        ).await?;
-        let stored = state.bucket_meta.get_bucket_config(&bucket, &config_type).await?;
+        )
+        .await?;
+        let stored = state
+            .bucket_meta
+            .get_bucket_config(&bucket, &config_type)
+            .await?;
         let xml = match stored {
             Some(xml) => xml,
             None => match config_type.as_str() {
-                "encryption" => return Err(S3Error::new(
-                    S3ErrorCode::ServerSideEncryptionConfigurationNotFoundError,
-                    "The server side encryption configuration was not found",
-                    StatusCode::NOT_FOUND,
-                )),
-                _ => return Err(S3Error::new(
-                    S3ErrorCode::NoSuchLifecycleConfiguration,
-                    "The lifecycle configuration does not exist.",
-                    StatusCode::NOT_FOUND,
-                )),
+                "encryption" => {
+                    return Err(S3Error::new(
+                        S3ErrorCode::ServerSideEncryptionConfigurationNotFoundError,
+                        "The server side encryption configuration was not found",
+                        StatusCode::NOT_FOUND,
+                    ))
+                }
+                _ => {
+                    return Err(S3Error::new(
+                        S3ErrorCode::NoSuchLifecycleConfiguration,
+                        "The lifecycle configuration does not exist.",
+                        StatusCode::NOT_FOUND,
+                    ))
+                }
             },
         };
         return Ok((
             StatusCode::OK,
             [(axum::http::header::CONTENT_TYPE, "application/xml")],
             xml,
-        ).into_response());
+        )
+            .into_response());
     }
 
     tracing::info!(bucket = %bucket, "List Objects");
@@ -387,18 +455,31 @@ pub async fn list_objects(
         &all_query,
         &headers,
         "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-    ).await?;
+    )
+    .await?;
 
     super::validate_policy(&state, &params, method.as_str(), &bucket, None).await?;
 
     if !state.bucket_meta.bucket_exists(&bucket).await? {
-        return Err(S3Error::new(S3ErrorCode::NoSuchBucket, "The specified bucket does not exist", StatusCode::NOT_FOUND));
+        return Err(S3Error::new(
+            S3ErrorCode::NoSuchBucket,
+            "The specified bucket does not exist",
+            StatusCode::NOT_FOUND,
+        ));
     }
 
     let mut objects: Vec<S3ObjectMetadata> = state.bucket_meta.list_objects(&bucket).await?;
 
-    let prefix = all_query.iter().find(|(k, _)| k == "prefix").map(|(_, v)| v.clone()).unwrap_or_default();
-    let delimiter = all_query.iter().find(|(k, _)| k == "delimiter").map(|(_, v)| v.clone()).filter(|d| !d.is_empty());
+    let prefix = all_query
+        .iter()
+        .find(|(k, _)| k == "prefix")
+        .map(|(_, v)| v.clone())
+        .unwrap_or_default();
+    let delimiter = all_query
+        .iter()
+        .find(|(k, _)| k == "delimiter")
+        .map(|(_, v)| v.clone())
+        .filter(|d| !d.is_empty());
 
     // Prefix filtering
     if !prefix.is_empty() {
@@ -426,7 +507,9 @@ pub async fn list_objects(
     }
 
     // Parse max-keys: negative values are invalid per S3 spec → return error
-    let max_keys: i64 = all_query.iter().find(|(k, _)| k == "max-keys")
+    let max_keys: i64 = all_query
+        .iter()
+        .find(|(k, _)| k == "max-keys")
         .and_then(|(_, v)| v.parse().ok())
         .unwrap_or(1000);
     if max_keys < 0 {
@@ -446,8 +529,14 @@ pub async fn list_objects(
 
     let key_count = objects.len() + common_prefixes.len();
     let is_v2 = all_query.iter().any(|(k, v)| k == "list-type" && v == "2");
-    let with_metadata = is_v2 && all_query.iter().any(|(k, v)| k == "metadata" && v == "true");
-    let encoding_type = all_query.iter().find(|(k, _)| k == "encoding-type").map(|(_, v)| v.clone());
+    let with_metadata = is_v2
+        && all_query
+            .iter()
+            .any(|(k, v)| k == "metadata" && v == "true");
+    let encoding_type = all_query
+        .iter()
+        .find(|(k, _)| k == "encoding-type")
+        .map(|(_, v)| v.clone());
     let use_url_encoding = encoding_type.as_deref() == Some("url");
 
     fn maybe_encode(s: String, encode: bool) -> String {
@@ -489,28 +578,54 @@ pub async fn list_objects(
 
     // XML-escape a string value
     fn xml_escape(s: &str) -> String {
-        s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+        s.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
     }
 
-    let common_prefixes_encoded: Vec<CommonPrefixEntry> = common_prefixes.into_iter().map(|p| CommonPrefixEntry {
-        prefix: maybe_encode(p, use_url_encoding)
-    }).collect();
+    let common_prefixes_encoded: Vec<CommonPrefixEntry> = common_prefixes
+        .into_iter()
+        .map(|p| CommonPrefixEntry {
+            prefix: maybe_encode(p, use_url_encoding),
+        })
+        .collect();
 
     // When metadata=true with list-type=2, build XML manually to include UserTags and UserMetadata
     if with_metadata {
         let name_enc = xml_escape(&bucket);
         let prefix_enc = xml_escape(&maybe_encode(prefix.clone(), use_url_encoding));
-        let delim_str = delimiter.as_ref().map(|d| format!("<Delimiter>{}</Delimiter>", xml_escape(&maybe_encode(d.clone(), use_url_encoding)))).unwrap_or_default();
-        let cont_token = all_query.iter().find(|(k, _)| k == "continuation-token").map(|(_, v)| v.clone());
-        let start_after = all_query.iter().find(|(k, _)| k == "start-after").map(|(_, v)| v.clone());
+        let delim_str = delimiter
+            .as_ref()
+            .map(|d| {
+                format!(
+                    "<Delimiter>{}</Delimiter>",
+                    xml_escape(&maybe_encode(d.clone(), use_url_encoding))
+                )
+            })
+            .unwrap_or_default();
+        let cont_token = all_query
+            .iter()
+            .find(|(k, _)| k == "continuation-token")
+            .map(|(_, v)| v.clone());
+        let start_after = all_query
+            .iter()
+            .find(|(k, _)| k == "start-after")
+            .map(|(_, v)| v.clone());
 
         let mut xml = format!(
             "<ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Name>{}</Name><Prefix>{}</Prefix><MaxKeys>{}</MaxKeys>{}",
             name_enc, prefix_enc, max_keys, delim_str
         );
-        xml.push_str(&format!("<IsTruncated>{}</IsTruncated><KeyCount>{}</KeyCount>", is_truncated, key_count));
+        xml.push_str(&format!(
+            "<IsTruncated>{}</IsTruncated><KeyCount>{}</KeyCount>",
+            is_truncated, key_count
+        ));
         if let Some(ct) = &cont_token {
-            xml.push_str(&format!("<ContinuationToken>{}</ContinuationToken>", xml_escape(ct)));
+            xml.push_str(&format!(
+                "<ContinuationToken>{}</ContinuationToken>",
+                xml_escape(ct)
+            ));
         }
         if let Some(sa) = &start_after {
             xml.push_str(&format!("<StartAfter>{}</StartAfter>", xml_escape(sa)));
@@ -526,24 +641,33 @@ pub async fn list_objects(
             ));
 
             // Parse metadata JSON
-            let meta_map: std::collections::HashMap<String, String> = o.metadata.as_deref()
+            let meta_map: std::collections::HashMap<String, String> = o
+                .metadata
+                .as_deref()
                 .and_then(|s| serde_json::from_str(s).ok())
                 .unwrap_or_default();
 
             // UserTags from _s3_tags
             if let Some(tags_str) = meta_map.get("_s3_tags") {
-                if let Ok(tags) = serde_json::from_str::<std::collections::HashMap<String, String>>(tags_str) {
+                if let Ok(tags) =
+                    serde_json::from_str::<std::collections::HashMap<String, String>>(tags_str)
+                {
                     if !tags.is_empty() {
-                        let tags_encoded: Vec<String> = tags.iter()
+                        let tags_encoded: Vec<String> = tags
+                            .iter()
                             .map(|(k, v)| format!("{}={}", url_encode(k), url_encode(v)))
                             .collect();
-                        xml.push_str(&format!("<UserTags>{}</UserTags>", xml_escape(&tags_encoded.join("&"))));
+                        xml.push_str(&format!(
+                            "<UserTags>{}</UserTags>",
+                            xml_escape(&tags_encoded.join("&"))
+                        ));
                     }
                 }
             }
 
             // UserMetadata from x-amz-meta-* keys
-            let user_meta: Vec<(String, String)> = meta_map.iter()
+            let user_meta: Vec<(String, String)> = meta_map
+                .iter()
                 .filter(|(k, _)| k.starts_with("x-amz-meta-"))
                 .map(|(k, v)| (http_title_case(k), v.clone()))
                 .collect();
@@ -559,7 +683,10 @@ pub async fn list_objects(
         }
 
         for cp in &common_prefixes_encoded {
-            xml.push_str(&format!("<CommonPrefixes><Prefix>{}</Prefix></CommonPrefixes>", xml_escape(&cp.prefix)));
+            xml.push_str(&format!(
+                "<CommonPrefixes><Prefix>{}</Prefix></CommonPrefixes>",
+                xml_escape(&cp.prefix)
+            ));
         }
 
         xml.push_str("</ListBucketResult>");
@@ -567,26 +694,39 @@ pub async fn list_objects(
         return Ok((
             StatusCode::OK,
             [(axum::http::header::CONTENT_TYPE, "application/xml")],
-            format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n{}", xml)
-        ).into_response());
+            format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n{}", xml),
+        )
+            .into_response());
     }
 
-    let contents: Vec<ObjectEntry> = objects.into_iter().map(|o| ObjectEntry {
-        key: maybe_encode(o.key, use_url_encoding),
-        last_modified: o.created_at.format("%Y-%m-%dT%H:%M:%S.000Z").to_string(),
-        etag: format!("\"{}\"", o.checksum),
-        size: o.size,
-        storage_class: "STANDARD".to_string(),
-        owner: if is_v2 {
-            if all_query.iter().any(|(k, v)| k == "fetch-owner" && v == "true") {
-                Some(Owner { id: "admin".to_string(), display_name: "admin".to_string() })
+    let contents: Vec<ObjectEntry> = objects
+        .into_iter()
+        .map(|o| ObjectEntry {
+            key: maybe_encode(o.key, use_url_encoding),
+            last_modified: o.created_at.format("%Y-%m-%dT%H:%M:%S.000Z").to_string(),
+            etag: format!("\"{}\"", o.checksum),
+            size: o.size,
+            storage_class: "STANDARD".to_string(),
+            owner: if is_v2 {
+                if all_query
+                    .iter()
+                    .any(|(k, v)| k == "fetch-owner" && v == "true")
+                {
+                    Some(Owner {
+                        id: "admin".to_string(),
+                        display_name: "admin".to_string(),
+                    })
+                } else {
+                    None
+                }
             } else {
-                None
-            }
-        } else {
-            Some(Owner { id: "admin".to_string(), display_name: "admin".to_string() })
-        },
-    }).collect();
+                Some(Owner {
+                    id: "admin".to_string(),
+                    display_name: "admin".to_string(),
+                })
+            },
+        })
+        .collect();
 
     let xml = if is_v2 {
         let response = ListObjectsV2Response {
@@ -598,9 +738,15 @@ pub async fn list_objects(
             key_count,
             contents,
             common_prefixes: common_prefixes_encoded,
-            continuation_token: all_query.iter().find(|(k, _)| k == "continuation-token").map(|(_, v)| maybe_encode(v.clone(), use_url_encoding)),
+            continuation_token: all_query
+                .iter()
+                .find(|(k, _)| k == "continuation-token")
+                .map(|(_, v)| maybe_encode(v.clone(), use_url_encoding)),
             next_continuation_token: None,
-            start_after: all_query.iter().find(|(k, _)| k == "start-after").map(|(_, v)| maybe_encode(v.clone(), use_url_encoding)),
+            start_after: all_query
+                .iter()
+                .find(|(k, _)| k == "start-after")
+                .map(|(_, v)| maybe_encode(v.clone(), use_url_encoding)),
             encoding_type,
         };
         to_string(&response).map_err(S3Error::internal)?
@@ -608,7 +754,11 @@ pub async fn list_objects(
         let response = ListObjectsV1Response {
             name: bucket,
             prefix: maybe_encode(prefix, use_url_encoding),
-            marker: all_query.iter().find(|(k, _)| k == "marker").map(|(_, v)| maybe_encode(v.clone(), use_url_encoding)).unwrap_or_default(),
+            marker: all_query
+                .iter()
+                .find(|(k, _)| k == "marker")
+                .map(|(_, v)| maybe_encode(v.clone(), use_url_encoding))
+                .unwrap_or_default(),
             max_keys,
             delimiter: delimiter.map(|d| maybe_encode(d, use_url_encoding)),
             is_truncated,
@@ -623,8 +773,9 @@ pub async fn list_objects(
     Ok((
         StatusCode::OK,
         [(axum::http::header::CONTENT_TYPE, "application/xml")],
-        format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n{}", xml)
-    ).into_response())
+        format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n{}", xml),
+    )
+        .into_response())
 }
 
 /// Handler for PUT Create Bucket
@@ -650,9 +801,14 @@ pub async fn create_bucket(
     // so SDK sets isVersioningSupported=false and skips all versioning tests gracefully
     if all_query.iter().any(|(k, _)| k == "versioning") {
         let (_params, _) = validate_auth(
-            &state, method.as_str(), uri.path(), &all_query, &headers,
+            &state,
+            method.as_str(),
+            uri.path(),
+            &all_query,
+            &headers,
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-        ).await?;
+        )
+        .await?;
         return Err(S3Error::new(
             S3ErrorCode::NotImplemented,
             "A header you provided implies functionality that is not implemented",
@@ -663,34 +819,66 @@ pub async fn create_bucket(
     // PUT /bucket?object-lock
     if all_query.iter().any(|(k, _)| k == "object-lock") {
         let (_params, _) = validate_auth(
-            &state, method.as_str(), uri.path(), &all_query, &headers,
+            &state,
+            method.as_str(),
+            uri.path(),
+            &all_query,
+            &headers,
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-        ).await?;
-        let body_bytes = axum::body::to_bytes(body, 1024 * 1024).await
+        )
+        .await?;
+        let body_bytes = axum::body::to_bytes(body, 1024 * 1024)
+            .await
             .map_err(S3Error::internal)?;
         let xml = String::from_utf8_lossy(&body_bytes).to_string();
-        state.bucket_meta.set_object_lock_config(&bucket, xml).await?;
+        state
+            .bucket_meta
+            .set_object_lock_config(&bucket, xml)
+            .await?;
         tracing::info!(bucket = %bucket, "Set object lock configuration");
         return Ok(StatusCode::OK.into_response());
     }
 
     // PUT /bucket?<config sub-resource>: store the XML body
     const CONFIG_PUT_SUB: &[&str] = &[
-        "tagging", "acl", "cors",
-        "website", "logging", "replication", "notification",
-        "accelerate", "requestPayment", "encryption", "intelligent-tiering",
-        "inventory", "metrics", "ownershipControls", "publicAccessBlock",
+        "tagging",
+        "acl",
+        "cors",
+        "website",
+        "logging",
+        "replication",
+        "notification",
+        "accelerate",
+        "requestPayment",
+        "encryption",
+        "intelligent-tiering",
+        "inventory",
+        "metrics",
+        "ownershipControls",
+        "publicAccessBlock",
     ];
-    if let Some((config_type, _)) = all_query.iter().find(|(k, _)| CONFIG_PUT_SUB.contains(&k.as_str())) {
+    if let Some((config_type, _)) = all_query
+        .iter()
+        .find(|(k, _)| CONFIG_PUT_SUB.contains(&k.as_str()))
+    {
         let config_type = config_type.clone();
         let (_params, _) = validate_auth(
-            &state, method.as_str(), uri.path(), &all_query, &headers,
+            &state,
+            method.as_str(),
+            uri.path(),
+            &all_query,
+            &headers,
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-        ).await?;
-        let body_bytes = axum::body::to_bytes(body, 1024 * 1024).await
+        )
+        .await?;
+        let body_bytes = axum::body::to_bytes(body, 1024 * 1024)
+            .await
             .map_err(S3Error::internal)?;
         let xml = String::from_utf8_lossy(&body_bytes).to_string();
-        state.bucket_meta.set_bucket_config(&bucket, &config_type, xml).await?;
+        state
+            .bucket_meta
+            .set_bucket_config(&bucket, &config_type, xml)
+            .await?;
         tracing::info!(bucket = %bucket, config_type = %config_type, "PUT bucket config");
         return Ok(StatusCode::OK.into_response());
     }
@@ -704,10 +892,12 @@ pub async fn create_bucket(
         &all_query,
         &headers,
         "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-    ).await?;
+    )
+    .await?;
 
     // Object lock on bucket creation is not supported
-    if headers.get("x-amz-bucket-object-lock-enabled")
+    if headers
+        .get("x-amz-bucket-object-lock-enabled")
         .and_then(|h| h.to_str().ok())
         .map(|v| v.eq_ignore_ascii_case("true"))
         .unwrap_or(false)
@@ -749,9 +939,14 @@ pub async fn delete_bucket(
     // DELETE /bucket?lifecycle
     if all_query.iter().any(|(k, _)| k == "lifecycle") {
         let (_params, _) = validate_auth(
-            &state, method.as_str(), uri.path(), &all_query, &headers,
+            &state,
+            method.as_str(),
+            uri.path(),
+            &all_query,
+            &headers,
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-        ).await?;
+        )
+        .await?;
         state.bucket_meta.delete_bucket_lifecycle(&bucket).await?;
         tracing::info!(bucket = %bucket, "Delete lifecycle");
         return Ok(StatusCode::NO_CONTENT.into_response());
@@ -759,18 +954,41 @@ pub async fn delete_bucket(
 
     // DELETE /bucket?<config sub-resource> — delete stored config and ack 204
     const CONFIG_DEL_SUB: &[&str] = &[
-        "versioning", "tagging", "cors", "acl",
-        "website", "logging", "replication", "notification",
-        "accelerate", "requestPayment", "encryption", "intelligent-tiering",
-        "inventoryId", "metrics", "ownershipControls", "publicAccessBlock",
+        "versioning",
+        "tagging",
+        "cors",
+        "acl",
+        "website",
+        "logging",
+        "replication",
+        "notification",
+        "accelerate",
+        "requestPayment",
+        "encryption",
+        "intelligent-tiering",
+        "inventoryId",
+        "metrics",
+        "ownershipControls",
+        "publicAccessBlock",
     ];
-    if let Some((config_type, _)) = all_query.iter().find(|(k, _)| CONFIG_DEL_SUB.contains(&k.as_str())) {
+    if let Some((config_type, _)) = all_query
+        .iter()
+        .find(|(k, _)| CONFIG_DEL_SUB.contains(&k.as_str()))
+    {
         let config_type = config_type.clone();
         let (_params, _) = validate_auth(
-            &state, method.as_str(), uri.path(), &all_query, &headers,
+            &state,
+            method.as_str(),
+            uri.path(),
+            &all_query,
+            &headers,
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-        ).await?;
-        state.bucket_meta.delete_bucket_config(&bucket, &config_type).await?;
+        )
+        .await?;
+        state
+            .bucket_meta
+            .delete_bucket_config(&bucket, &config_type)
+            .await?;
         tracing::info!(bucket = %bucket, config_type = %config_type, "Delete bucket config");
         return Ok(StatusCode::NO_CONTENT.into_response());
     }
@@ -784,15 +1002,21 @@ pub async fn delete_bucket(
         &all_query,
         &headers,
         "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-    ).await?;
+    )
+    .await?;
 
     super::validate_policy(&state, &params, method.as_str(), &bucket, None).await?;
 
     if !state.bucket_meta.bucket_exists(&bucket).await? {
-        return Err(S3Error::new(S3ErrorCode::NoSuchBucket, "The specified bucket does not exist", StatusCode::NOT_FOUND));
+        return Err(S3Error::new(
+            S3ErrorCode::NoSuchBucket,
+            "The specified bucket does not exist",
+            StatusCode::NOT_FOUND,
+        ));
     }
 
-    let force_delete = headers.get("x-minio-force-delete")
+    let force_delete = headers
+        .get("x-minio-force-delete")
         .and_then(|h| h.to_str().ok())
         .map(|v| v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
@@ -834,12 +1058,20 @@ pub async fn bucket_post_handler(
 
     // Check if it's a multipart form (Presigned POST)
     if let Some(content_type) = headers.get(axum::http::header::CONTENT_TYPE) {
-        if content_type.to_str().unwrap_or("").contains("multipart/form-data") {
+        if content_type
+            .to_str()
+            .unwrap_or("")
+            .contains("multipart/form-data")
+        {
             return presigned_post(bucket, state, headers, body).await;
         }
     }
 
-    Err(S3Error::new(S3ErrorCode::MethodNotAllowed, "The specified method is not allowed against this resource.", StatusCode::METHOD_NOT_ALLOWED))
+    Err(S3Error::new(
+        S3ErrorCode::MethodNotAllowed,
+        "The specified method is not allowed against this resource.",
+        StatusCode::METHOD_NOT_ALLOWED,
+    ))
 }
 
 async fn presigned_post(
@@ -850,16 +1082,29 @@ async fn presigned_post(
 ) -> Result<axum::response::Response, S3Error> {
     tracing::info!(bucket = %bucket, "Presigned POST");
 
-    let content_type = headers.get(axum::http::header::CONTENT_TYPE)
+    let content_type = headers
+        .get(axum::http::header::CONTENT_TYPE)
         .and_then(|h| h.to_str().ok())
-        .ok_or_else(|| S3Error::new(S3ErrorCode::InvalidArgument, "Missing Content-Type", StatusCode::BAD_REQUEST))?;
+        .ok_or_else(|| {
+            S3Error::new(
+                S3ErrorCode::InvalidArgument,
+                "Missing Content-Type",
+                StatusCode::BAD_REQUEST,
+            )
+        })?;
 
     let boundary = content_type
         .split(';')
         .find(|s| s.trim().starts_with("boundary="))
         .and_then(|s| s.trim().split('=').nth(1))
         .map(|s| s.trim().trim_matches('"'))
-        .ok_or_else(|| S3Error::new(S3ErrorCode::InvalidArgument, "Missing boundary in Content-Type", StatusCode::BAD_REQUEST))?;
+        .ok_or_else(|| {
+            S3Error::new(
+                S3ErrorCode::InvalidArgument,
+                "Missing boundary in Content-Type",
+                StatusCode::BAD_REQUEST,
+            )
+        })?;
 
     let mut multipart = multer::Multipart::new(body.into_data_stream(), boundary);
 
@@ -879,24 +1124,42 @@ async fn presigned_post(
         }
     }
 
-    let key = key.ok_or_else(|| S3Error::new(S3ErrorCode::InvalidArgument, "Missing key in form", StatusCode::BAD_REQUEST))?;
-    let data = file_data.ok_or_else(|| S3Error::new(S3ErrorCode::InvalidArgument, "Missing file in form", StatusCode::BAD_REQUEST))?;
+    let key = key.ok_or_else(|| {
+        S3Error::new(
+            S3ErrorCode::InvalidArgument,
+            "Missing key in form",
+            StatusCode::BAD_REQUEST,
+        )
+    })?;
+    let data = file_data.ok_or_else(|| {
+        S3Error::new(
+            S3ErrorCode::InvalidArgument,
+            "Missing file in form",
+            StatusCode::BAD_REQUEST,
+        )
+    })?;
 
     use sha2::Digest;
     let sha256 = hex::encode(sha2::Sha256::digest(&data));
 
-    let (size, md5) = state.storage.put_bytes(&bucket, &key, data, &sha256).await?;
+    let (size, md5) = state
+        .storage
+        .put_bytes(&bucket, &key, data, &sha256)
+        .await?;
 
-    state.bucket_meta.save_object(S3ObjectMetadata {
-        bucket: bucket.clone(),
-        key: key.clone(),
-        size,
-        content_type: content_type_val,
-        checksum: md5,
-        metadata: None,
-        storage_class: None,
-        created_at: chrono::Utc::now(),
-    }).await?;
+    state
+        .bucket_meta
+        .save_object(S3ObjectMetadata {
+            bucket: bucket.clone(),
+            key: key.clone(),
+            size,
+            content_type: content_type_val,
+            checksum: md5,
+            metadata: None,
+            storage_class: None,
+            created_at: chrono::Utc::now(),
+        })
+        .await?;
 
     Ok(StatusCode::NO_CONTENT.into_response())
 }
@@ -910,7 +1173,8 @@ async fn delete_objects(
     headers: axum::http::HeaderMap,
     body: axum::body::Body,
 ) -> Result<axum::response::Response, S3Error> {
-    let body_bytes = axum::body::to_bytes(body, 1024 * 1024).await
+    let body_bytes = axum::body::to_bytes(body, 1024 * 1024)
+        .await
         .map_err(S3Error::internal)?;
 
     use sha2::Digest;
@@ -925,12 +1189,18 @@ async fn delete_objects(
         &all_query,
         &headers,
         &payload_hash,
-    ).await?;
+    )
+    .await?;
 
     super::validate_policy(&state, &params, method.as_str(), &bucket, None).await?;
 
-    let req: DeleteObjectsRequest = quick_xml::de::from_reader(&body_bytes[..])
-        .map_err(|e| S3Error::new(S3ErrorCode::MalformedXML, format!("Invalid Delete XML: {}", e), StatusCode::BAD_REQUEST))?;
+    let req: DeleteObjectsRequest = quick_xml::de::from_reader(&body_bytes[..]).map_err(|e| {
+        S3Error::new(
+            S3ErrorCode::MalformedXML,
+            format!("Invalid Delete XML: {}", e),
+            StatusCode::BAD_REQUEST,
+        )
+    })?;
 
     let mut deleted = Vec::new();
     for obj in req.objects {
@@ -940,14 +1210,21 @@ async fn delete_objects(
     }
 
     // quiet=true omits successfully deleted entries but still requires a 200 + XML body
-    let response_deleted = if req.quiet.unwrap_or(false) { vec![] } else { deleted };
-    let response = DeleteObjectsResponse { deleted: response_deleted };
+    let response_deleted = if req.quiet.unwrap_or(false) {
+        vec![]
+    } else {
+        deleted
+    };
+    let response = DeleteObjectsResponse {
+        deleted: response_deleted,
+    };
     let xml = to_string(&response).map_err(S3Error::internal)?;
     Ok((
         StatusCode::OK,
         [(axum::http::header::CONTENT_TYPE, "application/xml")],
-        format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n{}", xml)
-    ).into_response())
+        format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n{}", xml),
+    )
+        .into_response())
 }
 
 async fn get_bucket_policy(
@@ -965,7 +1242,8 @@ async fn get_bucket_policy(
         &all_query,
         &headers,
         "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-    ).await?;
+    )
+    .await?;
 
     super::validate_policy(&state, &params, method.as_str(), &bucket, None).await?;
 
@@ -973,7 +1251,11 @@ async fn get_bucket_policy(
     if let Some(policy) = policy {
         Ok(axum::Json(policy).into_response())
     } else {
-        Err(S3Error::new(S3ErrorCode::NoSuchBucketPolicy, "The bucket policy does not exist.", StatusCode::NOT_FOUND))
+        Err(S3Error::new(
+            S3ErrorCode::NoSuchBucketPolicy,
+            "The bucket policy does not exist.",
+            StatusCode::NOT_FOUND,
+        ))
     }
 }
 
@@ -987,7 +1269,8 @@ async fn put_bucket_policy(
     body: axum::body::Body,
 ) -> Result<axum::response::Response, S3Error> {
     // For PUT policy, we need the body hash
-    let body_bytes = axum::body::to_bytes(body, 1024 * 1024).await
+    let body_bytes = axum::body::to_bytes(body, 1024 * 1024)
+        .await
         .map_err(S3Error::internal)?;
 
     use sha2::Digest;
@@ -1002,12 +1285,19 @@ async fn put_bucket_policy(
         &all_query,
         &headers,
         &payload_hash,
-    ).await?;
+    )
+    .await?;
 
     super::validate_policy(&state, &params, method.as_str(), &bucket, None).await?;
 
     let policy: crate::metadata::bucket::BucketPolicy = serde_json::from_slice(&body_bytes)
-        .map_err(|e| S3Error::new(S3ErrorCode::MalformedPolicy, format!("Invalid policy JSON: {}", e), StatusCode::BAD_REQUEST))?;
+        .map_err(|e| {
+            S3Error::new(
+                S3ErrorCode::MalformedPolicy,
+                format!("Invalid policy JSON: {}", e),
+                StatusCode::BAD_REQUEST,
+            )
+        })?;
 
     state.bucket_meta.set_bucket_policy(&bucket, policy).await?;
 
@@ -1029,12 +1319,17 @@ async fn get_bucket_location(
         &all_query,
         &headers,
         "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-    ).await?;
+    )
+    .await?;
 
     super::validate_policy(&state, &params, method.as_str(), &bucket, None).await?;
 
     if !state.bucket_meta.bucket_exists(&bucket).await? {
-        return Err(S3Error::new(S3ErrorCode::NoSuchBucket, "The specified bucket does not exist", StatusCode::NOT_FOUND));
+        return Err(S3Error::new(
+            S3ErrorCode::NoSuchBucket,
+            "The specified bucket does not exist",
+            StatusCode::NOT_FOUND,
+        ));
     }
 
     let response = GetBucketLocationResponse {
@@ -1045,8 +1340,9 @@ async fn get_bucket_location(
     Ok((
         StatusCode::OK,
         [(axum::http::header::CONTENT_TYPE, "application/xml")],
-        format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n{}", xml)
-    ).into_response())
+        format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n{}", xml),
+    )
+        .into_response())
 }
 
 async fn delete_bucket_policy(
@@ -1064,7 +1360,8 @@ async fn delete_bucket_policy(
         &all_query,
         &headers,
         "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-    ).await?;
+    )
+    .await?;
 
     super::validate_policy(&state, &params, method.as_str(), &bucket, None).await?;
 
@@ -1082,13 +1379,25 @@ async fn list_multipart_uploads(
     headers: axum::http::HeaderMap,
 ) -> Result<axum::response::Response, S3Error> {
     let (params, _) = validate_auth(
-        &state, method.as_str(), uri.path(), &all_query, &headers,
+        &state,
+        method.as_str(),
+        uri.path(),
+        &all_query,
+        &headers,
         "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-    ).await?;
+    )
+    .await?;
     super::validate_policy(&state, &params, method.as_str(), &bucket, None).await?;
 
-    let prefix = all_query.iter().find(|(k, _)| k == "prefix").map(|(_, v)| v.as_str()).unwrap_or("");
-    let uploads = state.multipart_meta.list_multipart_uploads(&bucket, prefix).await?;
+    let prefix = all_query
+        .iter()
+        .find(|(k, _)| k == "prefix")
+        .map(|(_, v)| v.as_str())
+        .unwrap_or("");
+    let uploads = state
+        .multipart_meta
+        .list_multipart_uploads(&bucket, prefix)
+        .await?;
 
     let mut xml = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
@@ -1104,13 +1413,19 @@ async fn list_multipart_uploads(
              <Owner><ID>admin</ID><DisplayName>admin</DisplayName></Owner>\
              <StorageClass>STANDARD</StorageClass>\
              <Initiated>{}</Initiated></Upload>",
-            u.key, u.upload_id,
+            u.key,
+            u.upload_id,
             u.initiated.format("%Y-%m-%dT%H:%M:%S.000Z")
         ));
     }
     xml.push_str("</ListMultipartUploadsResult>");
 
-    Ok((StatusCode::OK, [(axum::http::header::CONTENT_TYPE, "application/xml")], xml).into_response())
+    Ok((
+        StatusCode::OK,
+        [(axum::http::header::CONTENT_TYPE, "application/xml")],
+        xml,
+    )
+        .into_response())
 }
 
 async fn get_bucket_lifecycle(
@@ -1122,16 +1437,22 @@ async fn get_bucket_lifecycle(
     headers: axum::http::HeaderMap,
 ) -> Result<axum::response::Response, S3Error> {
     let (_params, _) = validate_auth(
-        &state, method.as_str(), uri.path(), &all_query, &headers,
+        &state,
+        method.as_str(),
+        uri.path(),
+        &all_query,
+        &headers,
         "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-    ).await?;
+    )
+    .await?;
 
     match state.bucket_meta.get_bucket_lifecycle(&bucket).await? {
         Some(xml) => Ok((
             StatusCode::OK,
             [(axum::http::header::CONTENT_TYPE, "application/xml")],
             xml,
-        ).into_response()),
+        )
+            .into_response()),
         None => Err(S3Error::new(
             S3ErrorCode::NoSuchLifecycleConfiguration,
             "The lifecycle configuration does not exist.",
@@ -1149,18 +1470,24 @@ async fn put_bucket_lifecycle(
     headers: axum::http::HeaderMap,
     body: axum::body::Body,
 ) -> Result<axum::response::Response, S3Error> {
-    let body_bytes = axum::body::to_bytes(body, 1024 * 1024).await
+    let body_bytes = axum::body::to_bytes(body, 1024 * 1024)
+        .await
         .map_err(S3Error::internal)?;
 
     use sha2::Digest;
     let payload_hash = hex::encode(sha2::Sha256::new().chain_update(&body_bytes).finalize());
 
     let (_params, _) = validate_auth(
-        &state, method.as_str(), uri.path(), &all_query, &headers, &payload_hash,
-    ).await?;
+        &state,
+        method.as_str(),
+        uri.path(),
+        &all_query,
+        &headers,
+        &payload_hash,
+    )
+    .await?;
 
-    let xml = String::from_utf8(body_bytes.to_vec())
-        .map_err(S3Error::internal)?;
+    let xml = String::from_utf8(body_bytes.to_vec()).map_err(S3Error::internal)?;
     state.bucket_meta.set_bucket_lifecycle(&bucket, xml).await?;
     tracing::info!(bucket = %bucket, "PUT lifecycle");
     Ok(StatusCode::OK.into_response())
@@ -1170,6 +1497,7 @@ async fn get_metrics() -> Result<axum::response::Response, S3Error> {
     Ok((
         StatusCode::OK,
         [(axum::http::header::CONTENT_TYPE, "text/plain")],
-        "maxios3_metrics 1\n".to_string()
-    ).into_response())
+        "maxios3_metrics 1\n".to_string(),
+    )
+        .into_response())
 }
