@@ -1,7 +1,7 @@
-/// User metadata definitions for the MaxIOs3 server.
-/// This file defines the `UserMetadataEngine` trait and the `S3User` data structure.
-/// It provides the interface for retrieving and creating user accounts, 
-/// which are essential for SigV4 authentication and access control.
+//! User metadata definitions for the MaxIOs3 server.
+//! This file defines the `UserMetadataEngine` trait and the `S3User` data structure.
+//! It provides the interface for retrieving and creating user accounts, 
+//! which are essential for SigV4 authentication and access control.
 
 use async_trait::async_trait;
 use anyhow::Result;

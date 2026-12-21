@@ -1,7 +1,7 @@
-/// Request handlers for S3 multipart upload operations.
-/// This file contains Axum handlers for initiating, uploading parts, and completing multipart uploads.
-/// It also handles single-part PUT object requests by delegating to the appropriate storage logic.
-/// All operations are protected by SigV4 authentication and bucket policy checks.
+//! Request handlers for S3 multipart upload operations.
+//! This file contains Axum handlers for initiating, uploading parts, and completing multipart uploads.
+//! It also handles single-part PUT object requests by delegating to the appropriate storage logic.
+//! All operations are protected by SigV4 authentication and bucket policy checks.
 
 use std::sync::Arc;
 use std::collections::HashMap;
@@ -90,6 +90,7 @@ struct CopyPartResponse {
 }
 
 /// Handler for PUT /bucket/key?tagging — set object tags
+#[allow(clippy::too_many_arguments)] // Axum extractors
 async fn put_object_tagging(
     method: axum::http::Method,
     uri: axum::http::Uri,
@@ -101,13 +102,13 @@ async fn put_object_tagging(
     body: axum::body::Body,
 ) -> Result<impl IntoResponse, S3Error> {
     let (params, _) = validate_auth(
-        &state, method.as_str(), &uri.path(), &all_query, &headers,
+        &state, method.as_str(), uri.path(), &all_query, &headers,
         "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
     ).await?;
     super::validate_policy(&state, &params, method.as_str(), &bucket, Some(&key)).await?;
 
-    let body_bytes = axum::body::to_bytes(body, usize::MAX).await.map_err(|e| S3Error::internal(e))?;
-    let body_str = std::str::from_utf8(&body_bytes).map_err(|e| S3Error::internal(e))?;
+    let body_bytes = axum::body::to_bytes(body, usize::MAX).await.map_err(S3Error::internal)?;
+    let body_str = std::str::from_utf8(&body_bytes).map_err(S3Error::internal)?;
 
     // Parse <Tagging><TagSet><Tag><Key>k</Key><Value>v</Value></Tag>...</TagSet></Tagging>
     let mut tag_pairs: Vec<(String, String)> = Vec::new();
@@ -120,19 +121,19 @@ async fn put_object_tagging(
     loop {
         match reader.read_event() {
             Ok(quick_xml::events::Event::Start(e)) => match e.name().as_ref() {
-                b"Key" => { in_key = true; key_buf.clear(); }
-                b"Value" => { in_val = true; val_buf.clear(); }
+                "Key" => { in_key = true; key_buf.clear(); }
+                "Value" => { in_val = true; val_buf.clear(); }
                 _ => {}
             },
             Ok(quick_xml::events::Event::Text(e)) => {
-                let text = e.unescape().unwrap_or_default().to_string();
+                let text = e.xml10_content().to_string();
                 if in_key { key_buf.push_str(&text); }
                 if in_val { val_buf.push_str(&text); }
             }
             Ok(quick_xml::events::Event::End(e)) => match e.name().as_ref() {
-                b"Key" => { in_key = false; }
-                b"Value" => { in_val = false; }
-                b"Tag" => { tag_pairs.push((key_buf.clone(), val_buf.clone())); }
+                "Key" => { in_key = false; }
+                "Value" => { in_val = false; }
+                "Tag" => { tag_pairs.push((key_buf.clone(), val_buf.clone())); }
                 _ => {}
             },
             Ok(quick_xml::events::Event::Eof) => break,
@@ -187,7 +188,7 @@ async fn put_object_tagging(
         .and_then(|s| serde_json::from_str(s).ok())
         .unwrap_or_default();
 
-    let tags_json = serde_json::to_string(&tags).map_err(|e| S3Error::internal(e))?;
+    let tags_json = serde_json::to_string(&tags).map_err(S3Error::internal)?;
     meta_map.insert("_s3_tags".to_string(), tags_json);
     meta.metadata = serde_json::to_string(&meta_map).ok();
 
@@ -251,7 +252,7 @@ pub async fn put_handler(
                 .ok_or_else(|| S3Error::new(S3ErrorCode::NoSuchKey, "Source object not found", StatusCode::NOT_FOUND))?;
 
             let (size, md5) = state.storage.copy_to_part(src_bucket, &src_key, upload_id, part_number).await
-                .map_err(|e| S3Error::internal(e))?;
+                .map_err(S3Error::internal)?;
 
             state.multipart_meta.save_part(upload_id, MultipartPart {
                 part_number,
@@ -264,7 +265,7 @@ pub async fn put_handler(
                 last_modified: now.format("%Y-%m-%dT%H:%M:%S.000Z").to_string(),
                 etag: format!("\"{}\"", md5),
             };
-            let xml = quick_xml::se::to_string(&response).map_err(|e| S3Error::internal(e))?;
+            let xml = quick_xml::se::to_string(&response).map_err(S3Error::internal)?;
 
             // Also attach the source object's size to metadata for completeness (not strictly needed)
             let _ = src_meta.size;
@@ -279,11 +280,11 @@ pub async fn put_handler(
         tracing::info!(upload_id = %upload_id, part = part_number, "Upload Part (Streaming)");
         let (size, md5) = if expected_payload_hash == "STREAMING-AWS4-HMAC-SHA256-PAYLOAD" {
             let raw = axum::body::to_bytes(body, usize::MAX).await
-                .map_err(|e| S3Error::internal(e))?;
+                .map_err(S3Error::internal)?;
             let decoded = decode_aws_chunked(&raw)
-                .map_err(|e| S3Error::internal(e))?;
+                .map_err(S3Error::internal)?;
             state.storage.put_part(upload_id, part_number, axum::body::Body::from(bytes::Bytes::from(decoded)), "UNSIGNED-PAYLOAD").await
-                .map_err(|e| S3Error::internal(e))?
+                .map_err(S3Error::internal)?
         } else {
             state.storage.put_part(upload_id, part_number, body, &expected_payload_hash).await
                 .map_err(|e| {
@@ -376,7 +377,7 @@ pub async fn put_handler(
             last_modified: now.format("%Y-%m-%dT%H:%M:%S.000Z").to_string(),
             etag: format!("\"{}\"", src_meta.checksum),
         };
-        let xml = quick_xml::se::to_string(&response).map_err(|e| S3Error::internal(e))?;
+        let xml = quick_xml::se::to_string(&response).map_err(S3Error::internal)?;
         Ok((
             StatusCode::OK,
             [(axum::http::header::CONTENT_TYPE, "application/xml")],
@@ -392,7 +393,7 @@ pub async fn put_handler(
             tracing::info!(bucket = %bucket, key = %key, "PUT Snowball (auto-extract)");
             // Buffer the entire body
             let body_bytes = axum::body::to_bytes(body, usize::MAX).await
-                .map_err(|e| S3Error::internal(e))?;
+                .map_err(S3Error::internal)?;
 
             // Parse tar in a blocking thread (tar::Archive is not Send)
             let extracted: Vec<(String, bytes::Bytes)> = tokio::task::spawn_blocking(move || {
@@ -429,12 +430,12 @@ pub async fn put_handler(
                 Ok::<_, std::io::Error>(result)
             })
             .await
-            .map_err(|e| S3Error::internal(e))?
-            .map_err(|e| S3Error::internal(e))?;
+            .map_err(S3Error::internal)?
+            .map_err(S3Error::internal)?;
 
             for (entry_key, data_bytes) in extracted {
                 let (size, md5) = state.storage.put_bytes(&bucket, &entry_key, data_bytes, "UNSIGNED-PAYLOAD").await
-                    .map_err(|e| S3Error::internal(e))?;
+                    .map_err(S3Error::internal)?;
                 state.bucket_meta.save_object(S3ObjectMetadata {
                     bucket: bucket.clone(),
                     key: entry_key,
@@ -471,22 +472,22 @@ pub async fn put_handler(
 
             let (size, md5) = if expected_payload_hash == "STREAMING-AWS4-HMAC-SHA256-PAYLOAD" {
                 let raw = axum::body::to_bytes(body, usize::MAX).await
-                    .map_err(|e| S3Error::internal(e))?;
+                    .map_err(S3Error::internal)?;
                 let decoded = decode_aws_chunked(&raw)
-                    .map_err(|e| S3Error::internal(e))?;
+                    .map_err(S3Error::internal)?;
                 if let Some((algo, ref expected_b64)) = provided_checksum {
                     validate_amz_checksum(algo, &decoded, expected_b64)?;
                 }
                 state.storage.put_bytes(&bucket, &key, bytes::Bytes::from(decoded), "UNSIGNED-PAYLOAD").await
-                    .map_err(|e| S3Error::internal(e))?
+                    .map_err(S3Error::internal)?
             } else if provided_checksum.is_some() {
                 // Buffer to validate checksum
                 let data = axum::body::to_bytes(body, usize::MAX).await
-                    .map_err(|e| S3Error::internal(e))?;
+                    .map_err(S3Error::internal)?;
                 let (algo, ref expected_b64) = provided_checksum.as_ref().unwrap();
                 validate_amz_checksum(algo, &data, expected_b64)?;
                 state.storage.put_bytes(&bucket, &key, data, &expected_payload_hash).await
-                    .map_err(|e| S3Error::internal(e))?
+                    .map_err(S3Error::internal)?
             } else {
                 state.storage.put(&bucket, &key, body, &expected_payload_hash).await
                     .map_err(|e| {
@@ -507,7 +508,7 @@ pub async fn put_handler(
                     return Err(S3Error::new(S3ErrorCode::InvalidDigest, "The Content-MD5 you specified is not valid.", StatusCode::BAD_REQUEST));
                 }
                 let computed_md5_bytes = hex::decode(&md5)
-                    .map_err(|e| S3Error::internal(e))?;
+                    .map_err(S3Error::internal)?;
                 if provided_md5_bytes != computed_md5_bytes {
                     return Err(S3Error::new(S3ErrorCode::BadDigest, "The Content-MD5 you specified did not match what we received.", StatusCode::BAD_REQUEST));
                 }
@@ -745,12 +746,13 @@ fn parse_where_conditions(expr: &str) -> Vec<(String, String)> {
             let lhs = part[..eq_pos].trim();
             let rhs = part[eq_pos + 1..].trim();
             if let Some(col) = extract_col_name(lhs) {
-                let val = if rhs.starts_with('\'') && rhs.ends_with('\'') {
-                    rhs[1..rhs.len() - 1].to_string()
-                } else if rhs.starts_with('"') && rhs.ends_with('"') {
-                    rhs[1..rhs.len() - 1].to_string()
-                } else {
-                    rhs.to_string()
+                // Strip a matching pair of single or double quotes. The length
+                // check keeps a lone quote character from panicking on the slice.
+                let val = match rhs.chars().next() {
+                    Some(q @ ('\'' | '"')) if rhs.len() >= 2 && rhs.ends_with(q) => {
+                        rhs[1..rhs.len() - 1].to_string()
+                    }
+                    _ => rhs.to_string(),
                 };
                 conditions.push((col, val));
             }
@@ -797,7 +799,7 @@ fn process_csv_select(
     let select_all = select_clause == "*";
     let select_cols: Vec<String> = if !select_all {
         expression[7..from_pos].split(',')
-            .filter_map(|c| extract_col_name(c))
+            .filter_map(extract_col_name)
             .collect()
     } else { Vec::new() };
 
@@ -859,8 +861,8 @@ async fn select_object_content(
     body: axum::body::Body,
 ) -> Result<impl IntoResponse, S3Error> {
     // Parse request XML
-    let body_bytes = axum::body::to_bytes(body, usize::MAX).await.map_err(|e| S3Error::internal(e))?;
-    let body_str = std::str::from_utf8(&body_bytes).map_err(|e| S3Error::internal(e))?;
+    let body_bytes = axum::body::to_bytes(body, usize::MAX).await.map_err(S3Error::internal)?;
+    let body_str = std::str::from_utf8(&body_bytes).map_err(S3Error::internal)?;
 
     // Extract fields from XML using quick_xml
     let mut expression = String::new();
@@ -878,7 +880,7 @@ async fn select_object_content(
     loop {
         match reader.read_event() {
             Ok(quick_xml::events::Event::Start(e)) => {
-                let name = std::str::from_utf8(e.name().as_ref()).unwrap_or("").to_string();
+                let name = e.name().as_ref().to_string();
                 match name.as_str() {
                     "InputSerialization" => { in_input = true; in_output = false; }
                     "OutputSerialization" => { in_output = true; in_input = false; }
@@ -887,13 +889,13 @@ async fn select_object_content(
                 current_tag = name;
             }
             Ok(quick_xml::events::Event::End(e)) => {
-                let name_bytes = e.name();
-                let name = std::str::from_utf8(name_bytes.as_ref()).unwrap_or("");
+                let name_ref = e.name();
+                let name = name_ref.as_ref();
                 if name == "InputSerialization" { in_input = false; }
                 if name == "OutputSerialization" { in_output = false; }
             }
             Ok(quick_xml::events::Event::Text(e)) => {
-                let text = e.unescape().unwrap_or_default().to_string();
+                let text = e.xml10_content().to_string();
                 match current_tag.as_str() {
                     "Expression" => { expression = text; }
                     "FileHeaderInfo" if in_input => { file_header_info = text; }
@@ -914,8 +916,8 @@ async fn select_object_content(
     let obj_body = state.storage.get(&bucket, &key).await
         .map_err(|_| S3Error::new(S3ErrorCode::NoSuchKey, "Object not found", StatusCode::NOT_FOUND))?;
     let obj_bytes = axum::body::to_bytes(obj_body, usize::MAX).await
-        .map_err(|e| S3Error::internal(e))?;
-    let obj_str = std::str::from_utf8(&obj_bytes).map_err(|e| S3Error::internal(e))?;
+        .map_err(S3Error::internal)?;
+    let obj_str = std::str::from_utf8(&obj_bytes).map_err(S3Error::internal)?;
 
     let bytes_scanned = obj_bytes.len() as u64;
 
@@ -1016,7 +1018,7 @@ pub async fn post_handler(
             key: key.clone(),
             upload_id,
         };
-        let xml = quick_xml::se::to_string(&response).map_err(|e| S3Error::internal(e))?;
+        let xml = quick_xml::se::to_string(&response).map_err(S3Error::internal)?;
         Ok((
             StatusCode::OK,
             [(axum::http::header::CONTENT_TYPE, "application/xml")],
@@ -1121,7 +1123,7 @@ pub async fn post_handler(
             etag: format!("\"{}\"", etag),
         };
 
-        let xml = quick_xml::se::to_string(&response).map_err(|e| S3Error::internal(e))?;
+        let xml = quick_xml::se::to_string(&response).map_err(S3Error::internal)?;
         Ok((
             StatusCode::OK,
             [(axum::http::header::CONTENT_TYPE, "application/xml")],

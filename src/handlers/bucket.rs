@@ -1,7 +1,7 @@
-/// Request handlers for S3 bucket-level operations.
-/// This file contains Axum handlers for listing buckets, creating/deleting buckets,
-/// and listing objects within a bucket. It also implements the management of
-/// bucket policies, allowing users to get, set, and delete JSON-based access controls.
+//! Request handlers for S3 bucket-level operations.
+//! This file contains Axum handlers for listing buckets, creating/deleting buckets,
+//! and listing objects within a bucket. It also implements the management of
+//! bucket policies, allowing users to get, set, and delete JSON-based access controls.
 
 use std::sync::Arc;
 use axum::{
@@ -180,7 +180,7 @@ pub async fn list_buckets(
         },
     };
 
-    let xml = to_string(&response).map_err(|e| S3Error::internal(e))?;
+    let xml = to_string(&response).map_err(S3Error::internal)?;
     Ok((
         StatusCode::OK,
         [(axum::http::header::CONTENT_TYPE, "application/xml")],
@@ -603,7 +603,7 @@ pub async fn list_objects(
             start_after: all_query.iter().find(|(k, _)| k == "start-after").map(|(_, v)| maybe_encode(v.clone(), use_url_encoding)),
             encoding_type,
         };
-        to_string(&response).map_err(|e| S3Error::internal(e))?
+        to_string(&response).map_err(S3Error::internal)?
     } else {
         let response = ListObjectsV1Response {
             name: bucket,
@@ -617,7 +617,7 @@ pub async fn list_objects(
             next_marker: None,
             encoding_type,
         };
-        to_string(&response).map_err(|e| S3Error::internal(e))?
+        to_string(&response).map_err(S3Error::internal)?
     };
 
     Ok((
@@ -667,7 +667,7 @@ pub async fn create_bucket(
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
         ).await?;
         let body_bytes = axum::body::to_bytes(body, 1024 * 1024).await
-            .map_err(|e| S3Error::internal(e))?;
+            .map_err(S3Error::internal)?;
         let xml = String::from_utf8_lossy(&body_bytes).to_string();
         state.bucket_meta.set_object_lock_config(&bucket, xml).await?;
         tracing::info!(bucket = %bucket, "Set object lock configuration");
@@ -688,7 +688,7 @@ pub async fn create_bucket(
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
         ).await?;
         let body_bytes = axum::body::to_bytes(body, 1024 * 1024).await
-            .map_err(|e| S3Error::internal(e))?;
+            .map_err(S3Error::internal)?;
         let xml = String::from_utf8_lossy(&body_bytes).to_string();
         state.bucket_meta.set_bucket_config(&bucket, &config_type, xml).await?;
         tracing::info!(bucket = %bucket, config_type = %config_type, "PUT bucket config");
@@ -867,15 +867,15 @@ async fn presigned_post(
     let mut file_data = None;
     let mut content_type_val = "application/octet-stream".to_string();
 
-    while let Some(field) = multipart.next_field().await.map_err(|e| S3Error::internal(e))? {
+    while let Some(field) = multipart.next_field().await.map_err(S3Error::internal)? {
         let name = field.name().unwrap_or("").to_string();
         if name == "key" {
-            key = Some(field.text().await.map_err(|e| S3Error::internal(e))?);
+            key = Some(field.text().await.map_err(S3Error::internal)?);
         } else if name == "file" {
             if let Some(ct) = field.content_type() {
                 content_type_val = ct.to_string();
             }
-            file_data = Some(field.bytes().await.map_err(|e| S3Error::internal(e))?);
+            file_data = Some(field.bytes().await.map_err(S3Error::internal)?);
         }
     }
 
@@ -911,7 +911,7 @@ async fn delete_objects(
     body: axum::body::Body,
 ) -> Result<axum::response::Response, S3Error> {
     let body_bytes = axum::body::to_bytes(body, 1024 * 1024).await
-        .map_err(|e| S3Error::internal(e))?;
+        .map_err(S3Error::internal)?;
 
     use sha2::Digest;
     let mut hasher = sha2::Sha256::new();
@@ -942,7 +942,7 @@ async fn delete_objects(
     // quiet=true omits successfully deleted entries but still requires a 200 + XML body
     let response_deleted = if req.quiet.unwrap_or(false) { vec![] } else { deleted };
     let response = DeleteObjectsResponse { deleted: response_deleted };
-    let xml = to_string(&response).map_err(|e| S3Error::internal(e))?;
+    let xml = to_string(&response).map_err(S3Error::internal)?;
     Ok((
         StatusCode::OK,
         [(axum::http::header::CONTENT_TYPE, "application/xml")],
@@ -988,7 +988,7 @@ async fn put_bucket_policy(
 ) -> Result<axum::response::Response, S3Error> {
     // For PUT policy, we need the body hash
     let body_bytes = axum::body::to_bytes(body, 1024 * 1024).await
-        .map_err(|e| S3Error::internal(e))?;
+        .map_err(S3Error::internal)?;
 
     use sha2::Digest;
     let mut hasher = sha2::Sha256::new();
@@ -1041,7 +1041,7 @@ async fn get_bucket_location(
         location: "us-east-1".to_string(),
     };
 
-    let xml = to_string(&response).map_err(|e| S3Error::internal(e))?;
+    let xml = to_string(&response).map_err(S3Error::internal)?;
     Ok((
         StatusCode::OK,
         [(axum::http::header::CONTENT_TYPE, "application/xml")],
@@ -1150,7 +1150,7 @@ async fn put_bucket_lifecycle(
     body: axum::body::Body,
 ) -> Result<axum::response::Response, S3Error> {
     let body_bytes = axum::body::to_bytes(body, 1024 * 1024).await
-        .map_err(|e| S3Error::internal(e))?;
+        .map_err(S3Error::internal)?;
 
     use sha2::Digest;
     let payload_hash = hex::encode(sha2::Sha256::new().chain_update(&body_bytes).finalize());
@@ -1160,7 +1160,7 @@ async fn put_bucket_lifecycle(
     ).await?;
 
     let xml = String::from_utf8(body_bytes.to_vec())
-        .map_err(|e| S3Error::internal(e))?;
+        .map_err(S3Error::internal)?;
     state.bucket_meta.set_bucket_lifecycle(&bucket, xml).await?;
     tracing::info!(bucket = %bucket, "PUT lifecycle");
     Ok(StatusCode::OK.into_response())

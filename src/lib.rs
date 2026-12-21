@@ -1,6 +1,6 @@
-/// Library entry point for the MaxIOs3 project.
-/// It defines the core modules and exports key types used throughout the application.
-/// This file also contains the `AppState` struct, which is shared across all request handlers.
+//! Library entry point for the MaxIOs3 project.
+//! It defines the core modules and exports key types used throughout the application.
+//! This file also contains the `AppState` struct, which is shared across all request handlers.
 
 pub mod error;
 pub mod metadata;

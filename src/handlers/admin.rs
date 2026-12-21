@@ -55,7 +55,7 @@ async fn require_admin(
 ) -> Result<(), S3Error> {
     let (params, _) = validate_auth(state, method, uri, query, headers, "UNSIGNED-PAYLOAD").await?;
     let user = state.user_meta.get_user(&params.access_key).await
-        .map_err(|e| S3Error::internal(e))?
+        .map_err(S3Error::internal)?
         .ok_or_else(|| S3Error::new(S3ErrorCode::AccessDenied, "User not found", StatusCode::FORBIDDEN))?;
     if user.user_id != "admin" {
         return Err(S3Error::new(S3ErrorCode::AccessDenied, "Admin access required", StatusCode::FORBIDDEN));
@@ -75,7 +75,7 @@ pub async fn list_users(
 ) -> Result<impl IntoResponse, S3Error> {
     require_admin(&state, method.as_str(), uri.path(), &all_query, &headers).await?;
 
-    let users = state.user_meta.list_users().await.map_err(|e| S3Error::internal(e))?;
+    let users = state.user_meta.list_users().await.map_err(S3Error::internal)?;
     let map: HashMap<String, UserInfo> = users.into_iter().map(|u| {
         let status = if u.is_active { "enabled" } else { "disabled" };
         let info = UserInfo {
@@ -108,12 +108,12 @@ pub async fn add_user(
         .ok_or_else(|| S3Error::new(S3ErrorCode::InvalidArgument, "Missing accessKey query parameter", StatusCode::BAD_REQUEST))?;
 
     let body_bytes = axum::body::to_bytes(body, usize::MAX).await
-        .map_err(|e| S3Error::internal(e))?;
+        .map_err(S3Error::internal)?;
     let req: AddUserRequest = serde_json::from_slice(&body_bytes)
         .map_err(|e| S3Error::new(S3ErrorCode::InvalidArgument, format!("Invalid JSON body: {}", e), StatusCode::BAD_REQUEST))?;
 
     state.user_meta.create_user(&access_key, &req.secret_key, &req.user_id).await
-        .map_err(|e| S3Error::internal(e))?;
+        .map_err(S3Error::internal)?;
 
     Ok(StatusCode::OK)
 }
@@ -134,7 +134,7 @@ pub async fn remove_user(
         .ok_or_else(|| S3Error::new(S3ErrorCode::InvalidArgument, "Missing accessKey query parameter", StatusCode::BAD_REQUEST))?;
 
     state.user_meta.delete_user(&access_key).await
-        .map_err(|e| S3Error::internal(e))?;
+        .map_err(S3Error::internal)?;
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -170,7 +170,7 @@ pub async fn set_user_status(
     };
 
     state.user_meta.set_user_active(&access_key, is_active).await
-        .map_err(|e| S3Error::internal(e))?;
+        .map_err(S3Error::internal)?;
 
     Ok(StatusCode::OK)
 }

@@ -1,8 +1,8 @@
-/// PostgreSQL implementation of the metadata engines for the MaxIOs3 server.
-/// This file contains the `PostgresMetadata` struct, which implements the
-/// `BucketMetadataEngine`, `MultipartMetadataEngine`, and `UserMetadataEngine` traits.
-/// It is functionally equivalent to `SqliteMetadata` but targets PostgreSQL,
-/// enabling concurrent writes and multi-node deployments.
+//! PostgreSQL implementation of the metadata engines for the MaxIOs3 server.
+//! This file contains the `PostgresMetadata` struct, which implements the
+//! `BucketMetadataEngine`, `MultipartMetadataEngine`, and `UserMetadataEngine` traits.
+//! It is functionally equivalent to `SqliteMetadata` but targets PostgreSQL,
+//! enabling concurrent writes and multi-node deployments.
 
 use async_trait::async_trait;
 use anyhow::Result;

@@ -1,7 +1,7 @@
-/// Multipart upload metadata definitions for the MaxIOs3 server.
-/// This file defines the `MultipartMetadataEngine` trait and associated data structures.
-/// It includes definitions for multipart parts and upload sessions, 
-/// as well as methods for initiating, saving parts, and completing uploads.
+//! Multipart upload metadata definitions for the MaxIOs3 server.
+//! This file defines the `MultipartMetadataEngine` trait and associated data structures.
+//! It includes definitions for multipart parts and upload sessions, 
+//! as well as methods for initiating, saving parts, and completing uploads.
 
 use async_trait::async_trait;
 use anyhow::Result;

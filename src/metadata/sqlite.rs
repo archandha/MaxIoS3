@@ -1,8 +1,8 @@
-/// SQLite implementation of the metadata engines for the MaxIOs3 server.
-/// This file contains the `SqliteMetadata` struct, which implements the
-/// `BucketMetadataEngine`, `MultipartMetadataEngine`, and `UserMetadataEngine` traits.
-/// It handles all database operations, including table initialization and
-/// CRUD operations for buckets, objects, policies, multipart uploads, and users.
+//! SQLite implementation of the metadata engines for the MaxIOs3 server.
+//! This file contains the `SqliteMetadata` struct, which implements the
+//! `BucketMetadataEngine`, `MultipartMetadataEngine`, and `UserMetadataEngine` traits.
+//! It handles all database operations, including table initialization and
+//! CRUD operations for buckets, objects, policies, multipart uploads, and users.
 
 use async_trait::async_trait;
 use anyhow::Result;

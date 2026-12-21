@@ -1,7 +1,7 @@
-/// Bucket and object metadata definitions for the MaxIOs3 server.
-/// This file defines the `BucketMetadataEngine` trait and associated data structures.
-/// It includes definitions for bucket and object metadata, as well as
-/// the structures required for S3-compatible bucket policies.
+//! Bucket and object metadata definitions for the MaxIOs3 server.
+//! This file defines the `BucketMetadataEngine` trait and associated data structures.
+//! It includes definitions for bucket and object metadata, as well as
+//! the structures required for S3-compatible bucket policies.
 
 use async_trait::async_trait;
 use anyhow::Result;
