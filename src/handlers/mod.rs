@@ -6,6 +6,31 @@ use crate::{AppState, S3Error, S3ErrorCode, S3User, SigV4Params};
 use axum::http::StatusCode;
 use std::collections::HashMap;
 
+/// Rejects a bucket name or object key that the storage engine would refuse.
+///
+/// The storage engine validates these too and is the authority — this exists so
+/// that a malformed name comes back as a 400 with an S3 error code, rather than
+/// surfacing as a 500 from deep inside the filesystem layer.
+pub fn validate_names(bucket: &str, key: Option<&str>) -> Result<(), S3Error> {
+    crate::storage::validate_bucket_name(bucket).map_err(|e| {
+        S3Error::new(
+            S3ErrorCode::InvalidBucketName,
+            e.to_string(),
+            StatusCode::BAD_REQUEST,
+        )
+    })?;
+    if let Some(key) = key {
+        crate::storage::validate_object_key(key).map_err(|e| {
+            S3Error::new(
+                S3ErrorCode::InvalidKey,
+                e.to_string(),
+                StatusCode::BAD_REQUEST,
+            )
+        })?;
+    }
+    Ok(())
+}
+
 pub mod admin;
 pub mod bucket;
 pub mod multipart;

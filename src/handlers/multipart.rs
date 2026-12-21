@@ -243,6 +243,7 @@ pub async fn put_handler(
     headers: axum::http::HeaderMap,
     body: axum::body::Body,
 ) -> Result<impl IntoResponse, S3Error> {
+    super::validate_names(&bucket, Some(&key))?;
     // PUT /bucket/key?tagging — set object tags
     if all_query.iter().any(|(k, _)| k == "tagging") {
         return put_object_tagging(method, uri, bucket, key, all_query, state, headers, body)
@@ -870,6 +871,7 @@ pub async fn list_parts_handler(
     State(state): State<Arc<AppState>>,
     _headers: axum::http::HeaderMap,
 ) -> Result<impl IntoResponse, S3Error> {
+    super::validate_names(&bucket, Some(&key))?;
     let query_map: HashMap<String, String> = all_query.iter().cloned().collect();
     let upload_id = query_map.get("uploadId").ok_or_else(|| {
         S3Error::new(
@@ -1342,6 +1344,7 @@ pub async fn post_handler(
     headers: axum::http::HeaderMap,
     body: axum::body::Body,
 ) -> Result<impl IntoResponse, S3Error> {
+    super::validate_names(&bucket, Some(&key))?;
     let payload_hash = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"; // SHA256 of empty string
 
     let query_map: HashMap<String, String> = all_query.iter().cloned().collect();

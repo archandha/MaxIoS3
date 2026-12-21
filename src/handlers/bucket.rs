@@ -209,6 +209,7 @@ pub async fn list_objects(
     State(state): State<Arc<AppState>>,
     headers: axum::http::HeaderMap,
 ) -> Result<axum::response::Response, S3Error> {
+    super::validate_names(&bucket, None)?;
     if all_query.iter().any(|(k, _)| k == "policy") {
         return get_bucket_policy(method, uri, bucket, all_query, state, headers).await;
     }
@@ -788,6 +789,7 @@ pub async fn create_bucket(
     headers: axum::http::HeaderMap,
     body: axum::body::Body,
 ) -> Result<axum::response::Response, S3Error> {
+    super::validate_names(&bucket, None)?;
     if all_query.iter().any(|(k, _)| k == "policy") {
         return put_bucket_policy(method, uri, bucket, all_query, state, headers, body).await;
     }
@@ -932,6 +934,7 @@ pub async fn delete_bucket(
     State(state): State<Arc<AppState>>,
     headers: axum::http::HeaderMap,
 ) -> Result<axum::response::Response, S3Error> {
+    super::validate_names(&bucket, None)?;
     if all_query.iter().any(|(k, _)| k == "policy") {
         return delete_bucket_policy(method, uri, bucket, all_query, state, headers).await;
     }
@@ -1052,6 +1055,7 @@ pub async fn bucket_post_handler(
     headers: axum::http::HeaderMap,
     body: axum::body::Body,
 ) -> Result<axum::response::Response, S3Error> {
+    super::validate_names(&bucket, None)?;
     if all_query.iter().any(|(k, _)| k == "delete") {
         return delete_objects(method, uri, bucket, all_query, state, headers, body).await;
     }
