@@ -1,0 +1,7 @@
+# Revisions to skip in `git blame`.
+# Enable locally with:
+#   git config blame.ignoreRevsFile .git-blame-ignore-revs
+# GitHub picks this file up automatically.
+
+# style: apply cargo fmt to the whole tree
+0ce53dd07d89f650be15dc3ea3d130fc58c7b2ed
