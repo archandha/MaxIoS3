@@ -1,0 +1,142 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-D warnings"
+
+jobs:
+  # ── Fast feedback: formatting and lint ──────────────────────────────────────
+  lint:
+    name: Format & Clippy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: cargo fmt --check
+        run: cargo fmt --all -- --check
+
+      - name: cargo clippy
+        run: cargo clippy --all-targets --all-features -- -D warnings
+
+  # ── Unit tests ──────────────────────────────────────────────────────────────
+  test:
+    name: Unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: cargo test
+        run: cargo test --all-features --verbose
+
+  # ── End-to-end smoke test against a real S3 client ──────────────────────────
+  # Unit tests cannot cover SigV4 signing, multipart assembly or pre-signed
+  # URLs, because those only exist once a real client talks to a real socket.
+  # This job boots the server and drives it with the AWS CLI, once per
+  # metadata backend. PostgreSQL runs as a service container.
+  smoke:
+    name: Smoke test (${{ matrix.backend }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - backend: sqlite
+            database_url: "sqlite:./ci-metadata.db"
+          - backend: postgres
+            database_url: "postgres://maxios3:maxios3@localhost:5432/maxios3db"
+
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: maxios3
+          POSTGRES_PASSWORD: maxios3
+          POSTGRES_DB: maxios3db
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U maxios3"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build server
+        run: cargo build --locked
+
+      - name: Start server
+        env:
+          STORAGE_ROOT: ./ci-data
+          DATABASE_URL: ${{ matrix.database_url }}
+          PORT: "3000"
+          LOG_LEVEL: info
+        run: |
+          mkdir -p ./ci-data
+          ./target/debug/maxios3 > server.log 2>&1 &
+          echo "SERVER_PID=$!" >> "$GITHUB_ENV"
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:3000/minio/health/live >/dev/null 2>&1; then
+              echo "Server is up after ${i}s"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "Server did not become ready in time" >&2
+          cat server.log >&2
+          exit 1
+
+      - name: S3 round trip via AWS CLI
+        env:
+          AWS_ACCESS_KEY_ID: AKIAIOSFODNN7EXAMPLE
+          AWS_SECRET_ACCESS_KEY: wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY
+          AWS_DEFAULT_REGION: us-east-1
+          AWS_EC2_METADATA_DISABLED: "true"
+          ENDPOINT: http://127.0.0.1:3000
+        run: bash .github/scripts/smoke-test.sh
+
+      - name: Server log
+        if: always()
+        run: cat server.log || true
+
+      - name: Stop server
+        if: always()
+        run: kill "$SERVER_PID" 2>/dev/null || true
+
+  # ── Known security advisories in the dependency tree ────────────────────────
+  # Dependabot opens PRs for new releases; this catches a dependency that is
+  # current but has an open RUSTSEC advisory.
+  audit:
+    name: Security audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
