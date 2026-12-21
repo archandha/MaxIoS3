@@ -29,11 +29,11 @@ pub struct SigV4Params {
 impl SigV4Params {
     /// Parses the Authorization header string into SigV4Params
     pub fn parse(header: &str) -> Result<Self> {
-        if !header.starts_with("AWS4-HMAC-SHA256 ") {
+        let Some(rest) = header.strip_prefix("AWS4-HMAC-SHA256 ") else {
             return Err(anyhow!("Invalid authorization algorithm"));
-        }
+        };
 
-        let parts: Vec<&str> = header[17..].split(',').collect();
+        let parts: Vec<&str> = rest.split(',').collect();
         let mut params = HashMap::new();
 
         for part in parts {
@@ -46,10 +46,14 @@ impl SigV4Params {
         let credential = params
             .get("Credential")
             .ok_or_else(|| anyhow!("Missing Credential"))?;
-        let cred_parts: Vec<&str> = credential.splitn(2, '/').collect();
-
-        let access_key = cred_parts[0].to_string();
-        let credential_scope = cred_parts[1].to_string();
+        // A Credential is "<access-key>/<scope>". Splitting an unknown string
+        // and indexing [1] panics when the client omits the slash, so the
+        // absence of a scope has to be an error, not an index.
+        let (access_key, credential_scope) = credential
+            .split_once('/')
+            .ok_or_else(|| anyhow!("Malformed Credential: expected <access-key>/<scope>"))?;
+        let access_key = access_key.to_string();
+        let credential_scope = credential_scope.to_string();
 
         let signed_headers = params
             .get("SignedHeaders")
@@ -86,9 +90,11 @@ impl SigV4Params {
         let credential = query
             .get("X-Amz-Credential")
             .ok_or_else(|| anyhow!("Missing X-Amz-Credential"))?;
-        let cred_parts: Vec<&str> = credential.splitn(2, '/').collect();
-        let access_key = cred_parts[0].to_string();
-        let credential_scope = cred_parts[1].to_string();
+        let (access_key, credential_scope) = credential
+            .split_once('/')
+            .ok_or_else(|| anyhow!("Malformed X-Amz-Credential: expected <access-key>/<scope>"))?;
+        let access_key = access_key.to_string();
+        let credential_scope = credential_scope.to_string();
 
         let amz_date = query
             .get("X-Amz-Date")
