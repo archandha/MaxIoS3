@@ -444,16 +444,32 @@ pub async fn validate_policy(
             &resource_arn,
         );
 
-        if result == crate::auth::policy::PolicyResult::Deny {
-            return Err(S3Error::new(
-                S3ErrorCode::AccessDenied,
-                "Access denied by bucket policy",
-                StatusCode::FORBIDDEN,
-            ));
+        match result {
+            // An explicit Deny always wins, for the owner as much as anyone.
+            crate::auth::policy::PolicyResult::Deny => {
+                return Err(S3Error::new(
+                    S3ErrorCode::AccessDenied,
+                    "Access denied by bucket policy",
+                    StatusCode::FORBIDDEN,
+                ));
+            }
+            crate::auth::policy::PolicyResult::Allow => {}
+            // No statement matched. In S3 that is a denial for everyone except
+            // the bucket owner, who keeps access so that setting a policy can
+            // never lock the owner out of their own bucket. A bucket created
+            // before ownership was recorded has no owner, so nobody gets the
+            // exemption there and the policy has to allow the access outright.
+            crate::auth::policy::PolicyResult::Default => {
+                let owner = state.bucket_meta.get_bucket_owner(bucket).await?;
+                if owner.as_deref() != Some(params.access_key.as_str()) {
+                    return Err(S3Error::new(
+                        S3ErrorCode::AccessDenied,
+                        "Access denied: the bucket policy does not allow this action",
+                        StatusCode::FORBIDDEN,
+                    ));
+                }
+            }
         }
-
-        // In S3, if a policy exists, it must explicitly Allow the action if it's not the owner.
-        // For simplicity, we'll just enforce Deny for now if explicitly denied.
     }
     Ok(())
 }

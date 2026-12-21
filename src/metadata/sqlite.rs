@@ -26,6 +26,7 @@ impl SqliteMetadata {
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS buckets (
                 name TEXT PRIMARY KEY,
+                owner TEXT,
                 created_at DATETIME DEFAULT CURRENT_TIMESTAMP
             )",
         )
@@ -49,6 +50,9 @@ impl SqliteMetadata {
         .await?;
 
         // Ensure columns exist (for existing databases)
+        let _ = sqlx::query("ALTER TABLE buckets ADD COLUMN owner TEXT")
+            .execute(&pool)
+            .await;
         let _ = sqlx::query("ALTER TABLE objects ADD COLUMN metadata TEXT")
             .execute(&pool)
             .await;
@@ -161,9 +165,10 @@ impl SqliteMetadata {
 
 #[async_trait]
 impl BucketMetadataEngine for SqliteMetadata {
-    async fn create_bucket(&self, name: &str) -> Result<()> {
-        sqlx::query("INSERT OR IGNORE INTO buckets (name) VALUES (?)")
+    async fn create_bucket(&self, name: &str, owner: &str) -> Result<()> {
+        sqlx::query("INSERT OR IGNORE INTO buckets (name, owner) VALUES (?, ?)")
             .bind(name)
+            .bind(owner)
             .execute(&self.pool)
             .await?;
         Ok(())
@@ -186,10 +191,19 @@ impl BucketMetadataEngine for SqliteMetadata {
     }
 
     async fn list_buckets(&self) -> Result<Vec<S3BucketMetadata>> {
-        let rows = sqlx::query_as::<_, S3BucketMetadata>("SELECT name, created_at FROM buckets")
-            .fetch_all(&self.pool)
-            .await?;
+        let rows =
+            sqlx::query_as::<_, S3BucketMetadata>("SELECT name, owner, created_at FROM buckets")
+                .fetch_all(&self.pool)
+                .await?;
         Ok(rows)
+    }
+
+    async fn get_bucket_owner(&self, bucket: &str) -> Result<Option<String>> {
+        let row = sqlx::query("SELECT owner FROM buckets WHERE name = ?")
+            .bind(bucket)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row.and_then(|r| r.get::<Option<String>, _>("owner")))
     }
 
     async fn bucket_exists(&self, name: &str) -> Result<bool> {
@@ -552,10 +566,60 @@ impl UserMetadataEngine for SqliteMetadata {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::metadata::bucket::BucketMetadataEngine;
     use crate::metadata::user::UserMetadataEngine;
 
     async fn in_memory_db() -> SqliteMetadata {
         SqliteMetadata::new("sqlite::memory:").await.unwrap()
+    }
+
+    // ── bucket ownership ──────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn test_create_bucket_records_its_owner() {
+        let db = in_memory_db().await;
+        db.create_bucket("photos", "AKIAALICE").await.unwrap();
+        assert_eq!(
+            db.get_bucket_owner("photos").await.unwrap().as_deref(),
+            Some("AKIAALICE")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_get_bucket_owner_of_unknown_bucket_is_none() {
+        let db = in_memory_db().await;
+        assert!(db.get_bucket_owner("nosuchbucket").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn test_list_buckets_carries_the_owner() {
+        let db = in_memory_db().await;
+        db.create_bucket("alpha", "AKIAALICE").await.unwrap();
+        db.create_bucket("beta", "AKIABOB").await.unwrap();
+
+        let mut buckets = db.list_buckets().await.unwrap();
+        buckets.sort_by(|a, b| a.name.cmp(&b.name));
+        assert_eq!(buckets[0].owner.as_deref(), Some("AKIAALICE"));
+        assert_eq!(buckets[1].owner.as_deref(), Some("AKIABOB"));
+    }
+
+    #[tokio::test]
+    async fn test_owner_survives_a_bucket_created_before_ownership_existed() {
+        // Simulates a database written by an older build: the row is inserted
+        // with no owner, exactly as the pre-migration INSERT did. Such a bucket
+        // must read back as owner-less rather than failing.
+        let db = in_memory_db().await;
+        sqlx::query("INSERT INTO buckets (name) VALUES (?)")
+            .bind("legacy")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+
+        assert!(db.get_bucket_owner("legacy").await.unwrap().is_none());
+        let buckets = db.list_buckets().await.unwrap();
+        assert_eq!(buckets.len(), 1);
+        assert_eq!(buckets[0].name, "legacy");
+        assert!(buckets[0].owner.is_none());
     }
 
     #[tokio::test]

@@ -882,7 +882,7 @@ pub async fn create_bucket(
 
     tracing::info!(bucket = %bucket, "Create Bucket");
 
-    let (_params, _) = validate_auth(
+    let (params, _) = validate_auth(
         &state,
         method.as_str(),
         uri.path(),
@@ -914,7 +914,10 @@ pub async fn create_bucket(
         ));
     }
 
-    state.bucket_meta.create_bucket(&bucket).await?;
+    state
+        .bucket_meta
+        .create_bucket(&bucket, &params.access_key)
+        .await?;
     state.storage.create_bucket(&bucket).await?;
 
     Ok(StatusCode::OK.into_response())

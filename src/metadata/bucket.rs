@@ -11,6 +11,12 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Serialize, Deserialize, Clone, sqlx::FromRow)]
 pub struct S3BucketMetadata {
     pub name: String,
+    /// Access key of the user that created the bucket.
+    ///
+    /// Optional because buckets created before ownership was recorded have no
+    /// owner. Those are treated as owned by nobody, which under the policy
+    /// rules means a policy, if one exists, must allow the access explicitly.
+    pub owner: Option<String>,
     pub created_at: DateTime<Utc>,
 }
 
@@ -50,7 +56,11 @@ pub struct PolicyStatement {
 
 #[async_trait]
 pub trait BucketMetadataEngine: Send + Sync {
-    async fn create_bucket(&self, name: &str) -> Result<()>;
+    /// Creates a bucket owned by `owner`, which is the caller's access key.
+    async fn create_bucket(&self, name: &str, owner: &str) -> Result<()>;
+
+    /// The access key that created the bucket, if it was recorded.
+    async fn get_bucket_owner(&self, bucket: &str) -> Result<Option<String>>;
     async fn delete_bucket(&self, name: &str) -> Result<()>;
     async fn list_buckets(&self) -> Result<Vec<S3BucketMetadata>>;
     async fn bucket_exists(&self, name: &str) -> Result<bool>;
