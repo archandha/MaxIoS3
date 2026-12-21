@@ -3,8 +3,8 @@
 //! It supports matching principals, actions, and resources with wildcard support.
 //! The `PolicyEvaluator` determines if a request should be allowed or denied based on the defined policies.
 
-use serde_json::Value;
 use crate::metadata::bucket::BucketPolicy;
+use serde_json::Value;
 
 pub struct PolicyEvaluator;
 
@@ -40,7 +40,9 @@ impl PolicyEvaluator {
                 if let Some(aws) = obj.get("AWS") {
                     match aws {
                         Value::String(s) => s == "*" || s == principal_arn,
-                        Value::Array(arr) => arr.iter().any(|v| v.as_str() == Some("*") || v.as_str() == Some(principal_arn)),
+                        Value::Array(arr) => arr
+                            .iter()
+                            .any(|v| v.as_str() == Some("*") || v.as_str() == Some(principal_arn)),
                         _ => false,
                     }
                 } else {

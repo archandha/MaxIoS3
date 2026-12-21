@@ -6,16 +6,14 @@
 use std::sync::Arc;
 
 use axum::{
-    routing::{get, put, delete, post, head},
-    Router,
-    http::StatusCode,
     extract::{Path, Query, State},
+    http::StatusCode,
+    routing::{delete, get, head, post, put},
+    Router,
 };
 use maxios3::{
-    FileSystemStorage, SqliteMetadata, PostgresMetadata,
-    BucketMetadataEngine, MultipartMetadataEngine,
-    SignatureValidator, AppState, UserMetadataEngine,
-    Config, handlers
+    handlers, AppState, BucketMetadataEngine, Config, FileSystemStorage, MultipartMetadataEngine,
+    PostgresMetadata, SignatureValidator, SqliteMetadata, UserMetadataEngine,
 };
 
 #[tokio::main]
@@ -37,7 +35,9 @@ async fn main() -> anyhow::Result<()> {
         Arc<dyn BucketMetadataEngine>,
         Arc<dyn MultipartMetadataEngine>,
         Arc<dyn UserMetadataEngine>,
-    ) = if config.database_url.starts_with("postgres://") || config.database_url.starts_with("postgresql://") {
+    ) = if config.database_url.starts_with("postgres://")
+        || config.database_url.starts_with("postgresql://")
+    {
         tracing::info!("Using PostgreSQL metadata backend");
         let meta = Arc::new(PostgresMetadata::new(&config.database_url).await?);
         (meta.clone(), meta.clone(), meta)
@@ -50,11 +50,13 @@ async fn main() -> anyhow::Result<()> {
     // Create a default user for development if none exists
     if user_meta.get_user("AKIAIOSFODNN7EXAMPLE").await?.is_none() {
         tracing::info!("Creating default development user...");
-        user_meta.create_user(
-            "AKIAIOSFODNN7EXAMPLE",
-            "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
-            "admin"
-        ).await?;
+        user_meta
+            .create_user(
+                "AKIAIOSFODNN7EXAMPLE",
+                "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+                "admin",
+            )
+            .await?;
     }
 
     let auth = SignatureValidator::new();
@@ -64,7 +66,7 @@ async fn main() -> anyhow::Result<()> {
         bucket_meta,
         multipart_meta,
         user_meta,
-        auth
+        auth,
     });
 
     // Spawn background Garbage Collection task
@@ -76,7 +78,11 @@ async fn main() -> anyhow::Result<()> {
             tracing::info!("Running Multipart Garbage Collection...");
 
             // Clean up uploads older than 24 hours (86400 seconds)
-            match gc_state.multipart_meta.find_stale_multipart_uploads(86400).await {
+            match gc_state
+                .multipart_meta
+                .find_stale_multipart_uploads(86400)
+                .await
+            {
                 Ok(stale_ids) => {
                     for upload_id in stale_ids {
                         tracing::warn!(upload_id = %upload_id, "Cleaning up stale multipart upload");
@@ -141,7 +147,8 @@ async fn main() -> anyhow::Result<()> {
 
     if let (Some(cert_path), Some(key_path)) = (&config.tls_cert, &config.tls_key) {
         tracing::info!("Server running on https://{} (TLS enabled)", addr);
-        let tls_config = axum_server::tls_rustls::RustlsConfig::from_pem_file(cert_path, key_path).await?;
+        let tls_config =
+            axum_server::tls_rustls::RustlsConfig::from_pem_file(cert_path, key_path).await?;
         axum_server::bind_rustls(addr, tls_config)
             .serve(app.into_make_service())
             .await?;

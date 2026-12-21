@@ -4,13 +4,13 @@
 //! It handles all database operations, including table initialization and
 //! CRUD operations for buckets, objects, policies, multipart uploads, and users.
 
-use async_trait::async_trait;
-use anyhow::Result;
-use sqlx::{SqlitePool, Row, sqlite::SqliteConnectOptions};
-use std::str::FromStr;
 use crate::metadata::bucket::{BucketMetadataEngine, S3BucketMetadata, S3ObjectMetadata};
 use crate::metadata::multipart::{MultipartMetadataEngine, MultipartPart, MultipartUpload};
-use crate::metadata::user::{UserMetadataEngine, S3User};
+use crate::metadata::user::{S3User, UserMetadataEngine};
+use anyhow::Result;
+use async_trait::async_trait;
+use sqlx::{sqlite::SqliteConnectOptions, Row, SqlitePool};
+use std::str::FromStr;
 
 pub struct SqliteMetadata {
     pool: SqlitePool,
@@ -18,8 +18,7 @@ pub struct SqliteMetadata {
 
 impl SqliteMetadata {
     pub async fn new(database_url: &str) -> Result<Self> {
-        let options = SqliteConnectOptions::from_str(database_url)?
-            .create_if_missing(true);
+        let options = SqliteConnectOptions::from_str(database_url)?.create_if_missing(true);
 
         let pool = SqlitePool::connect_with(options).await?;
 
@@ -28,8 +27,10 @@ impl SqliteMetadata {
             "CREATE TABLE IF NOT EXISTS buckets (
                 name TEXT PRIMARY KEY,
                 created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-            )"
-        ).execute(&pool).await?;
+            )",
+        )
+        .execute(&pool)
+        .await?;
 
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS objects (
@@ -42,12 +43,18 @@ impl SqliteMetadata {
                 storage_class TEXT,
                 created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
                 PRIMARY KEY (bucket, key)
-            )"
-        ).execute(&pool).await?;
+            )",
+        )
+        .execute(&pool)
+        .await?;
 
         // Ensure columns exist (for existing databases)
-        let _ = sqlx::query("ALTER TABLE objects ADD COLUMN metadata TEXT").execute(&pool).await;
-        let _ = sqlx::query("ALTER TABLE objects ADD COLUMN storage_class TEXT").execute(&pool).await;
+        let _ = sqlx::query("ALTER TABLE objects ADD COLUMN metadata TEXT")
+            .execute(&pool)
+            .await;
+        let _ = sqlx::query("ALTER TABLE objects ADD COLUMN storage_class TEXT")
+            .execute(&pool)
+            .await;
 
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS multipart_uploads (
@@ -58,12 +65,20 @@ impl SqliteMetadata {
                 content_type TEXT,
                 storage_class TEXT,
                 created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-            )"
-        ).execute(&pool).await?;
+            )",
+        )
+        .execute(&pool)
+        .await?;
 
-        let _ = sqlx::query("ALTER TABLE multipart_uploads ADD COLUMN metadata TEXT").execute(&pool).await;
-        let _ = sqlx::query("ALTER TABLE multipart_uploads ADD COLUMN content_type TEXT").execute(&pool).await;
-        let _ = sqlx::query("ALTER TABLE multipart_uploads ADD COLUMN storage_class TEXT").execute(&pool).await;
+        let _ = sqlx::query("ALTER TABLE multipart_uploads ADD COLUMN metadata TEXT")
+            .execute(&pool)
+            .await;
+        let _ = sqlx::query("ALTER TABLE multipart_uploads ADD COLUMN content_type TEXT")
+            .execute(&pool)
+            .await;
+        let _ = sqlx::query("ALTER TABLE multipart_uploads ADD COLUMN storage_class TEXT")
+            .execute(&pool)
+            .await;
 
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS multipart_parts (
@@ -72,8 +87,10 @@ impl SqliteMetadata {
                 size INTEGER,
                 checksum TEXT,
                 PRIMARY KEY (upload_id, part_number)
-            )"
-        ).execute(&pool).await?;
+            )",
+        )
+        .execute(&pool)
+        .await?;
 
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS users (
@@ -82,40 +99,50 @@ impl SqliteMetadata {
                 user_id TEXT,
                 is_active BOOLEAN DEFAULT 1,
                 created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-            )"
-        ).execute(&pool).await?;
+            )",
+        )
+        .execute(&pool)
+        .await?;
 
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS bucket_policies (
                 bucket TEXT PRIMARY KEY,
                 policy TEXT,
                 created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-            )"
-        ).execute(&pool).await?;
+            )",
+        )
+        .execute(&pool)
+        .await?;
 
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS bucket_lifecycle (
                 bucket TEXT PRIMARY KEY,
                 lifecycle TEXT,
                 created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-            )"
-        ).execute(&pool).await?;
+            )",
+        )
+        .execute(&pool)
+        .await?;
 
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS bucket_versioning (
                 bucket TEXT PRIMARY KEY,
                 status TEXT,
                 created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-            )"
-        ).execute(&pool).await?;
+            )",
+        )
+        .execute(&pool)
+        .await?;
 
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS bucket_object_lock (
                 bucket TEXT PRIMARY KEY,
                 config TEXT,
                 created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-            )"
-        ).execute(&pool).await?;
+            )",
+        )
+        .execute(&pool)
+        .await?;
 
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS bucket_configs (
@@ -123,8 +150,10 @@ impl SqliteMetadata {
                 config_type TEXT NOT NULL,
                 xml TEXT NOT NULL,
                 PRIMARY KEY (bucket, config_type)
-            )"
-        ).execute(&pool).await?;
+            )",
+        )
+        .execute(&pool)
+        .await?;
 
         Ok(Self { pool })
     }
@@ -141,18 +170,25 @@ impl BucketMetadataEngine for SqliteMetadata {
     }
 
     async fn delete_bucket(&self, name: &str) -> Result<()> {
-        sqlx::query("DELETE FROM buckets WHERE name = ?").bind(name).execute(&self.pool).await?;
-        sqlx::query("DELETE FROM objects WHERE bucket = ?").bind(name).execute(&self.pool).await?;
-        sqlx::query("DELETE FROM bucket_policies WHERE bucket = ?").bind(name).execute(&self.pool).await?;
+        sqlx::query("DELETE FROM buckets WHERE name = ?")
+            .bind(name)
+            .execute(&self.pool)
+            .await?;
+        sqlx::query("DELETE FROM objects WHERE bucket = ?")
+            .bind(name)
+            .execute(&self.pool)
+            .await?;
+        sqlx::query("DELETE FROM bucket_policies WHERE bucket = ?")
+            .bind(name)
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 
     async fn list_buckets(&self) -> Result<Vec<S3BucketMetadata>> {
-        let rows = sqlx::query_as::<_, S3BucketMetadata>(
-            "SELECT name, created_at FROM buckets"
-        )
-        .fetch_all(&self.pool)
-        .await?;
+        let rows = sqlx::query_as::<_, S3BucketMetadata>("SELECT name, created_at FROM buckets")
+            .fetch_all(&self.pool)
+            .await?;
         Ok(rows)
     }
 
@@ -211,11 +247,15 @@ impl BucketMetadataEngine for SqliteMetadata {
         Ok(())
     }
 
-    async fn get_bucket_policy(&self, bucket: &str) -> Result<Option<crate::metadata::bucket::BucketPolicy>> {
-        let row: Option<(String,)> = sqlx::query_as("SELECT policy FROM bucket_policies WHERE bucket = ?")
-            .bind(bucket)
-            .fetch_optional(&self.pool)
-            .await?;
+    async fn get_bucket_policy(
+        &self,
+        bucket: &str,
+    ) -> Result<Option<crate::metadata::bucket::BucketPolicy>> {
+        let row: Option<(String,)> =
+            sqlx::query_as("SELECT policy FROM bucket_policies WHERE bucket = ?")
+                .bind(bucket)
+                .fetch_optional(&self.pool)
+                .await?;
 
         if let Some((policy_json,)) = row {
             let policy = serde_json::from_str(&policy_json)?;
@@ -225,15 +265,17 @@ impl BucketMetadataEngine for SqliteMetadata {
         }
     }
 
-    async fn set_bucket_policy(&self, bucket: &str, policy: crate::metadata::bucket::BucketPolicy) -> Result<()> {
+    async fn set_bucket_policy(
+        &self,
+        bucket: &str,
+        policy: crate::metadata::bucket::BucketPolicy,
+    ) -> Result<()> {
         let policy_json = serde_json::to_string(&policy)?;
-        sqlx::query(
-            "INSERT OR REPLACE INTO bucket_policies (bucket, policy) VALUES (?, ?)"
-        )
-        .bind(bucket)
-        .bind(policy_json)
-        .execute(&self.pool)
-        .await?;
+        sqlx::query("INSERT OR REPLACE INTO bucket_policies (bucket, policy) VALUES (?, ?)")
+            .bind(bucket)
+            .bind(policy_json)
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 
@@ -246,10 +288,11 @@ impl BucketMetadataEngine for SqliteMetadata {
     }
 
     async fn get_bucket_lifecycle(&self, bucket: &str) -> Result<Option<String>> {
-        let row: Option<(String,)> = sqlx::query_as("SELECT lifecycle FROM bucket_lifecycle WHERE bucket = ?")
-            .bind(bucket)
-            .fetch_optional(&self.pool)
-            .await?;
+        let row: Option<(String,)> =
+            sqlx::query_as("SELECT lifecycle FROM bucket_lifecycle WHERE bucket = ?")
+                .bind(bucket)
+                .fetch_optional(&self.pool)
+                .await?;
         Ok(row.map(|(xml,)| xml))
     }
 
@@ -271,10 +314,11 @@ impl BucketMetadataEngine for SqliteMetadata {
     }
 
     async fn get_bucket_versioning(&self, bucket: &str) -> Result<Option<String>> {
-        let row: Option<(String,)> = sqlx::query_as("SELECT status FROM bucket_versioning WHERE bucket = ?")
-            .bind(bucket)
-            .fetch_optional(&self.pool)
-            .await?;
+        let row: Option<(String,)> =
+            sqlx::query_as("SELECT status FROM bucket_versioning WHERE bucket = ?")
+                .bind(bucket)
+                .fetch_optional(&self.pool)
+                .await?;
         Ok(row.map(|(s,)| s))
     }
 
@@ -288,10 +332,11 @@ impl BucketMetadataEngine for SqliteMetadata {
     }
 
     async fn get_object_lock_config(&self, bucket: &str) -> Result<Option<String>> {
-        let row: Option<(String,)> = sqlx::query_as("SELECT config FROM bucket_object_lock WHERE bucket = ?")
-            .bind(bucket)
-            .fetch_optional(&self.pool)
-            .await?;
+        let row: Option<(String,)> =
+            sqlx::query_as("SELECT config FROM bucket_object_lock WHERE bucket = ?")
+                .bind(bucket)
+                .fetch_optional(&self.pool)
+                .await?;
         Ok(row.map(|(c,)| c))
     }
 
@@ -305,25 +350,24 @@ impl BucketMetadataEngine for SqliteMetadata {
     }
 
     async fn get_bucket_config(&self, bucket: &str, config_type: &str) -> Result<Option<String>> {
-        let row: Option<(String,)> = sqlx::query_as(
-            "SELECT xml FROM bucket_configs WHERE bucket = ? AND config_type = ?"
-        )
-            .bind(bucket)
-            .bind(config_type)
-            .fetch_optional(&self.pool)
-            .await?;
+        let row: Option<(String,)> =
+            sqlx::query_as("SELECT xml FROM bucket_configs WHERE bucket = ? AND config_type = ?")
+                .bind(bucket)
+                .bind(config_type)
+                .fetch_optional(&self.pool)
+                .await?;
         Ok(row.map(|(x,)| x))
     }
 
     async fn set_bucket_config(&self, bucket: &str, config_type: &str, xml: String) -> Result<()> {
         sqlx::query(
-            "INSERT OR REPLACE INTO bucket_configs (bucket, config_type, xml) VALUES (?, ?, ?)"
+            "INSERT OR REPLACE INTO bucket_configs (bucket, config_type, xml) VALUES (?, ?, ?)",
         )
-            .bind(bucket)
-            .bind(config_type)
-            .bind(xml)
-            .execute(&self.pool)
-            .await?;
+        .bind(bucket)
+        .bind(config_type)
+        .bind(xml)
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 
@@ -339,7 +383,14 @@ impl BucketMetadataEngine for SqliteMetadata {
 
 #[async_trait]
 impl MultipartMetadataEngine for SqliteMetadata {
-    async fn initiate_multipart(&self, bucket: &str, key: &str, metadata: Option<String>, content_type: Option<String>, storage_class: Option<String>) -> Result<String> {
+    async fn initiate_multipart(
+        &self,
+        bucket: &str,
+        key: &str,
+        metadata: Option<String>,
+        content_type: Option<String>,
+        storage_class: Option<String>,
+    ) -> Result<String> {
         let upload_id = uuid::Uuid::new_v4().to_string();
         sqlx::query(
             "INSERT INTO multipart_uploads (upload_id, bucket, key, metadata, content_type, storage_class) VALUES (?, ?, ?, ?, ?, ?)"
@@ -358,7 +409,7 @@ impl MultipartMetadataEngine for SqliteMetadata {
     async fn save_part(&self, upload_id: &str, part: MultipartPart) -> Result<()> {
         sqlx::query(
             "INSERT OR REPLACE INTO multipart_parts (upload_id, part_number, size, checksum)
-             VALUES (?, ?, ?, ?)"
+             VALUES (?, ?, ?, ?)",
         )
         .bind(upload_id)
         .bind(part.part_number as i64)
@@ -379,7 +430,7 @@ impl MultipartMetadataEngine for SqliteMetadata {
 
         if let Some(row) = upload_row {
             let parts = sqlx::query_as::<_, MultipartPart>(
-                "SELECT part_number, checksum, size FROM multipart_parts WHERE upload_id = ?"
+                "SELECT part_number, checksum, size FROM multipart_parts WHERE upload_id = ?",
             )
             .bind(upload_id)
             .fetch_all(&self.pool)
@@ -411,7 +462,11 @@ impl MultipartMetadataEngine for SqliteMetadata {
         Ok(())
     }
 
-    async fn list_multipart_uploads(&self, bucket: &str, prefix: &str) -> Result<Vec<crate::metadata::multipart::MultipartUploadSummary>> {
+    async fn list_multipart_uploads(
+        &self,
+        bucket: &str,
+        prefix: &str,
+    ) -> Result<Vec<crate::metadata::multipart::MultipartUploadSummary>> {
         let rows = sqlx::query(
             "SELECT upload_id, bucket, key, created_at FROM multipart_uploads WHERE bucket = ? AND key LIKE ?"
         )
@@ -420,12 +475,15 @@ impl MultipartMetadataEngine for SqliteMetadata {
         .fetch_all(&self.pool)
         .await?;
 
-        Ok(rows.into_iter().map(|r| crate::metadata::multipart::MultipartUploadSummary {
-            upload_id: r.get("upload_id"),
-            bucket: r.get("bucket"),
-            key: r.get("key"),
-            initiated: r.get("created_at"),
-        }).collect())
+        Ok(rows
+            .into_iter()
+            .map(|r| crate::metadata::multipart::MultipartUploadSummary {
+                upload_id: r.get("upload_id"),
+                bucket: r.get("bucket"),
+                key: r.get("key"),
+                initiated: r.get("created_at"),
+            })
+            .collect())
     }
 
     async fn find_stale_multipart_uploads(&self, older_than_seconds: u64) -> Result<Vec<String>> {
@@ -454,7 +512,7 @@ impl UserMetadataEngine for SqliteMetadata {
 
     async fn create_user(&self, access_key: &str, secret_key: &str, user_id: &str) -> Result<()> {
         sqlx::query(
-            "INSERT OR REPLACE INTO users (access_key, secret_key, user_id) VALUES (?, ?, ?)"
+            "INSERT OR REPLACE INTO users (access_key, secret_key, user_id) VALUES (?, ?, ?)",
         )
         .bind(access_key)
         .bind(secret_key)
@@ -466,7 +524,7 @@ impl UserMetadataEngine for SqliteMetadata {
 
     async fn list_users(&self) -> Result<Vec<crate::metadata::user::S3User>> {
         let rows = sqlx::query_as::<_, crate::metadata::user::S3User>(
-            "SELECT access_key, secret_key, user_id, is_active, created_at FROM users"
+            "SELECT access_key, secret_key, user_id, is_active, created_at FROM users",
         )
         .fetch_all(&self.pool)
         .await?;

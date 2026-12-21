@@ -1,7 +1,7 @@
 // Tests for SigV4 authorization header and pre-signed URL query-string parsing.
 
+use crate::auth::SigV4Params;
 use std::collections::HashMap;
-use crate::auth::{SigV4Params};
 
 // ── Header parsing ────────────────────────────────────────────────────────────
 
@@ -10,7 +10,10 @@ fn test_parse_valid_header() {
     let header = "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7/20130524/us-east-1/s3/aws4_request,SignedHeaders=host;x-amz-date,Signature=abcd1234";
     let params = SigV4Params::parse(header).unwrap();
     assert_eq!(params.access_key, "AKIAIOSFODNN7");
-    assert_eq!(params.credential_scope, "20130524/us-east-1/s3/aws4_request");
+    assert_eq!(
+        params.credential_scope,
+        "20130524/us-east-1/s3/aws4_request"
+    );
     assert_eq!(params.signed_headers, vec!["host", "x-amz-date"]);
     assert_eq!(params.signature, "abcd1234");
     assert!(!params.is_presigned);
@@ -45,7 +48,10 @@ fn test_parse_header_missing_signed_headers() {
 fn base_presign_query() -> HashMap<String, String> {
     let mut m = HashMap::new();
     m.insert("X-Amz-Algorithm".into(), "AWS4-HMAC-SHA256".into());
-    m.insert("X-Amz-Credential".into(), "AKIAIOSFODNN7/20130524/us-east-1/s3/aws4_request".into());
+    m.insert(
+        "X-Amz-Credential".into(),
+        "AKIAIOSFODNN7/20130524/us-east-1/s3/aws4_request".into(),
+    );
     m.insert("X-Amz-Date".into(), "20130524T000000Z".into());
     m.insert("X-Amz-Expires".into(), "3600".into());
     m.insert("X-Amz-SignedHeaders".into(), "host".into());

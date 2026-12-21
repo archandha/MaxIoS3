@@ -23,16 +23,13 @@ impl Config {
         Self {
             database_url: env::var("DATABASE_URL")
                 .unwrap_or_else(|_| "sqlite:metadata.db".to_string()),
-            storage_root: env::var("STORAGE_ROOT")
-                .unwrap_or_else(|_| "./data".to_string()),
-            host: env::var("HOST")
-                .unwrap_or_else(|_| "0.0.0.0".to_string()),
+            storage_root: env::var("STORAGE_ROOT").unwrap_or_else(|_| "./data".to_string()),
+            host: env::var("HOST").unwrap_or_else(|_| "0.0.0.0".to_string()),
             port: env::var("PORT")
                 .ok()
                 .and_then(|p| p.parse().ok())
                 .unwrap_or(3000),
-            log_level: env::var("LOG_LEVEL")
-                .unwrap_or_else(|_| "info".to_string()),
+            log_level: env::var("LOG_LEVEL").unwrap_or_else(|_| "info".to_string()),
             tls_cert: env::var("TLS_CERT").ok(),
             tls_key: env::var("TLS_KEY").ok(),
         }

@@ -3,10 +3,10 @@
 //! It includes definitions for bucket and object metadata, as well as
 //! the structures required for S3-compatible bucket policies.
 
-use async_trait::async_trait;
 use anyhow::Result;
+use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use serde::{Serialize, Deserialize};
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Serialize, Deserialize, Clone, sqlx::FromRow)]
 pub struct S3BucketMetadata {

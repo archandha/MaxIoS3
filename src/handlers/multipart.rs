@@ -3,21 +3,21 @@
 //! It also handles single-part PUT object requests by delegating to the appropriate storage logic.
 //! All operations are protected by SigV4 authentication and bucket policy checks.
 
-use std::sync::Arc;
-use std::collections::HashMap;
-use percent_encoding::percent_decode_str;
+use super::validate_auth;
+use crate::{AppState, MultipartPart, MultipartUpload, S3Error, S3ErrorCode, S3ObjectMetadata};
 use axum::{
-    extract::{Path, State, Query},
+    extract::{Path, Query, State},
     http::StatusCode,
     response::IntoResponse,
 };
-use crate::{AppState, S3Error, S3ErrorCode, MultipartPart, S3ObjectMetadata, MultipartUpload};
-use super::validate_auth;
+use percent_encoding::percent_decode_str;
+use std::collections::HashMap;
+use std::sync::Arc;
 
 /// Validate an x-amz-checksum-* value against the provided data.
 /// Returns BadDigest if the checksum doesn't match.
 fn validate_amz_checksum(algo: &str, data: &[u8], expected_b64: &str) -> Result<(), S3Error> {
-    use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+    use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
     let computed_b64 = match algo {
         "crc32" => {
             let crc = crc32fast::hash(data);
@@ -28,11 +28,11 @@ fn validate_amz_checksum(algo: &str, data: &[u8], expected_b64: &str) -> Result<
             BASE64.encode(crc.to_be_bytes())
         }
         "sha1" => {
-            use sha1::{Sha1, Digest};
+            use sha1::{Digest, Sha1};
             BASE64.encode(Sha1::digest(data))
         }
         "sha256" => {
-            use sha2::{Sha256, Digest};
+            use sha2::{Digest, Sha256};
             BASE64.encode(Sha256::digest(data))
         }
         _ => return Ok(()),
@@ -40,7 +40,10 @@ fn validate_amz_checksum(algo: &str, data: &[u8], expected_b64: &str) -> Result<
     if computed_b64 != expected_b64 {
         return Err(S3Error::new(
             S3ErrorCode::BadDigest,
-            format!("The {} you specified did not match what we received.", algo.to_uppercase()),
+            format!(
+                "The {} you specified did not match what we received.",
+                algo.to_uppercase()
+            ),
             StatusCode::BAD_REQUEST,
         ));
     }
@@ -54,7 +57,8 @@ fn decode_aws_chunked(data: &[u8]) -> anyhow::Result<Vec<u8>> {
     let mut result = Vec::new();
     let mut pos = 0;
     while pos < data.len() {
-        let header_end = data[pos..].windows(2)
+        let header_end = data[pos..]
+            .windows(2)
             .position(|w| w == b"\r\n")
             .ok_or_else(|| anyhow::anyhow!("Invalid AWS chunked header"))?;
         let header_bytes = &data[pos..pos + header_end];
@@ -102,12 +106,19 @@ async fn put_object_tagging(
     body: axum::body::Body,
 ) -> Result<impl IntoResponse, S3Error> {
     let (params, _) = validate_auth(
-        &state, method.as_str(), uri.path(), &all_query, &headers,
+        &state,
+        method.as_str(),
+        uri.path(),
+        &all_query,
+        &headers,
         "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-    ).await?;
+    )
+    .await?;
     super::validate_policy(&state, &params, method.as_str(), &bucket, Some(&key)).await?;
 
-    let body_bytes = axum::body::to_bytes(body, usize::MAX).await.map_err(S3Error::internal)?;
+    let body_bytes = axum::body::to_bytes(body, usize::MAX)
+        .await
+        .map_err(S3Error::internal)?;
     let body_str = std::str::from_utf8(&body_bytes).map_err(S3Error::internal)?;
 
     // Parse <Tagging><TagSet><Tag><Key>k</Key><Value>v</Value></Tag>...</TagSet></Tagging>
@@ -121,19 +132,35 @@ async fn put_object_tagging(
     loop {
         match reader.read_event() {
             Ok(quick_xml::events::Event::Start(e)) => match e.name().as_ref() {
-                "Key" => { in_key = true; key_buf.clear(); }
-                "Value" => { in_val = true; val_buf.clear(); }
+                "Key" => {
+                    in_key = true;
+                    key_buf.clear();
+                }
+                "Value" => {
+                    in_val = true;
+                    val_buf.clear();
+                }
                 _ => {}
             },
             Ok(quick_xml::events::Event::Text(e)) => {
                 let text = e.xml10_content().to_string();
-                if in_key { key_buf.push_str(&text); }
-                if in_val { val_buf.push_str(&text); }
+                if in_key {
+                    key_buf.push_str(&text);
+                }
+                if in_val {
+                    val_buf.push_str(&text);
+                }
             }
             Ok(quick_xml::events::Event::End(e)) => match e.name().as_ref() {
-                "Key" => { in_key = false; }
-                "Value" => { in_val = false; }
-                "Tag" => { tag_pairs.push((key_buf.clone(), val_buf.clone())); }
+                "Key" => {
+                    in_key = false;
+                }
+                "Value" => {
+                    in_val = false;
+                }
+                "Tag" => {
+                    tag_pairs.push((key_buf.clone(), val_buf.clone()));
+                }
                 _ => {}
             },
             Ok(quick_xml::events::Event::Eof) => break,
@@ -180,10 +207,20 @@ async fn put_object_tagging(
     let tags: HashMap<String, String> = tag_pairs.into_iter().collect();
 
     // Get existing metadata and update _s3_tags
-    let mut meta = state.bucket_meta.get_object(&bucket, &key).await?
-        .ok_or_else(|| S3Error::new(S3ErrorCode::NoSuchKey, "Object not found", StatusCode::NOT_FOUND))?;
+    let mut meta = state
+        .bucket_meta
+        .get_object(&bucket, &key)
+        .await?
+        .ok_or_else(|| {
+            S3Error::new(
+                S3ErrorCode::NoSuchKey,
+                "Object not found",
+                StatusCode::NOT_FOUND,
+            )
+        })?;
 
-    let mut meta_map: HashMap<String, String> = meta.metadata
+    let mut meta_map: HashMap<String, String> = meta
+        .metadata
         .as_deref()
         .and_then(|s| serde_json::from_str(s).ok())
         .unwrap_or_default();
@@ -208,14 +245,21 @@ pub async fn put_handler(
 ) -> Result<impl IntoResponse, S3Error> {
     // PUT /bucket/key?tagging — set object tags
     if all_query.iter().any(|(k, _)| k == "tagging") {
-        return put_object_tagging(method, uri, bucket, key, all_query, state, headers, body).await
+        return put_object_tagging(method, uri, bucket, key, all_query, state, headers, body)
+            .await
             .map(|r| r.into_response());
     }
 
     // In streaming mode, we rely on the x-amz-content-sha256 header for the signature check.
-    let payload_hash = headers.get("x-amz-content-sha256")
+    let payload_hash = headers
+        .get("x-amz-content-sha256")
         .and_then(|h| h.to_str().ok())
-        .or_else(|| all_query.iter().find(|(k, _)| k == "X-Amz-Content-Sha256").map(|(_, v)| v.as_str()))
+        .or_else(|| {
+            all_query
+                .iter()
+                .find(|(k, _)| k == "X-Amz-Content-Sha256")
+                .map(|(_, v)| v.as_str())
+        })
         .unwrap_or("UNSIGNED-PAYLOAD");
 
     // 1. Validate Auth
@@ -225,8 +269,9 @@ pub async fn put_handler(
         uri.path(),
         &all_query,
         &headers,
-        payload_hash
-    ).await?;
+        payload_hash,
+    )
+    .await?;
 
     super::validate_policy(&state, &params, method.as_str(), &bucket, Some(&key)).await?;
 
@@ -234,31 +279,60 @@ pub async fn put_handler(
 
     // 2. Proceed with Logic (Streaming to disk)
     let upload_id = query_map.get("uploadId");
-    let part_number = query_map.get("partNumber").and_then(|p| p.parse::<u32>().ok());
+    let part_number = query_map
+        .get("partNumber")
+        .and_then(|p| p.parse::<u32>().ok());
 
     if let (Some(upload_id), Some(part_number)) = (upload_id, part_number) {
         // Check for UploadPartCopy: uploadId + partNumber + x-amz-copy-source
-        if let Some(copy_source) = headers.get("x-amz-copy-source").and_then(|h| h.to_str().ok()) {
+        if let Some(copy_source) = headers
+            .get("x-amz-copy-source")
+            .and_then(|h| h.to_str().ok())
+        {
             tracing::info!(upload_id = %upload_id, part = part_number, source = %copy_source, "Upload Part Copy");
 
             let source_path = copy_source.trim_start_matches('/');
             let (full_key, _) = source_path.split_once('?').unwrap_or((source_path, ""));
             let (src_bucket, src_key_encoded) = full_key.split_once('/').ok_or_else(|| {
-                S3Error::new(S3ErrorCode::InvalidArgument, "Invalid copy source", StatusCode::BAD_REQUEST)
+                S3Error::new(
+                    S3ErrorCode::InvalidArgument,
+                    "Invalid copy source",
+                    StatusCode::BAD_REQUEST,
+                )
             })?;
-            let src_key = percent_decode_str(src_key_encoded).decode_utf8_lossy().to_string();
+            let src_key = percent_decode_str(src_key_encoded)
+                .decode_utf8_lossy()
+                .to_string();
 
-            let src_meta = state.bucket_meta.get_object(src_bucket, &src_key).await?
-                .ok_or_else(|| S3Error::new(S3ErrorCode::NoSuchKey, "Source object not found", StatusCode::NOT_FOUND))?;
+            let src_meta = state
+                .bucket_meta
+                .get_object(src_bucket, &src_key)
+                .await?
+                .ok_or_else(|| {
+                    S3Error::new(
+                        S3ErrorCode::NoSuchKey,
+                        "Source object not found",
+                        StatusCode::NOT_FOUND,
+                    )
+                })?;
 
-            let (size, md5) = state.storage.copy_to_part(src_bucket, &src_key, upload_id, part_number).await
+            let (size, md5) = state
+                .storage
+                .copy_to_part(src_bucket, &src_key, upload_id, part_number)
+                .await
                 .map_err(S3Error::internal)?;
 
-            state.multipart_meta.save_part(upload_id, MultipartPart {
-                part_number,
-                size,
-                checksum: md5.clone(),
-            }).await?;
+            state
+                .multipart_meta
+                .save_part(
+                    upload_id,
+                    MultipartPart {
+                        part_number,
+                        size,
+                        checksum: md5.clone(),
+                    },
+                )
+                .await?;
 
             let now = chrono::Utc::now();
             let response = CopyPartResponse {
@@ -274,104 +348,179 @@ pub async fn put_handler(
                 StatusCode::OK,
                 [(axum::http::header::CONTENT_TYPE, "application/xml")],
                 format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n{}", xml),
-            ).into_response());
+            )
+                .into_response());
         }
 
         tracing::info!(upload_id = %upload_id, part = part_number, "Upload Part (Streaming)");
         let (size, md5) = if expected_payload_hash == "STREAMING-AWS4-HMAC-SHA256-PAYLOAD" {
-            let raw = axum::body::to_bytes(body, usize::MAX).await
+            let raw = axum::body::to_bytes(body, usize::MAX)
+                .await
                 .map_err(S3Error::internal)?;
-            let decoded = decode_aws_chunked(&raw)
-                .map_err(S3Error::internal)?;
-            state.storage.put_part(upload_id, part_number, axum::body::Body::from(bytes::Bytes::from(decoded)), "UNSIGNED-PAYLOAD").await
+            let decoded = decode_aws_chunked(&raw).map_err(S3Error::internal)?;
+            state
+                .storage
+                .put_part(
+                    upload_id,
+                    part_number,
+                    axum::body::Body::from(bytes::Bytes::from(decoded)),
+                    "UNSIGNED-PAYLOAD",
+                )
+                .await
                 .map_err(S3Error::internal)?
         } else {
-            state.storage.put_part(upload_id, part_number, body, &expected_payload_hash).await
+            state
+                .storage
+                .put_part(upload_id, part_number, body, &expected_payload_hash)
+                .await
                 .map_err(|e| {
                     if e.to_string().contains("Checksum mismatch") {
-                        S3Error::new(S3ErrorCode::XAmzContentSHA256Mismatch, e.to_string(), StatusCode::BAD_REQUEST)
+                        S3Error::new(
+                            S3ErrorCode::XAmzContentSHA256Mismatch,
+                            e.to_string(),
+                            StatusCode::BAD_REQUEST,
+                        )
                     } else {
                         S3Error::internal(e)
                     }
                 })?
         };
 
-        state.multipart_meta.save_part(upload_id, MultipartPart {
-            part_number,
-            size,
-            checksum: md5.clone(),
-        }).await?;
+        state
+            .multipart_meta
+            .save_part(
+                upload_id,
+                MultipartPart {
+                    part_number,
+                    size,
+                    checksum: md5.clone(),
+                },
+            )
+            .await?;
         Ok((
             StatusCode::OK,
             [(axum::http::header::ETAG, format!("\"{}\"", md5))],
-        ).into_response())
-    } else if let Some(copy_source) = headers.get("x-amz-copy-source").and_then(|h| h.to_str().ok()) {
+        )
+            .into_response())
+    } else if let Some(copy_source) = headers
+        .get("x-amz-copy-source")
+        .and_then(|h| h.to_str().ok())
+    {
         tracing::info!(bucket = %bucket, key = %key, source = %copy_source, "Copy Object");
 
         // S3 copy source format: /bucket/key or bucket/key, potentially with ?versionId=...
         let source_path = copy_source.trim_start_matches('/');
         let (full_key, _version) = source_path.split_once('?').unwrap_or((source_path, ""));
 
-        let (src_bucket, src_key_encoded) = full_key.split_once('/')
-            .ok_or_else(|| S3Error::new(S3ErrorCode::InvalidArgument, "Invalid copy source", StatusCode::BAD_REQUEST))?;
+        let (src_bucket, src_key_encoded) = full_key.split_once('/').ok_or_else(|| {
+            S3Error::new(
+                S3ErrorCode::InvalidArgument,
+                "Invalid copy source",
+                StatusCode::BAD_REQUEST,
+            )
+        })?;
 
         let src_key = percent_decode_str(src_key_encoded).decode_utf8_lossy();
 
-        let src_meta = state.bucket_meta.get_object(src_bucket, &src_key).await?
-            .ok_or_else(|| S3Error::new(S3ErrorCode::NoSuchKey, "Source object not found", StatusCode::NOT_FOUND))?;
+        let src_meta = state
+            .bucket_meta
+            .get_object(src_bucket, &src_key)
+            .await?
+            .ok_or_else(|| {
+                S3Error::new(
+                    S3ErrorCode::NoSuchKey,
+                    "Source object not found",
+                    StatusCode::NOT_FOUND,
+                )
+            })?;
 
         // Check copy conditions
         let src_etag = src_meta.checksum.trim_matches('"').to_string();
-        if let Some(if_match) = headers.get("x-amz-copy-source-if-match").and_then(|h| h.to_str().ok()) {
+        if let Some(if_match) = headers
+            .get("x-amz-copy-source-if-match")
+            .and_then(|h| h.to_str().ok())
+        {
             let if_match = if_match.trim_matches('"');
             if if_match != src_etag {
-                return Err(S3Error::new(S3ErrorCode::AccessDenied, "At least one of the preconditions you specified did not hold", StatusCode::PRECONDITION_FAILED));
+                return Err(S3Error::new(
+                    S3ErrorCode::AccessDenied,
+                    "At least one of the preconditions you specified did not hold",
+                    StatusCode::PRECONDITION_FAILED,
+                ));
             }
         }
-        if let Some(if_none_match) = headers.get("x-amz-copy-source-if-none-match").and_then(|h| h.to_str().ok()) {
+        if let Some(if_none_match) = headers
+            .get("x-amz-copy-source-if-none-match")
+            .and_then(|h| h.to_str().ok())
+        {
             let if_none_match = if_none_match.trim_matches('"');
             if if_none_match == src_etag {
-                return Err(S3Error::new(S3ErrorCode::AccessDenied, "At least one of the preconditions you specified did not hold", StatusCode::PRECONDITION_FAILED));
+                return Err(S3Error::new(
+                    S3ErrorCode::AccessDenied,
+                    "At least one of the preconditions you specified did not hold",
+                    StatusCode::PRECONDITION_FAILED,
+                ));
             }
         }
-        if let Some(since) = headers.get("x-amz-copy-source-if-unmodified-since").and_then(|h| h.to_str().ok()) {
-            if let Ok(since_dt) = chrono::DateTime::parse_from_rfc2822(since).or_else(|_| {
-                chrono::DateTime::parse_from_str(since, "%a, %d %b %Y %H:%M:%S %Z")
-            }) {
+        if let Some(since) = headers
+            .get("x-amz-copy-source-if-unmodified-since")
+            .and_then(|h| h.to_str().ok())
+        {
+            if let Ok(since_dt) = chrono::DateTime::parse_from_rfc2822(since)
+                .or_else(|_| chrono::DateTime::parse_from_str(since, "%a, %d %b %Y %H:%M:%S %Z"))
+            {
                 if src_meta.created_at > since_dt.with_timezone(&chrono::Utc) {
-                    return Err(S3Error::new(S3ErrorCode::AccessDenied, "At least one of the preconditions you specified did not hold", StatusCode::PRECONDITION_FAILED));
+                    return Err(S3Error::new(
+                        S3ErrorCode::AccessDenied,
+                        "At least one of the preconditions you specified did not hold",
+                        StatusCode::PRECONDITION_FAILED,
+                    ));
                 }
             }
         }
-        if let Some(since) = headers.get("x-amz-copy-source-if-modified-since").and_then(|h| h.to_str().ok()) {
-            if let Ok(since_dt) = chrono::DateTime::parse_from_rfc2822(since).or_else(|_| {
-                chrono::DateTime::parse_from_str(since, "%a, %d %b %Y %H:%M:%S %Z")
-            }) {
+        if let Some(since) = headers
+            .get("x-amz-copy-source-if-modified-since")
+            .and_then(|h| h.to_str().ok())
+        {
+            if let Ok(since_dt) = chrono::DateTime::parse_from_rfc2822(since)
+                .or_else(|_| chrono::DateTime::parse_from_str(since, "%a, %d %b %Y %H:%M:%S %Z"))
+            {
                 if src_meta.created_at <= since_dt.with_timezone(&chrono::Utc) {
-                    return Err(S3Error::new(S3ErrorCode::AccessDenied, "At least one of the preconditions you specified did not hold", StatusCode::PRECONDITION_FAILED));
+                    return Err(S3Error::new(
+                        S3ErrorCode::AccessDenied,
+                        "At least one of the preconditions you specified did not hold",
+                        StatusCode::PRECONDITION_FAILED,
+                    ));
                 }
             }
         }
 
-        state.storage.copy(src_bucket, &src_key, &bucket, &key).await?;
+        state
+            .storage
+            .copy(src_bucket, &src_key, &bucket, &key)
+            .await?;
 
         // x-amz-storage-class on the copy request overrides the source; absent means inherit
-        let storage_class = headers.get("x-amz-storage-class")
+        let storage_class = headers
+            .get("x-amz-storage-class")
             .and_then(|h| h.to_str().ok())
             .map(|s| s.to_string())
             .or_else(|| src_meta.storage_class.clone());
 
         let now = chrono::Utc::now();
-        state.bucket_meta.save_object(S3ObjectMetadata {
-            bucket: bucket.clone(),
-            key: key.clone(),
-            size: src_meta.size,
-            content_type: src_meta.content_type,
-            checksum: src_meta.checksum.clone(),
-            metadata: src_meta.metadata.clone(),
-            storage_class,
-            created_at: now,
-        }).await?;
+        state
+            .bucket_meta
+            .save_object(S3ObjectMetadata {
+                bucket: bucket.clone(),
+                key: key.clone(),
+                size: src_meta.size,
+                content_type: src_meta.content_type,
+                checksum: src_meta.checksum.clone(),
+                metadata: src_meta.metadata.clone(),
+                storage_class,
+                created_at: now,
+            })
+            .await?;
 
         let response = CopyObjectResponse {
             last_modified: now.format("%Y-%m-%dT%H:%M:%S.000Z").to_string(),
@@ -381,10 +530,12 @@ pub async fn put_handler(
         Ok((
             StatusCode::OK,
             [(axum::http::header::CONTENT_TYPE, "application/xml")],
-            format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n{}", xml)
-        ).into_response())
+            format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n{}", xml),
+        )
+            .into_response())
     } else {
-        let snowball_auto_extract = headers.get("x-amz-meta-snowball-auto-extract")
+        let snowball_auto_extract = headers
+            .get("x-amz-meta-snowball-auto-extract")
             .and_then(|h| h.to_str().ok())
             .map(|v| v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
@@ -392,7 +543,8 @@ pub async fn put_handler(
         if snowball_auto_extract {
             tracing::info!(bucket = %bucket, key = %key, "PUT Snowball (auto-extract)");
             // Buffer the entire body
-            let body_bytes = axum::body::to_bytes(body, usize::MAX).await
+            let body_bytes = axum::body::to_bytes(body, usize::MAX)
+                .await
                 .map_err(S3Error::internal)?;
 
             // Parse tar in a blocking thread (tar::Archive is not Send)
@@ -416,7 +568,8 @@ pub async fn put_handler(
                     if entry.header().entry_type().is_dir() {
                         continue;
                     }
-                    let entry_key = entry.path()?
+                    let entry_key = entry
+                        .path()?
                         .to_string_lossy()
                         .trim_start_matches("./")
                         .to_string();
@@ -434,24 +587,31 @@ pub async fn put_handler(
             .map_err(S3Error::internal)?;
 
             for (entry_key, data_bytes) in extracted {
-                let (size, md5) = state.storage.put_bytes(&bucket, &entry_key, data_bytes, "UNSIGNED-PAYLOAD").await
+                let (size, md5) = state
+                    .storage
+                    .put_bytes(&bucket, &entry_key, data_bytes, "UNSIGNED-PAYLOAD")
+                    .await
                     .map_err(S3Error::internal)?;
-                state.bucket_meta.save_object(S3ObjectMetadata {
-                    bucket: bucket.clone(),
-                    key: entry_key,
-                    size,
-                    content_type: "application/octet-stream".to_string(),
-                    checksum: md5,
-                    metadata: None,
-                    storage_class: None,
-                    created_at: chrono::Utc::now(),
-                }).await?;
+                state
+                    .bucket_meta
+                    .save_object(S3ObjectMetadata {
+                        bucket: bucket.clone(),
+                        key: entry_key,
+                        size,
+                        content_type: "application/octet-stream".to_string(),
+                        checksum: md5,
+                        metadata: None,
+                        storage_class: None,
+                        created_at: chrono::Utc::now(),
+                    })
+                    .await?;
             }
 
             Ok(StatusCode::OK.into_response())
         } else {
             // Validate Content-MD5 if provided (before streaming, check format; after, check value)
-            let content_md5_header = headers.get("content-md5")
+            let content_md5_header = headers
+                .get("content-md5")
                 .and_then(|h| h.to_str().ok())
                 .map(|s| s.trim().to_string());
 
@@ -464,35 +624,56 @@ pub async fn put_handler(
                 ("x-amz-checksum-sha1", "sha1"),
                 ("x-amz-checksum-sha256", "sha256"),
             ];
-            let provided_checksum: Option<(&str, String)> = CHECKSUM_NAMES.iter()
-                .find_map(|(hdr, algo)| {
-                    headers.get(*hdr).and_then(|h| h.to_str().ok())
+            let provided_checksum: Option<(&str, String)> =
+                CHECKSUM_NAMES.iter().find_map(|(hdr, algo)| {
+                    headers
+                        .get(*hdr)
+                        .and_then(|h| h.to_str().ok())
                         .map(|v| (*algo, v.to_string()))
                 });
 
             let (size, md5) = if expected_payload_hash == "STREAMING-AWS4-HMAC-SHA256-PAYLOAD" {
-                let raw = axum::body::to_bytes(body, usize::MAX).await
+                let raw = axum::body::to_bytes(body, usize::MAX)
+                    .await
                     .map_err(S3Error::internal)?;
-                let decoded = decode_aws_chunked(&raw)
-                    .map_err(S3Error::internal)?;
+                let decoded = decode_aws_chunked(&raw).map_err(S3Error::internal)?;
                 if let Some((algo, ref expected_b64)) = provided_checksum {
                     validate_amz_checksum(algo, &decoded, expected_b64)?;
                 }
-                state.storage.put_bytes(&bucket, &key, bytes::Bytes::from(decoded), "UNSIGNED-PAYLOAD").await
+                state
+                    .storage
+                    .put_bytes(
+                        &bucket,
+                        &key,
+                        bytes::Bytes::from(decoded),
+                        "UNSIGNED-PAYLOAD",
+                    )
+                    .await
                     .map_err(S3Error::internal)?
             } else if provided_checksum.is_some() {
                 // Buffer to validate checksum
-                let data = axum::body::to_bytes(body, usize::MAX).await
+                let data = axum::body::to_bytes(body, usize::MAX)
+                    .await
                     .map_err(S3Error::internal)?;
                 let (algo, ref expected_b64) = provided_checksum.as_ref().unwrap();
                 validate_amz_checksum(algo, &data, expected_b64)?;
-                state.storage.put_bytes(&bucket, &key, data, &expected_payload_hash).await
+                state
+                    .storage
+                    .put_bytes(&bucket, &key, data, &expected_payload_hash)
+                    .await
                     .map_err(S3Error::internal)?
             } else {
-                state.storage.put(&bucket, &key, body, &expected_payload_hash).await
+                state
+                    .storage
+                    .put(&bucket, &key, body, &expected_payload_hash)
+                    .await
                     .map_err(|e| {
                         if e.to_string().contains("Checksum mismatch") {
-                            S3Error::new(S3ErrorCode::XAmzContentSHA256Mismatch, e.to_string(), StatusCode::BAD_REQUEST)
+                            S3Error::new(
+                                S3ErrorCode::XAmzContentSHA256Mismatch,
+                                e.to_string(),
+                                StatusCode::BAD_REQUEST,
+                            )
                         } else {
                             S3Error::internal(e)
                         }
@@ -501,44 +682,79 @@ pub async fn put_handler(
 
             // If Content-MD5 was provided, validate it against the computed MD5
             if let Some(ref provided_md5_b64) = content_md5_header {
-                use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
-                let provided_md5_bytes = BASE64.decode(provided_md5_b64)
-                    .map_err(|_| S3Error::new(S3ErrorCode::InvalidDigest, "The Content-MD5 you specified is not valid.", StatusCode::BAD_REQUEST))?;
+                use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+                let provided_md5_bytes = BASE64.decode(provided_md5_b64).map_err(|_| {
+                    S3Error::new(
+                        S3ErrorCode::InvalidDigest,
+                        "The Content-MD5 you specified is not valid.",
+                        StatusCode::BAD_REQUEST,
+                    )
+                })?;
                 if provided_md5_bytes.len() != 16 {
-                    return Err(S3Error::new(S3ErrorCode::InvalidDigest, "The Content-MD5 you specified is not valid.", StatusCode::BAD_REQUEST));
+                    return Err(S3Error::new(
+                        S3ErrorCode::InvalidDigest,
+                        "The Content-MD5 you specified is not valid.",
+                        StatusCode::BAD_REQUEST,
+                    ));
                 }
-                let computed_md5_bytes = hex::decode(&md5)
-                    .map_err(S3Error::internal)?;
+                let computed_md5_bytes = hex::decode(&md5).map_err(S3Error::internal)?;
                 if provided_md5_bytes != computed_md5_bytes {
-                    return Err(S3Error::new(S3ErrorCode::BadDigest, "The Content-MD5 you specified did not match what we received.", StatusCode::BAD_REQUEST));
+                    return Err(S3Error::new(
+                        S3ErrorCode::BadDigest,
+                        "The Content-MD5 you specified did not match what we received.",
+                        StatusCode::BAD_REQUEST,
+                    ));
                 }
             }
 
-            let mut metadata: HashMap<String, String> = headers.iter()
+            let mut metadata: HashMap<String, String> = headers
+                .iter()
                 .filter(|(k, _)| k.as_str().starts_with("x-amz-meta-"))
                 .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or("").to_string()))
                 .collect();
             // Store standard content headers so they're returned on GET/HEAD
-            for hdr in &["content-language", "content-disposition", "content-encoding", "cache-control", "expires"] {
+            for hdr in &[
+                "content-language",
+                "content-disposition",
+                "content-encoding",
+                "cache-control",
+                "expires",
+            ] {
                 if let Some(v) = headers.get(*hdr).and_then(|h| h.to_str().ok()) {
                     metadata.insert(hdr.to_string(), v.to_string());
                 }
             }
             // Store x-amz-checksum-* headers so they can be returned on GET
-            for hdr in &["x-amz-checksum-crc32", "x-amz-checksum-crc32c", "x-amz-checksum-sha1", "x-amz-checksum-sha256"] {
+            for hdr in &[
+                "x-amz-checksum-crc32",
+                "x-amz-checksum-crc32c",
+                "x-amz-checksum-sha1",
+                "x-amz-checksum-sha256",
+            ] {
                 if let Some(v) = headers.get(*hdr).and_then(|h| h.to_str().ok()) {
                     metadata.insert(hdr.to_string(), v.to_string());
                 }
             }
             // Parse x-amz-tagging header (URL-encoded key=value pairs) and store as _s3_tags
             if let Some(tagging) = headers.get("x-amz-tagging").and_then(|h| h.to_str().ok()) {
-                let tags: HashMap<String, String> = tagging.split('&')
+                let tags: HashMap<String, String> = tagging
+                    .split('&')
                     .filter_map(|pair| {
                         let mut parts = pair.splitn(2, '=');
-                        let k = parts.next().map(|s| percent_encoding::percent_decode_str(s).decode_utf8_lossy().to_string())?;
+                        let k = parts.next().map(|s| {
+                            percent_encoding::percent_decode_str(s)
+                                .decode_utf8_lossy()
+                                .to_string()
+                        })?;
                         let v = parts.next().unwrap_or("").to_string();
-                        let v = percent_encoding::percent_decode_str(&v).decode_utf8_lossy().to_string();
-                        if k.is_empty() { None } else { Some((k, v)) }
+                        let v = percent_encoding::percent_decode_str(&v)
+                            .decode_utf8_lossy()
+                            .to_string();
+                        if k.is_empty() {
+                            None
+                        } else {
+                            Some((k, v))
+                        }
                     })
                     .collect();
                 if let Ok(tags_json) = serde_json::to_string(&tags) {
@@ -548,10 +764,19 @@ pub async fn put_handler(
             let metadata_json = serde_json::to_string(&metadata).ok();
 
             const VALID_STORAGE_CLASSES: &[&str] = &[
-                "STANDARD", "REDUCED_REDUNDANCY", "STANDARD_IA", "ONEZONE_IA",
-                "INTELLIGENT_TIERING", "GLACIER", "DEEP_ARCHIVE", "GLACIER_IR",
+                "STANDARD",
+                "REDUCED_REDUNDANCY",
+                "STANDARD_IA",
+                "ONEZONE_IA",
+                "INTELLIGENT_TIERING",
+                "GLACIER",
+                "DEEP_ARCHIVE",
+                "GLACIER_IR",
             ];
-            let storage_class = if let Some(sc) = headers.get("x-amz-storage-class").and_then(|h| h.to_str().ok()) {
+            let storage_class = if let Some(sc) = headers
+                .get("x-amz-storage-class")
+                .and_then(|h| h.to_str().ok())
+            {
                 if !VALID_STORAGE_CLASSES.contains(&sc) {
                     return Err(S3Error::new(
                         S3ErrorCode::InvalidArgument,
@@ -564,16 +789,23 @@ pub async fn put_handler(
                 None
             };
 
-            state.bucket_meta.save_object(S3ObjectMetadata {
-                bucket: bucket.clone(),
-                key: key.clone(),
-                size,
-                content_type: headers.get("content-type").and_then(|h| h.to_str().ok()).unwrap_or("application/octet-stream").to_string(),
-                checksum: md5.clone(),
-                metadata: metadata_json,
-                storage_class,
-                created_at: chrono::Utc::now(),
-            }).await?;
+            state
+                .bucket_meta
+                .save_object(S3ObjectMetadata {
+                    bucket: bucket.clone(),
+                    key: key.clone(),
+                    size,
+                    content_type: headers
+                        .get("content-type")
+                        .and_then(|h| h.to_str().ok())
+                        .unwrap_or("application/octet-stream")
+                        .to_string(),
+                    checksum: md5.clone(),
+                    metadata: metadata_json,
+                    storage_class,
+                    created_at: chrono::Utc::now(),
+                })
+                .await?;
 
             // Build response headers: ETag + any checksum headers echoed back
             let mut resp_headers = axum::http::HeaderMap::new();
@@ -581,7 +813,12 @@ pub async fn put_handler(
                 axum::http::header::ETAG,
                 axum::http::HeaderValue::from_str(&format!("\"{}\"", md5)).unwrap(),
             );
-            for hdr in &["x-amz-checksum-crc32", "x-amz-checksum-crc32c", "x-amz-checksum-sha1", "x-amz-checksum-sha256"] {
+            for hdr in &[
+                "x-amz-checksum-crc32",
+                "x-amz-checksum-crc32c",
+                "x-amz-checksum-sha1",
+                "x-amz-checksum-sha256",
+            ] {
                 if let Some(v) = headers.get(*hdr).and_then(|h| h.to_str().ok()) {
                     if let (Ok(name), Ok(val)) = (
                         axum::http::HeaderName::from_bytes(hdr.as_bytes()),
@@ -634,26 +871,65 @@ pub async fn list_parts_handler(
     _headers: axum::http::HeaderMap,
 ) -> Result<impl IntoResponse, S3Error> {
     let query_map: HashMap<String, String> = all_query.iter().cloned().collect();
-    let upload_id = query_map.get("uploadId").ok_or_else(|| S3Error::new(S3ErrorCode::InvalidArgument, "Missing uploadId", StatusCode::BAD_REQUEST))?;
+    let upload_id = query_map.get("uploadId").ok_or_else(|| {
+        S3Error::new(
+            S3ErrorCode::InvalidArgument,
+            "Missing uploadId",
+            StatusCode::BAD_REQUEST,
+        )
+    })?;
 
     // Validate MaxParts and PartNumberMarker (must be non-negative integers)
     if let Some(max_parts_str) = query_map.get("max-parts") {
         match max_parts_str.parse::<i64>() {
-            Ok(n) if n < 0 => return Err(S3Error::new(S3ErrorCode::InvalidArgument, "max-parts must be a positive integer", StatusCode::BAD_REQUEST)),
-            Err(_) => return Err(S3Error::new(S3ErrorCode::InvalidArgument, "max-parts must be a positive integer", StatusCode::BAD_REQUEST)),
+            Ok(n) if n < 0 => {
+                return Err(S3Error::new(
+                    S3ErrorCode::InvalidArgument,
+                    "max-parts must be a positive integer",
+                    StatusCode::BAD_REQUEST,
+                ))
+            }
+            Err(_) => {
+                return Err(S3Error::new(
+                    S3ErrorCode::InvalidArgument,
+                    "max-parts must be a positive integer",
+                    StatusCode::BAD_REQUEST,
+                ))
+            }
             _ => {}
         }
     }
     if let Some(marker_str) = query_map.get("part-number-marker") {
         match marker_str.parse::<i64>() {
-            Ok(n) if n < 0 => return Err(S3Error::new(S3ErrorCode::InvalidArgument, "part-number-marker must be a positive integer", StatusCode::BAD_REQUEST)),
-            Err(_) => return Err(S3Error::new(S3ErrorCode::InvalidArgument, "part-number-marker must be a positive integer", StatusCode::BAD_REQUEST)),
+            Ok(n) if n < 0 => {
+                return Err(S3Error::new(
+                    S3ErrorCode::InvalidArgument,
+                    "part-number-marker must be a positive integer",
+                    StatusCode::BAD_REQUEST,
+                ))
+            }
+            Err(_) => {
+                return Err(S3Error::new(
+                    S3ErrorCode::InvalidArgument,
+                    "part-number-marker must be a positive integer",
+                    StatusCode::BAD_REQUEST,
+                ))
+            }
             _ => {}
         }
     }
 
-    let upload = state.multipart_meta.get_multipart(upload_id).await?
-        .ok_or_else(|| S3Error::new(S3ErrorCode::NoSuchUpload, "Upload not found", StatusCode::NOT_FOUND))?;
+    let upload = state
+        .multipart_meta
+        .get_multipart(upload_id)
+        .await?
+        .ok_or_else(|| {
+            S3Error::new(
+                S3ErrorCode::NoSuchUpload,
+                "Upload not found",
+                StatusCode::NOT_FOUND,
+            )
+        })?;
 
     let response = ListPartsResponse {
         bucket: bucket.clone(),
@@ -678,8 +954,9 @@ pub async fn list_parts_handler(
     Ok((
         StatusCode::OK,
         [(axum::http::header::CONTENT_TYPE, "application/xml")],
-        format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n{}", xml)
-    ).into_response())
+        format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n{}", xml),
+    )
+        .into_response())
 }
 
 /// Encode a single AWS Event Stream message.
@@ -715,9 +992,17 @@ fn encode_event_message(event_headers: &[(&str, &str)], payload: &[u8]) -> Vec<u
 /// Extract a column name from an SQL identifier like `s."Name"` or `"Name"` or `Name`.
 fn extract_col_name(s: &str) -> Option<String> {
     let s = s.trim();
-    let s = if let Some(dot) = s.rfind('.') { &s[dot + 1..] } else { s };
+    let s = if let Some(dot) = s.rfind('.') {
+        &s[dot + 1..]
+    } else {
+        s
+    };
     let s = s.trim().trim_matches('"').trim_matches('`');
-    if s.is_empty() { None } else { Some(s.to_string()) }
+    if s.is_empty() {
+        None
+    } else {
+        Some(s.to_string())
+    }
 }
 
 /// Parse WHERE conditions from an SQL expression.
@@ -736,8 +1021,14 @@ fn parse_where_conditions(expr: &str) -> Vec<(String, String)> {
     let mut parts: Vec<&str> = Vec::new();
     loop {
         match upper_clause[start..].find(" AND ") {
-            Some(i) => { parts.push(&clause[start..start + i]); start += i + 5; }
-            None => { parts.push(&clause[start..]); break; }
+            Some(i) => {
+                parts.push(&clause[start..start + i]);
+                start += i + 5;
+            }
+            None => {
+                parts.push(&clause[start..]);
+                break;
+            }
         }
     }
     for part in parts {
@@ -787,10 +1078,26 @@ fn process_csv_select(
     out_field_delim: &str,
     out_record_delim: &str,
 ) -> Vec<u8> {
-    let in_fd = if in_field_delim.is_empty() { "," } else { in_field_delim };
-    let in_rd = if in_record_delim.is_empty() { "\n" } else { in_record_delim };
-    let out_fd = if out_field_delim.is_empty() { "," } else { out_field_delim };
-    let out_rd = if out_record_delim.is_empty() { "\n" } else { out_record_delim };
+    let in_fd = if in_field_delim.is_empty() {
+        ","
+    } else {
+        in_field_delim
+    };
+    let in_rd = if in_record_delim.is_empty() {
+        "\n"
+    } else {
+        in_record_delim
+    };
+    let out_fd = if out_field_delim.is_empty() {
+        ","
+    } else {
+        out_field_delim
+    };
+    let out_rd = if out_record_delim.is_empty() {
+        "\n"
+    } else {
+        out_record_delim
+    };
 
     let where_conds = parse_where_conditions(expression);
     let upper_expr = expression.to_uppercase();
@@ -798,51 +1105,68 @@ fn process_csv_select(
     let select_clause = upper_expr[7..from_pos].trim(); // skip "SELECT "
     let select_all = select_clause == "*";
     let select_cols: Vec<String> = if !select_all {
-        expression[7..from_pos].split(',')
+        expression[7..from_pos]
+            .split(',')
             .filter_map(extract_col_name)
             .collect()
-    } else { Vec::new() };
+    } else {
+        Vec::new()
+    };
 
     let rows: Vec<&str> = data.split(in_rd).collect();
     // col_names: the names used in the row_map for WHERE/SELECT lookup
     // data_rows: the rows to process (may or may not skip header)
-    let (col_names, data_rows): (Vec<String>, &[&str]) = match file_header_info.to_uppercase().as_str() {
-        "USE" if !rows.is_empty() => {
-            // Header row provides column names; skip it from output
-            let hdrs = split_csv_row(rows[0], in_fd);
-            (hdrs, &rows[1..])
-        }
-        "IGNORE" if !rows.is_empty() => {
-            // Skip header row; use positional names _1, _2, ...
-            let n = rows[0].split(in_fd).count();
-            let hdrs = (1..=n).map(|i| format!("_{}", i)).collect();
-            (hdrs, &rows[1..])
-        }
-        _ => {
-            // No header; use positional names for all rows
-            let max = rows.iter().map(|r| r.split(in_fd).count()).max().unwrap_or(0);
-            let hdrs = (1..=max).map(|i| format!("_{}", i)).collect();
-            (hdrs, &rows[..])
-        }
-    };
+    let (col_names, data_rows): (Vec<String>, &[&str]) =
+        match file_header_info.to_uppercase().as_str() {
+            "USE" if !rows.is_empty() => {
+                // Header row provides column names; skip it from output
+                let hdrs = split_csv_row(rows[0], in_fd);
+                (hdrs, &rows[1..])
+            }
+            "IGNORE" if !rows.is_empty() => {
+                // Skip header row; use positional names _1, _2, ...
+                let n = rows[0].split(in_fd).count();
+                let hdrs = (1..=n).map(|i| format!("_{}", i)).collect();
+                (hdrs, &rows[1..])
+            }
+            _ => {
+                // No header; use positional names for all rows
+                let max = rows
+                    .iter()
+                    .map(|r| r.split(in_fd).count())
+                    .max()
+                    .unwrap_or(0);
+                let hdrs = (1..=max).map(|i| format!("_{}", i)).collect();
+                (hdrs, &rows[..])
+            }
+        };
 
     let mut result = Vec::new();
     for row in data_rows {
-        if row.trim().is_empty() { continue; }
+        if row.trim().is_empty() {
+            continue;
+        }
         let fields: Vec<String> = split_csv_row(row, in_fd);
         // Build column map (unquoted values) for WHERE evaluation and SELECT
-        let row_map: HashMap<&str, &str> = col_names.iter()
+        let row_map: HashMap<&str, &str> = col_names
+            .iter()
             .enumerate()
             .filter_map(|(i, h)| fields.get(i).map(|f| (h.as_str(), f.as_str())))
             .collect();
         let matches = where_conds.iter().all(|(col, val)| {
-            row_map.get(col.as_str()).map(|v| *v == val.as_str()).unwrap_or(false)
+            row_map
+                .get(col.as_str())
+                .map(|v| *v == val.as_str())
+                .unwrap_or(false)
         });
         if matches {
             let out_fields: Vec<&str> = if select_all {
                 fields.iter().map(|f| f.as_str()).collect()
             } else {
-                select_cols.iter().filter_map(|c| row_map.get(c.as_str()).copied()).collect()
+                select_cols
+                    .iter()
+                    .filter_map(|c| row_map.get(c.as_str()).copied())
+                    .collect()
             };
             let out_row = out_fields.join(out_fd);
             result.extend_from_slice(out_row.as_bytes());
@@ -861,7 +1185,9 @@ async fn select_object_content(
     body: axum::body::Body,
 ) -> Result<impl IntoResponse, S3Error> {
     // Parse request XML
-    let body_bytes = axum::body::to_bytes(body, usize::MAX).await.map_err(S3Error::internal)?;
+    let body_bytes = axum::body::to_bytes(body, usize::MAX)
+        .await
+        .map_err(S3Error::internal)?;
     let body_str = std::str::from_utf8(&body_bytes).map_err(S3Error::internal)?;
 
     // Extract fields from XML using quick_xml
@@ -882,8 +1208,14 @@ async fn select_object_content(
             Ok(quick_xml::events::Event::Start(e)) => {
                 let name = e.name().as_ref().to_string();
                 match name.as_str() {
-                    "InputSerialization" => { in_input = true; in_output = false; }
-                    "OutputSerialization" => { in_output = true; in_input = false; }
+                    "InputSerialization" => {
+                        in_input = true;
+                        in_output = false;
+                    }
+                    "OutputSerialization" => {
+                        in_output = true;
+                        in_input = false;
+                    }
                     _ => {}
                 }
                 current_tag = name;
@@ -891,18 +1223,34 @@ async fn select_object_content(
             Ok(quick_xml::events::Event::End(e)) => {
                 let name_ref = e.name();
                 let name = name_ref.as_ref();
-                if name == "InputSerialization" { in_input = false; }
-                if name == "OutputSerialization" { in_output = false; }
+                if name == "InputSerialization" {
+                    in_input = false;
+                }
+                if name == "OutputSerialization" {
+                    in_output = false;
+                }
             }
             Ok(quick_xml::events::Event::Text(e)) => {
                 let text = e.xml10_content().to_string();
                 match current_tag.as_str() {
-                    "Expression" => { expression = text; }
-                    "FileHeaderInfo" if in_input => { file_header_info = text; }
-                    "FieldDelimiter" if in_input => { in_field_delim = text; }
-                    "RecordDelimiter" if in_input => { in_record_delim = text; }
-                    "FieldDelimiter" if in_output => { out_field_delim = text; }
-                    "RecordDelimiter" if in_output => { out_record_delim = text; }
+                    "Expression" => {
+                        expression = text;
+                    }
+                    "FileHeaderInfo" if in_input => {
+                        file_header_info = text;
+                    }
+                    "FieldDelimiter" if in_input => {
+                        in_field_delim = text;
+                    }
+                    "RecordDelimiter" if in_input => {
+                        in_record_delim = text;
+                    }
+                    "FieldDelimiter" if in_output => {
+                        out_field_delim = text;
+                    }
+                    "RecordDelimiter" if in_output => {
+                        out_record_delim = text;
+                    }
                     _ => {}
                 }
             }
@@ -913,9 +1261,15 @@ async fn select_object_content(
     }
 
     // Read the S3 object
-    let obj_body = state.storage.get(&bucket, &key).await
-        .map_err(|_| S3Error::new(S3ErrorCode::NoSuchKey, "Object not found", StatusCode::NOT_FOUND))?;
-    let obj_bytes = axum::body::to_bytes(obj_body, usize::MAX).await
+    let obj_body = state.storage.get(&bucket, &key).await.map_err(|_| {
+        S3Error::new(
+            S3ErrorCode::NoSuchKey,
+            "Object not found",
+            StatusCode::NOT_FOUND,
+        )
+    })?;
+    let obj_bytes = axum::body::to_bytes(obj_body, usize::MAX)
+        .await
         .map_err(S3Error::internal)?;
     let obj_str = std::str::from_utf8(&obj_bytes).map_err(S3Error::internal)?;
 
@@ -923,9 +1277,13 @@ async fn select_object_content(
 
     // Execute the select
     let result_data = process_csv_select(
-        obj_str, &expression, &file_header_info,
-        &in_field_delim, &in_record_delim,
-        &out_field_delim, &out_record_delim,
+        obj_str,
+        &expression,
+        &file_header_info,
+        &in_field_delim,
+        &in_record_delim,
+        &out_field_delim,
+        &out_record_delim,
     );
 
     let bytes_returned = result_data.len() as u64;
@@ -936,7 +1294,11 @@ async fn select_object_content(
     // Records event (only if there's data)
     if !result_data.is_empty() {
         stream_bytes.extend(encode_event_message(
-            &[(":message-type", "event"), (":event-type", "Records"), (":content-type", "application/octet-stream")],
+            &[
+                (":message-type", "event"),
+                (":event-type", "Records"),
+                (":content-type", "application/octet-stream"),
+            ],
             &result_data,
         ));
     }
@@ -947,7 +1309,11 @@ async fn select_object_content(
         bytes_scanned, bytes_scanned, bytes_returned,
     );
     stream_bytes.extend(encode_event_message(
-        &[(":message-type", "event"), (":event-type", "Stats"), (":content-type", "text/xml")],
+        &[
+            (":message-type", "event"),
+            (":event-type", "Stats"),
+            (":content-type", "text/xml"),
+        ],
         stats_xml.as_bytes(),
     ));
 
@@ -959,7 +1325,10 @@ async fn select_object_content(
 
     let _ = headers; // auth already validated by caller
     let mut resp_headers = axum::http::HeaderMap::new();
-    resp_headers.insert(axum::http::header::CONTENT_TYPE, "application/octet-stream".parse().unwrap());
+    resp_headers.insert(
+        axum::http::header::CONTENT_TYPE,
+        "application/octet-stream".parse().unwrap(),
+    );
     Ok((StatusCode::OK, resp_headers, stream_bytes).into_response())
 }
 
@@ -979,10 +1348,16 @@ pub async fn post_handler(
 
     // POST /{bucket}/{key} is only valid for multipart upload operations or select.
     // Return MethodNotAllowed before auth for any other case (e.g. malformed presigned POST URLs).
-    if !query_map.contains_key("uploads") && !query_map.contains_key("uploadId")
-        && !query_map.contains_key("select") && !query_map.contains_key("select-type")
+    if !query_map.contains_key("uploads")
+        && !query_map.contains_key("uploadId")
+        && !query_map.contains_key("select")
+        && !query_map.contains_key("select-type")
     {
-        return Err(S3Error::new(S3ErrorCode::MethodNotAllowed, "The specified method is not allowed against this resource.", StatusCode::METHOD_NOT_ALLOWED));
+        return Err(S3Error::new(
+            S3ErrorCode::MethodNotAllowed,
+            "The specified method is not allowed against this resource.",
+            StatusCode::METHOD_NOT_ALLOWED,
+        ));
     }
 
     // 1. Validate Auth
@@ -992,27 +1367,48 @@ pub async fn post_handler(
         uri.path(),
         &all_query,
         &headers,
-        payload_hash
-    ).await?;
+        payload_hash,
+    )
+    .await?;
 
     super::validate_policy(&state, &params, method.as_str(), &bucket, Some(&key)).await?;
 
     // 2. Proceed with Logic
     if query_map.contains_key("uploads") {
-        let mut metadata: HashMap<String, String> = headers.iter()
+        let mut metadata: HashMap<String, String> = headers
+            .iter()
             .filter(|(k, _)| k.as_str().starts_with("x-amz-meta-"))
             .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or("").to_string()))
             .collect();
         // Store standard content headers so they're preserved in the final object
-        for hdr in &["content-language", "content-disposition", "content-encoding", "cache-control", "expires"] {
+        for hdr in &[
+            "content-language",
+            "content-disposition",
+            "content-encoding",
+            "cache-control",
+            "expires",
+        ] {
             if let Some(v) = headers.get(*hdr).and_then(|h| h.to_str().ok()) {
                 metadata.insert(hdr.to_string(), v.to_string());
             }
         }
-        let metadata_json = if metadata.is_empty() { None } else { serde_json::to_string(&metadata).ok() };
-        let content_type = headers.get("content-type").and_then(|h| h.to_str().ok()).map(|s| s.to_string());
-        let storage_class = headers.get("x-amz-storage-class").and_then(|h| h.to_str().ok()).map(|s| s.to_string());
-        let upload_id: String = state.multipart_meta.initiate_multipart(&bucket, &key, metadata_json, content_type, storage_class).await?;
+        let metadata_json = if metadata.is_empty() {
+            None
+        } else {
+            serde_json::to_string(&metadata).ok()
+        };
+        let content_type = headers
+            .get("content-type")
+            .and_then(|h| h.to_str().ok())
+            .map(|s| s.to_string());
+        let storage_class = headers
+            .get("x-amz-storage-class")
+            .and_then(|h| h.to_str().ok())
+            .map(|s| s.to_string());
+        let upload_id: String = state
+            .multipart_meta
+            .initiate_multipart(&bucket, &key, metadata_json, content_type, storage_class)
+            .await?;
         let response = InitiateMultipartResponse {
             bucket: bucket.clone(),
             key: key.clone(),
@@ -1022,13 +1418,21 @@ pub async fn post_handler(
         Ok((
             StatusCode::OK,
             [(axum::http::header::CONTENT_TYPE, "application/xml")],
-            format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n{}", xml)
-        ).into_response())
+            format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n{}", xml),
+        )
+            .into_response())
     } else if let Some(upload_id) = query_map.get("uploadId") {
         tracing::info!(upload_id = %upload_id, "Completing Multipart Upload");
-        let upload: MultipartUpload = state.multipart_meta.get_multipart(upload_id).await?
+        let upload: MultipartUpload = state
+            .multipart_meta
+            .get_multipart(upload_id)
+            .await?
             .ok_or_else(|| {
-                S3Error::new(S3ErrorCode::NoSuchUpload, "The specified upload does not exist.", StatusCode::NOT_FOUND)
+                S3Error::new(
+                    S3ErrorCode::NoSuchUpload,
+                    "The specified upload does not exist.",
+                    StatusCode::NOT_FOUND,
+                )
             })?;
 
         // Check part sizes: all parts except the last must be >= 5MB
@@ -1049,11 +1453,14 @@ pub async fn post_handler(
 
         let part_numbers: Vec<u32> = upload.parts.iter().map(|p| p.part_number).collect();
         tracing::info!(upload_id = %upload_id, parts = ?part_numbers, "Assembling parts");
-        let total_size: u64 = state.storage.assemble(upload_id, &bucket, &key, part_numbers).await?;
+        let total_size: u64 = state
+            .storage
+            .assemble(upload_id, &bucket, &key, part_numbers)
+            .await?;
 
         // S3 multipart ETag = MD5(concat of each part's MD5 bytes) + "-" + part_count
         let etag = {
-            use md5::{Md5, Digest as Md5Digest};
+            use md5::{Digest as Md5Digest, Md5};
             let mut sorted_parts = upload.parts.clone();
             sorted_parts.sort_by_key(|p| p.part_number);
             let mut combined = Vec::with_capacity(sorted_parts.len() * 16);
@@ -1090,16 +1497,21 @@ pub async fn post_handler(
             object_metadata.insert("_s3_parts".to_string(), parts_json);
         }
 
-        state.bucket_meta.save_object(S3ObjectMetadata {
-            bucket: bucket.clone(),
-            key: key.clone(),
-            size: total_size,
-            content_type: upload.content_type.unwrap_or_else(|| "application/octet-stream".to_string()),
-            checksum: etag.clone(),
-            metadata: serde_json::to_string(&object_metadata).ok(),
-            storage_class: upload.storage_class,
-            created_at: chrono::Utc::now(),
-        }).await?;
+        state
+            .bucket_meta
+            .save_object(S3ObjectMetadata {
+                bucket: bucket.clone(),
+                key: key.clone(),
+                size: total_size,
+                content_type: upload
+                    .content_type
+                    .unwrap_or_else(|| "application/octet-stream".to_string()),
+                checksum: etag.clone(),
+                metadata: serde_json::to_string(&object_metadata).ok(),
+                storage_class: upload.storage_class,
+                created_at: chrono::Utc::now(),
+            })
+            .await?;
 
         state.multipart_meta.complete_multipart(upload_id).await?;
         state.storage.cleanup_multipart(upload_id).await?;
@@ -1115,7 +1527,10 @@ pub async fn post_handler(
             etag: String,
         }
 
-        let host = headers.get("host").and_then(|h| h.to_str().ok()).unwrap_or("localhost");
+        let host = headers
+            .get("host")
+            .and_then(|h| h.to_str().ok())
+            .unwrap_or("localhost");
         let response = CompleteMultipartResponse {
             location: format!("http://{}/{}/{}", host, bucket, key),
             bucket: bucket.clone(),
@@ -1127,13 +1542,20 @@ pub async fn post_handler(
         Ok((
             StatusCode::OK,
             [(axum::http::header::CONTENT_TYPE, "application/xml")],
-            format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n{}", xml)
-        ).into_response())
+            format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n{}", xml),
+        )
+            .into_response())
     } else if query_map.contains_key("select") || query_map.contains_key("select-type") {
         tracing::info!(bucket = %bucket, key = %key, "Select Object Content");
-        select_object_content(bucket, key, state, headers, body).await.map(|r| r.into_response())
+        select_object_content(bucket, key, state, headers, body)
+            .await
+            .map(|r| r.into_response())
     } else {
-        Err(S3Error::new(S3ErrorCode::InternalError, "Invalid POST request", StatusCode::BAD_REQUEST))
+        Err(S3Error::new(
+            S3ErrorCode::InternalError,
+            "Invalid POST request",
+            StatusCode::BAD_REQUEST,
+        ))
     }
 }
 
@@ -1183,13 +1605,13 @@ mod tests {
     // ── validate_amz_checksum ─────────────────────────────────────────────────
 
     fn sha256_b64(data: &[u8]) -> String {
-        use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
-        use sha2::{Sha256, Digest};
+        use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+        use sha2::{Digest, Sha256};
         BASE64.encode(Sha256::digest(data))
     }
 
     fn crc32_b64(data: &[u8]) -> String {
-        use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+        use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
         BASE64.encode(crc32fast::hash(data).to_be_bytes())
     }
 
@@ -1202,7 +1624,11 @@ mod tests {
     #[test]
     fn test_validate_checksum_sha256_bad() {
         let data = b"hello world";
-        let result = validate_amz_checksum("sha256", data, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=");
+        let result = validate_amz_checksum(
+            "sha256",
+            data,
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+        );
         assert!(result.is_err());
     }
 
