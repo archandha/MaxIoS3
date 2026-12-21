@@ -130,6 +130,26 @@ impl SigV4Params {
     }
 }
 
+/// Compares two signatures without leaking where they first differ.
+///
+/// `==` on a String or a slice short-circuits at the first differing byte, so
+/// the time it takes is a function of how long a shared prefix the attacker
+/// guessed. Against a signature that can be retried, that leak is enough to
+/// recover it byte by byte. The loop below always inspects every byte.
+///
+/// Lengths are compared first and in the clear. The length of a signature is
+/// fixed by the algorithm and therefore not a secret.
+fn signatures_match(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 pub struct SignatureValidator;
 
 impl Default for SignatureValidator {
@@ -181,7 +201,10 @@ impl SignatureValidator {
         hmac.update(string_to_sign.as_bytes());
         let calculated_signature = hex::encode(hmac.finalize().into_bytes());
 
-        if calculated_signature != params.signature {
+        let is_match =
+            signatures_match(calculated_signature.as_bytes(), params.signature.as_bytes());
+
+        if !is_match {
             tracing::debug!("Signature mismatch!");
             tracing::debug!("Canonical Request:\n{}", canonical_request);
             tracing::debug!("String to Sign:\n{}", string_to_sign);
@@ -189,7 +212,7 @@ impl SignatureValidator {
             tracing::debug!("Calculated Signature: {}", calculated_signature);
         }
 
-        Ok(calculated_signature == params.signature)
+        Ok(is_match)
     }
 
     fn create_canonical_request(
@@ -387,7 +410,8 @@ impl SignatureValidator {
             .decode_utf8_lossy()
             .to_string();
 
-        if calculated != decoded_sig {
+        let is_match = signatures_match(calculated.as_bytes(), decoded_sig.as_bytes());
+        if !is_match {
             tracing::debug!(
                 "SigV2 mismatch: calculated={}, expected={}",
                 calculated,
@@ -395,7 +419,7 @@ impl SignatureValidator {
             );
         }
 
-        Ok(calculated == decoded_sig)
+        Ok(is_match)
     }
 
     /// Validates a SigV2 header-based auth (Authorization: AWS access_key:signature)
@@ -452,7 +476,8 @@ impl SignatureValidator {
             .decode_utf8_lossy()
             .to_string();
 
-        if calculated != decoded_sig {
+        let is_match = signatures_match(calculated.as_bytes(), decoded_sig.as_bytes());
+        if !is_match {
             tracing::debug!(
                 "SigV2 header mismatch: calculated={}, expected={}",
                 calculated,
@@ -460,7 +485,7 @@ impl SignatureValidator {
             );
         }
 
-        Ok(calculated == decoded_sig)
+        Ok(is_match)
     }
 }
 
