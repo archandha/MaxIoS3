@@ -326,31 +326,42 @@ pub async fn get_object(
 
     let is_range = range_start.is_some();
 
-    // Get full body then slice for range requests
-    let body_bytes = {
-        use http_body_util::BodyExt;
-        let full_body = state
-            .storage
-            .get(&bucket, &key)
-            .await
-            .map_err(S3Error::internal)?;
-        full_body
-            .collect()
-            .await
-            .map_err(|e| S3Error::internal(anyhow::anyhow!("{}", e)))?
-            .to_bytes()
-    };
+    // The object is streamed from disk, never collected into memory first.
+    // Buffering it here meant a GET of an n-byte object cost n bytes of RAM,
+    // which for a store whose whole point is large objects put the process one
+    // request away from the OOM killer.
+    let on_disk_size = state
+        .storage
+        .size(&bucket, &key)
+        .await
+        .map_err(S3Error::internal)?;
 
-    let (response_bytes, content_length, status) =
+    let (response_body, content_length, status) =
         if let (Some(start), Some(end)) = (range_start, range_end) {
-            let start = start as usize;
-            let end = (end as usize).min(body_bytes.len().saturating_sub(1));
-            let sliced = body_bytes.slice(start..=end);
-            let len = sliced.len() as u64;
-            (sliced, len, StatusCode::PARTIAL_CONTENT)
+            // A range that begins at or past the end is unsatisfiable. The old
+            // code clamped only the upper bound and then sliced start..=end,
+            // so `Range: bytes=100-200` on a 14-byte object produced a reversed
+            // range and panicked the request task.
+            if start >= on_disk_size {
+                let mut h = HeaderMap::new();
+                if let Ok(v) = format!("bytes */{}", on_disk_size).parse() {
+                    h.insert(axum::http::header::CONTENT_RANGE, v);
+                }
+                return Ok((StatusCode::RANGE_NOT_SATISFIABLE, h).into_response());
+            }
+            let (body, len) = state
+                .storage
+                .get_range(&bucket, &key, start, end)
+                .await
+                .map_err(S3Error::internal)?;
+            (body, len, StatusCode::PARTIAL_CONTENT)
         } else {
-            let len = body_bytes.len() as u64;
-            (body_bytes, len, StatusCode::OK)
+            let body = state
+                .storage
+                .get(&bucket, &key)
+                .await
+                .map_err(S3Error::internal)?;
+            (body, on_disk_size, StatusCode::OK)
         };
 
     tracing::info!(bucket = %bucket, key = %key, etag = %quoted_etag, "GET Object ETag");
@@ -380,8 +391,12 @@ pub async fn get_object(
         last_modified.parse().unwrap(),
     );
     if is_range {
-        let end = range_end.unwrap_or(total_size.saturating_sub(1));
-        let cr = format!("bytes {}-{}/{}", range_start.unwrap(), end, total_size);
+        // Report the range actually served, not the one asked for. A client may
+        // request more than exists; get_range clamps to the object, so deriving
+        // the end from content_length keeps the header and the body in step.
+        let start = range_start.unwrap_or(0);
+        let end = start + content_length.saturating_sub(1);
+        let cr = format!("bytes {}-{}/{}", start, end, on_disk_size);
         if let Ok(v) = cr.parse() {
             response_headers.insert(axum::http::header::CONTENT_RANGE, v);
         }
@@ -445,12 +460,7 @@ pub async fn get_object(
         }
     }
 
-    Ok((
-        status,
-        response_headers,
-        axum::body::Body::from(response_bytes),
-    )
-        .into_response())
+    Ok((status, response_headers, response_body).into_response())
 }
 
 /// Handler for DELETE Object requests
