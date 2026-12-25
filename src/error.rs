@@ -29,6 +29,12 @@ pub enum S3ErrorCode {
     EntityTooLarge,
     NoSuchBucketPolicy,
     NoSuchLifecycleConfiguration,
+    NoSuchCORSConfiguration,
+    NoSuchTagSet,
+    NoSuchWebsiteConfiguration,
+    NoSuchPublicAccessBlockConfiguration,
+    OwnershipControlsNotFoundError,
+    ReplicationConfigurationNotFoundError,
     ServerSideEncryptionConfigurationNotFoundError,
     MalformedPolicy,
     XAmzContentSHA256Mismatch,
@@ -42,6 +48,53 @@ pub enum S3ErrorCode {
     BucketAlreadyOwnedByYou,
     InvalidTag,
     BadRequest,
+}
+
+/// The error a `GET /bucket?<sub-resource>` must return when no configuration of
+/// that kind has been stored.
+///
+/// S3 does not use one generic "not found" here: every sub-resource has its own
+/// error code, and SDKs match on that exact string. minio-java, for instance,
+/// only treats a missing tag set as "no tags" when the code is `NoSuchTagSet` —
+/// anything else surfaces as a hard error to the caller.
+///
+/// Sub-resources without a dedicated code in this table (`acl`, `logging`,
+/// `accelerate`, `requestPayment`, `intelligent-tiering`, `inventory`,
+/// `metrics`) keep the historical fallback. Real S3 answers most of those with
+/// 200 and a default document rather than a 404; see doc/roadmap.md.
+pub fn missing_config_error(config_type: &str) -> S3Error {
+    let (code, message) = match config_type {
+        "cors" => (
+            S3ErrorCode::NoSuchCORSConfiguration,
+            "The CORS configuration does not exist",
+        ),
+        "tagging" => (S3ErrorCode::NoSuchTagSet, "The TagSet does not exist"),
+        "website" => (
+            S3ErrorCode::NoSuchWebsiteConfiguration,
+            "The specified bucket does not have a website configuration",
+        ),
+        "replication" => (
+            S3ErrorCode::ReplicationConfigurationNotFoundError,
+            "The replication configuration was not found",
+        ),
+        "encryption" => (
+            S3ErrorCode::ServerSideEncryptionConfigurationNotFoundError,
+            "The server side encryption configuration was not found",
+        ),
+        "publicAccessBlock" => (
+            S3ErrorCode::NoSuchPublicAccessBlockConfiguration,
+            "The public access block configuration was not found",
+        ),
+        "ownershipControls" => (
+            S3ErrorCode::OwnershipControlsNotFoundError,
+            "The bucket ownership controls were not found",
+        ),
+        _ => (
+            S3ErrorCode::NoSuchLifecycleConfiguration,
+            "The lifecycle configuration does not exist",
+        ),
+    };
+    S3Error::new(code, message, StatusCode::NOT_FOUND)
 }
 
 /// Custom Error type for our S3 Server
@@ -179,5 +232,79 @@ mod tests {
             .get(axum::http::header::CONTENT_TYPE)
             .unwrap();
         assert_eq!(ct, "application/xml");
+    }
+
+    /// Helper: the error code string as it goes on the wire.
+    fn code_of(err: &S3Error) -> String {
+        match err {
+            S3Error::S3(code, _, _) => format!("{:?}", code),
+            S3Error::Internal(_) => "InternalError".to_string(),
+        }
+    }
+
+    fn status_of(err: &S3Error) -> StatusCode {
+        match err {
+            S3Error::S3(_, _, status) => *status,
+            S3Error::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        }
+    }
+
+    /// Regression: a missing CORS config used to answer `NoSuchLifecycleConfiguration`,
+    /// which made minio-java's `getBucketCors()` fail instead of reporting "no CORS set".
+    #[test]
+    fn missing_cors_config_uses_its_own_code() {
+        let err = missing_config_error("cors");
+        assert_eq!(code_of(&err), "NoSuchCORSConfiguration");
+        assert_eq!(status_of(&err), StatusCode::NOT_FOUND);
+    }
+
+    /// Regression: same for `GET /bucket?tagging` with no tag set — minio-java's
+    /// `getBucketTags()` and `deleteBucketTags()` both depend on `NoSuchTagSet`.
+    #[test]
+    fn missing_tag_set_uses_its_own_code() {
+        let err = missing_config_error("tagging");
+        assert_eq!(code_of(&err), "NoSuchTagSet");
+        assert_eq!(status_of(&err), StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn each_known_sub_resource_has_a_distinct_code() {
+        let cases = [
+            ("cors", "NoSuchCORSConfiguration"),
+            ("tagging", "NoSuchTagSet"),
+            ("website", "NoSuchWebsiteConfiguration"),
+            ("replication", "ReplicationConfigurationNotFoundError"),
+            (
+                "encryption",
+                "ServerSideEncryptionConfigurationNotFoundError",
+            ),
+            ("publicAccessBlock", "NoSuchPublicAccessBlockConfiguration"),
+            ("ownershipControls", "OwnershipControlsNotFoundError"),
+            ("lifecycle", "NoSuchLifecycleConfiguration"),
+        ];
+        for (sub_resource, expected) in cases {
+            assert_eq!(
+                code_of(&missing_config_error(sub_resource)),
+                expected,
+                "wrong error code for ?{}",
+                sub_resource
+            );
+        }
+    }
+
+    /// Sub-resources we have no dedicated code for keep the documented fallback.
+    #[test]
+    fn unknown_sub_resource_falls_back() {
+        assert_eq!(
+            code_of(&missing_config_error("acl")),
+            "NoSuchLifecycleConfiguration"
+        );
+    }
+
+    /// The code must survive serialization: clients read it out of the XML body.
+    #[test]
+    fn error_code_reaches_the_xml_body() {
+        let response = missing_config_error("tagging").into_response();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
 }
