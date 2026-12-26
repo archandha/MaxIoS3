@@ -90,11 +90,16 @@ impl SqliteMetadata {
                 part_number INTEGER,
                 size INTEGER,
                 checksum TEXT,
+                checksums TEXT,
                 PRIMARY KEY (upload_id, part_number)
             )",
         )
         .execute(&pool)
         .await?;
+
+        let _ = sqlx::query("ALTER TABLE multipart_parts ADD COLUMN checksums TEXT")
+            .execute(&pool)
+            .await;
 
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS users (
@@ -422,13 +427,14 @@ impl MultipartMetadataEngine for SqliteMetadata {
 
     async fn save_part(&self, upload_id: &str, part: MultipartPart) -> Result<()> {
         sqlx::query(
-            "INSERT OR REPLACE INTO multipart_parts (upload_id, part_number, size, checksum)
-             VALUES (?, ?, ?, ?)",
+            "INSERT OR REPLACE INTO multipart_parts (upload_id, part_number, size, checksum, checksums)
+             VALUES (?, ?, ?, ?, ?)",
         )
         .bind(upload_id)
         .bind(part.part_number as i64)
         .bind(part.size as i64)
         .bind(&part.checksum)
+        .bind(&part.checksums)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -444,7 +450,7 @@ impl MultipartMetadataEngine for SqliteMetadata {
 
         if let Some(row) = upload_row {
             let parts = sqlx::query_as::<_, MultipartPart>(
-                "SELECT part_number, checksum, size FROM multipart_parts WHERE upload_id = ?",
+                "SELECT part_number, checksum, size, checksums FROM multipart_parts WHERE upload_id = ?",
             )
             .bind(upload_id)
             .fetch_all(&self.pool)
@@ -699,5 +705,30 @@ mod tests {
         // Delete
         db.delete_user("KEY1").await.unwrap();
         assert!(db.list_users().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn part_checksums_are_stored_and_replaced() {
+        let db = in_memory_db().await;
+        let id = db
+            .initiate_multipart("b", "k", None, None, None)
+            .await
+            .unwrap();
+        for checksums in [Some(r#"{"x-amz-checksum-crc32":"DUoRhQ=="}"#), None] {
+            db.save_part(
+                &id,
+                MultipartPart {
+                    part_number: 1,
+                    checksum: "etag".into(),
+                    size: 11,
+                    checksums: checksums.map(String::from),
+                },
+            )
+            .await
+            .unwrap();
+            let upload = db.get_multipart(&id).await.unwrap().unwrap();
+            assert_eq!(upload.parts.len(), 1);
+            assert_eq!(upload.parts[0].checksums.as_deref(), checksums);
+        }
     }
 }

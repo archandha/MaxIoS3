@@ -3,6 +3,7 @@
 //! It handles the actual reading and writing of object data to the local filesystem,
 //! including support for multipart uploads and checksum verification.
 
+use crate::checksum::{Checksums, Digests, Wanted};
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use axum::body::Body;
@@ -126,32 +127,42 @@ pub trait StorageEngine: Send + Sync {
     async fn delete(&self, bucket: &str, key: &str) -> Result<()>;
 
     /// Streams data into a multipart part, verifying SHA256 checksum on the fly.
-    /// Returns (size, md5_hex) — md5_hex is stored as the part ETag.
+    /// Computes the `wanted` checksums as well and fails with
+    /// [`ChecksumMismatch`](crate::checksum::ChecksumMismatch) if one differs
+    /// from the value the client sent. A part that fails either check is not
+    /// stored, and an earlier upload of the same part number stays in place.
+    /// Returns (size, md5_hex, checksums) — md5_hex is stored as the part ETag.
     async fn put_part(
         &self,
         upload_id: &str,
         part_number: u32,
         body: Body,
         expected_checksum: &str,
-    ) -> Result<(u64, String)>;
+        wanted: &[Wanted],
+    ) -> Result<(u64, String, Checksums)>;
 
-    /// Assembles all parts of a multipart upload into a final object.
+    /// Assembles the given parts of a multipart upload into a final object.
+    /// The object only appears, or replaces an existing one, once all `wanted`
+    /// checksums over the whole of it have been computed and matched.
     async fn assemble(
         &self,
         upload_id: &str,
         bucket: &str,
         key: &str,
         part_numbers: Vec<u32>,
-    ) -> Result<u64>;
+        wanted: &[Wanted],
+    ) -> Result<(u64, Checksums)>;
 
-    /// Copies an object from source to destination.
+    /// Copies an object from source to destination, computing the `wanted`
+    /// checksums over its content.
     async fn copy(
         &self,
         src_bucket: &str,
         src_key: &str,
         dst_bucket: &str,
         dst_key: &str,
-    ) -> Result<()>;
+        wanted: &[Wanted],
+    ) -> Result<Checksums>;
 
     /// Writes bytes directly to an object. Returns (size, md5_hex).
     async fn put_bytes(
@@ -163,14 +174,15 @@ pub trait StorageEngine: Send + Sync {
     ) -> Result<(u64, String)>;
 
     /// Copies an existing object into a multipart upload part.
-    /// Returns (size, md5_hex) for use as the part ETag.
+    /// Returns (size, md5_hex, checksums); md5_hex is the part ETag.
     async fn copy_to_part(
         &self,
         src_bucket: &str,
         src_key: &str,
         upload_id: &str,
         part_number: u32,
-    ) -> Result<(u64, String)>;
+        wanted: &[Wanted],
+    ) -> Result<(u64, String, Checksums)>;
 
     /// Cleans up temporary files after a multipart upload.
     async fn cleanup_multipart(&self, upload_id: &str) -> Result<()>;
@@ -355,40 +367,53 @@ impl StorageEngine for FileSystemStorage {
         part_number: u32,
         body: Body,
         expected_checksum: &str,
-    ) -> Result<(u64, String)> {
+        wanted: &[Wanted],
+    ) -> Result<(u64, String, Checksums)> {
         let upload_path = self.upload_dir(upload_id)?;
         tokio::fs::create_dir_all(&upload_path).await?;
         let part_path = upload_path.join(part_number.to_string());
+        // Written aside and renamed once it has been checked: a retry that
+        // arrives damaged must not take the good part down with it.
+        let tmp_path = upload_path.join(format!("{}.{}", part_number, uuid::Uuid::new_v4()));
 
-        let mut file = tokio::fs::File::create(&part_path).await?;
-        let mut stream = body.into_data_stream();
-        let mut total_size = 0u64;
-        let mut sha256 = Sha256::new();
-        let mut md5 = Md5::new();
+        let result = async {
+            let mut file = tokio::fs::File::create(&tmp_path).await?;
+            let mut stream = body.into_data_stream();
+            let mut total_size = 0u64;
+            let mut sha256 = Sha256::new();
+            let mut md5 = Md5::new();
+            let mut digests = Digests::new(wanted);
 
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(|e| anyhow!("Stream error: {}", e))?;
-            file.write_all(&chunk).await?;
-            sha256.update(&chunk);
-            md5.update(&chunk);
-            total_size += chunk.len() as u64;
+            while let Some(chunk) = stream.next().await {
+                let chunk = chunk.map_err(|e| anyhow!("Stream error: {}", e))?;
+                file.write_all(&chunk).await?;
+                sha256.update(&chunk);
+                md5.update(&chunk);
+                digests.update(&chunk);
+                total_size += chunk.len() as u64;
+            }
+            // tokio writes in the background: without a flush the last write
+            // can fail, or still be running, after write_all has returned.
+            file.flush().await?;
+
+            let calculated_sha256 = hex::encode(sha256.finalize());
+            if is_real_sha256(expected_checksum) && calculated_sha256 != expected_checksum {
+                return Err(anyhow!(
+                    "Checksum mismatch for part {}: expected {}, got {}",
+                    part_number,
+                    expected_checksum,
+                    calculated_sha256
+                ));
+            }
+            let checksums = digests.finish()?;
+            tokio::fs::rename(&tmp_path, &part_path).await?;
+            Ok((total_size, hex::encode(md5.finalize()), checksums))
         }
-
-        let calculated_sha256 = hex::encode(sha256.finalize());
-        let md5_hex = hex::encode(md5.finalize());
-
-        if is_real_sha256(expected_checksum) && calculated_sha256 != expected_checksum {
-            drop(file);
-            tokio::fs::remove_file(&part_path).await?;
-            return Err(anyhow!(
-                "Checksum mismatch for part {}: expected {}, got {}",
-                part_number,
-                expected_checksum,
-                calculated_sha256
-            ));
+        .await;
+        if result.is_err() {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
         }
-
-        Ok((total_size, md5_hex))
+        result
     }
 
     async fn assemble(
@@ -397,32 +422,50 @@ impl StorageEngine for FileSystemStorage {
         bucket: &str,
         key: &str,
         part_numbers: Vec<u32>,
-    ) -> Result<u64> {
+        wanted: &[Wanted],
+    ) -> Result<(u64, Checksums)> {
         let file_path = self.get_path(bucket, key)?;
-
-        // Ensure parent directory exists
-        if let Some(parent) = file_path.parent() {
-            tokio::fs::create_dir_all(parent).await?;
-        }
-
-        let mut final_file = tokio::fs::File::create(&file_path).await?;
         let upload_path = self.upload_dir(upload_id)?;
-        let mut total_size = 0;
 
         // Sort part numbers to ensure they are merged in the correct order
         let mut sorted_parts = part_numbers;
         sorted_parts.sort_unstable();
 
-        for part_number in sorted_parts {
-            let part_path = upload_path.join(part_number.to_string());
-            let mut part_file = tokio::fs::File::open(&part_path).await?;
+        // Assembled aside, so that a checksum that does not match leaves an
+        // existing object under this key as it was.
+        let tmp_path = upload_path.join(format!("assembled.{}", uuid::Uuid::new_v4()));
+        let result = async {
+            let mut file = tokio::fs::File::create(&tmp_path).await?;
+            let mut digests = Digests::new(wanted);
+            let mut total_size = 0u64;
+            let mut buf = vec![0u8; 256 * 1024];
+            for part_number in sorted_parts {
+                let part_path = upload_path.join(part_number.to_string());
+                let mut part_file = tokio::fs::File::open(&part_path).await?;
+                loop {
+                    let n = tokio::io::AsyncReadExt::read(&mut part_file, &mut buf).await?;
+                    if n == 0 {
+                        break;
+                    }
+                    file.write_all(&buf[..n]).await?;
+                    digests.update(&buf[..n]);
+                    total_size += n as u64;
+                }
+            }
+            file.flush().await?;
+            let checksums = digests.finish()?;
 
-            // Efficiently copy the part content to the final file
-            let copied = tokio::io::copy(&mut part_file, &mut final_file).await?;
-            total_size += copied;
+            if let Some(parent) = file_path.parent() {
+                tokio::fs::create_dir_all(parent).await?;
+            }
+            tokio::fs::rename(&tmp_path, &file_path).await?;
+            Ok((total_size, checksums))
         }
-
-        Ok(total_size)
+        .await;
+        if result.is_err() {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+        }
+        result
     }
 
     async fn copy(
@@ -431,7 +474,8 @@ impl StorageEngine for FileSystemStorage {
         src_key: &str,
         dst_bucket: &str,
         dst_key: &str,
-    ) -> Result<()> {
+        wanted: &[Wanted],
+    ) -> Result<Checksums> {
         let src_path = self.get_path(src_bucket, src_key)?;
         let dst_path = self.get_path(dst_bucket, dst_key)?;
 
@@ -439,8 +483,34 @@ impl StorageEngine for FileSystemStorage {
             tokio::fs::create_dir_all(parent).await?;
         }
 
-        tokio::fs::copy(src_path, dst_path).await?;
-        Ok(())
+        // Copy to a temporary file and rename it into place. fs::copy truncates
+        // the destination before it reads the source, so copying an object onto
+        // itself -- how S3 clients change metadata -- left it empty. The rename
+        // also keeps an existing destination intact when the copy fails.
+        let tmp_path = self.temp.join(format!("copy-{}", uuid::Uuid::new_v4()));
+        let result = async {
+            tokio::fs::copy(&src_path, &tmp_path).await?;
+            let mut digests = Digests::new(wanted);
+            if !wanted.is_empty() {
+                let mut file = tokio::fs::File::open(&tmp_path).await?;
+                let mut buf = vec![0u8; 256 * 1024];
+                loop {
+                    let n = tokio::io::AsyncReadExt::read(&mut file, &mut buf).await?;
+                    if n == 0 {
+                        break;
+                    }
+                    digests.update(&buf[..n]);
+                }
+            }
+            let checksums = digests.finish()?;
+            tokio::fs::rename(&tmp_path, &dst_path).await?;
+            Ok(checksums)
+        }
+        .await;
+        if result.is_err() {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+        }
+        result
     }
 
     async fn put_bytes(
@@ -475,7 +545,8 @@ impl StorageEngine for FileSystemStorage {
         src_key: &str,
         upload_id: &str,
         part_number: u32,
-    ) -> Result<(u64, String)> {
+        wanted: &[Wanted],
+    ) -> Result<(u64, String, Checksums)> {
         let src_path = self.get_path(src_bucket, src_key)?;
         let upload_path = self.upload_dir(upload_id)?;
         tokio::fs::create_dir_all(&upload_path).await?;
@@ -485,6 +556,7 @@ impl StorageEngine for FileSystemStorage {
         let mut src_file = tokio::fs::File::open(&src_path).await?;
         let mut dst_file = tokio::fs::File::create(&part_path).await?;
         let mut md5 = Md5::new();
+        let mut digests = Digests::new(wanted);
         let mut total_size = 0u64;
         let mut buf = vec![0u8; 256 * 1024];
         loop {
@@ -494,9 +566,11 @@ impl StorageEngine for FileSystemStorage {
             }
             dst_file.write_all(&buf[..n]).await?;
             md5.update(&buf[..n]);
+            digests.update(&buf[..n]);
             total_size += n as u64;
         }
-        Ok((total_size, hex::encode(md5.finalize())))
+        dst_file.flush().await?;
+        Ok((total_size, hex::encode(md5.finalize()), digests.finish()?))
     }
 
     async fn cleanup_multipart(&self, upload_id: &str) -> Result<()> {
@@ -783,11 +857,11 @@ mod tests {
             .unwrap();
 
         assert!(storage
-            .copy("bkt", "src.txt", "bkt", "../out.txt")
+            .copy("bkt", "src.txt", "bkt", "../out.txt", &[])
             .await
             .is_err());
         assert!(storage
-            .copy("bkt", "../../etc/passwd", "bkt", "out.txt")
+            .copy("bkt", "../../etc/passwd", "bkt", "out.txt", &[])
             .await
             .is_err());
     }
@@ -891,6 +965,44 @@ mod tests {
         );
     }
 
+    async fn read_object(storage: &FileSystemStorage, key: &str) -> Vec<u8> {
+        let body = storage.get("bucket", key).await.unwrap();
+        axum::body::to_bytes(body, usize::MAX)
+            .await
+            .unwrap()
+            .to_vec()
+    }
+
+    #[tokio::test]
+    async fn copying_an_object_onto_itself_keeps_its_content() {
+        let (storage, dir) = make_storage();
+        storage
+            .put("bucket", "k", Body::from("payload"), "UNSIGNED-PAYLOAD")
+            .await
+            .unwrap();
+        storage
+            .copy("bucket", "k", "bucket", "k", &[])
+            .await
+            .unwrap();
+        assert_eq!(read_object(&storage, "k").await, b"payload");
+        let leftovers = std::fs::read_dir(dir.path().join(".temp")).unwrap().count();
+        assert_eq!(leftovers, 0);
+    }
+
+    #[tokio::test]
+    async fn a_failed_copy_leaves_the_destination_alone() {
+        let (storage, _dir) = make_storage();
+        storage
+            .put("bucket", "dst", Body::from("payload"), "UNSIGNED-PAYLOAD")
+            .await
+            .unwrap();
+        assert!(storage
+            .copy("bucket", "missing", "bucket", "dst", &[])
+            .await
+            .is_err());
+        assert_eq!(read_object(&storage, "dst").await, b"payload");
+    }
+
     #[tokio::test]
     async fn test_assemble_multipart_concatenates_in_order() {
         let (storage, _dir) = make_storage();
@@ -898,21 +1010,21 @@ mod tests {
 
         let upload_id = "test-upload-001";
         storage
-            .put_part(upload_id, 1, Body::from("part1"), "UNSIGNED-PAYLOAD")
+            .put_part(upload_id, 1, Body::from("part1"), "UNSIGNED-PAYLOAD", &[])
             .await
             .unwrap();
         storage
-            .put_part(upload_id, 2, Body::from("part2"), "UNSIGNED-PAYLOAD")
+            .put_part(upload_id, 2, Body::from("part2"), "UNSIGNED-PAYLOAD", &[])
             .await
             .unwrap();
         storage
-            .put_part(upload_id, 3, Body::from("part3"), "UNSIGNED-PAYLOAD")
+            .put_part(upload_id, 3, Body::from("part3"), "UNSIGNED-PAYLOAD", &[])
             .await
             .unwrap();
 
         // Pass parts out of order to verify assembly sorts them.
         storage
-            .assemble(upload_id, "bkt", "assembled", vec![3, 1, 2])
+            .assemble(upload_id, "bkt", "assembled", vec![3, 1, 2], &[])
             .await
             .unwrap();
 
@@ -926,7 +1038,7 @@ mod tests {
         let (storage, dir) = make_storage();
         let upload_id = "cleanup-me";
         storage
-            .put_part(upload_id, 1, Body::from("data"), "UNSIGNED-PAYLOAD")
+            .put_part(upload_id, 1, Body::from("data"), "UNSIGNED-PAYLOAD", &[])
             .await
             .unwrap();
 
@@ -961,14 +1073,81 @@ mod tests {
             );
             assert!(
                 storage
-                    .put_part(id, 1, Body::from("x"), "UNSIGNED-PAYLOAD")
+                    .put_part(id, 1, Body::from("x"), "UNSIGNED-PAYLOAD", &[])
                     .await
                     .is_err(),
                 "put_part accepted {id:?}"
             );
-            assert!(storage.assemble(id, "b", "k", vec![1]).await.is_err());
+            assert!(storage.assemble(id, "b", "k", vec![1], &[]).await.is_err());
         }
         assert!(outside.join("keep").exists());
         assert!(!outside.join("1").exists());
+    }
+
+    // ── checksums while writing ───────────────────────────────────────────────
+
+    const HELLO_CRC32: &str = "DUoRhQ==";
+
+    #[tokio::test]
+    async fn a_damaged_part_is_refused_and_the_good_one_survives() {
+        let (storage, dir) = make_storage();
+        let good = [("crc32", Some(HELLO_CRC32.to_string()))];
+        let (_, _, sums) = storage
+            .put_part(
+                "up",
+                1,
+                Body::from("hello world"),
+                "UNSIGNED-PAYLOAD",
+                &good,
+            )
+            .await
+            .unwrap();
+        assert_eq!(sums["x-amz-checksum-crc32"], HELLO_CRC32);
+
+        let err = storage
+            .put_part(
+                "up",
+                1,
+                Body::from("hellO world"),
+                "UNSIGNED-PAYLOAD",
+                &good,
+            )
+            .await
+            .unwrap_err();
+        assert!(err.is::<crate::checksum::ChecksumMismatch>(), "{err:?}");
+
+        let part_dir = dir.path().join(".temp/up");
+        assert_eq!(std::fs::read(part_dir.join("1")).unwrap(), b"hello world");
+        assert_eq!(std::fs::read_dir(part_dir).unwrap().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_failed_assembly_keeps_the_existing_object() {
+        let (storage, _dir) = make_storage();
+        storage
+            .put("bucket", "k", Body::from("old"), "UNSIGNED-PAYLOAD")
+            .await
+            .unwrap();
+        for (n, data) in [(1, "hello "), (2, "world")] {
+            storage
+                .put_part("up", n, Body::from(data), "UNSIGNED-PAYLOAD", &[])
+                .await
+                .unwrap();
+        }
+        let assemble = |expected: &str| {
+            let wanted = [("crc32", Some(expected.to_string()))];
+            let storage = &storage;
+            async move {
+                storage
+                    .assemble("up", "bucket", "k", vec![1, 2], &wanted)
+                    .await
+            }
+        };
+        assert!(assemble("AAAAAA==").await.is_err());
+        assert_eq!(read_object(&storage, "k").await, b"old");
+
+        // The parts are still there, so the client can complete again.
+        assert_eq!(assemble(HELLO_CRC32).await.unwrap().0, 11);
+        assert_eq!(read_object(&storage, "k").await, b"hello world");
     }
 }

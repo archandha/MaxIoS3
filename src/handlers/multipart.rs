@@ -4,6 +4,10 @@
 //! All operations are protected by SigV4 authentication and bucket policy checks.
 
 use super::validate_auth;
+use crate::checksum::{
+    self, Checksums, Hasher, MultipartChecksum, Wanted, CHECKSUM_ALGORITHMS, CHECKSUM_TYPE,
+    COMPOSITE, FULL_OBJECT,
+};
 use crate::{AppState, MultipartPart, S3Error, S3ErrorCode, S3ObjectMetadata};
 use axum::{
     extract::{Path, Query, State},
@@ -14,64 +18,14 @@ use percent_encoding::percent_decode_str;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-/// Every checksum algorithm this server understands, as (header, algorithm
-/// name, the element name used in GetObjectAttributes XML).
-///
-/// One table rather than a list per call site: the header has to be validated
-/// on the way in, stored, echoed on the PUT response, returned on GET and
-/// HEAD, and rendered into XML. Those lists drifted apart before -- crc32,
-/// crc32c, sha1 and sha256 were handled while md5, sha512 and crc64nvme were
-/// silently dropped, so a client that sent one got an empty value back.
-///
-/// CRC32, CRC32C, SHA1, SHA256 and CRC64NVME are S3's own set. MD5 and SHA512
-/// are not, but minio-go sends them and round-tripping what a client gave us
-/// costs nothing.
-pub(crate) const CHECKSUM_ALGORITHMS: &[(&str, &str, &str)] = &[
-    ("x-amz-checksum-crc32", "crc32", "ChecksumCRC32"),
-    ("x-amz-checksum-crc32c", "crc32c", "ChecksumCRC32C"),
-    ("x-amz-checksum-crc64nvme", "crc64nvme", "ChecksumCRC64NVME"),
-    ("x-amz-checksum-sha1", "sha1", "ChecksumSHA1"),
-    ("x-amz-checksum-sha256", "sha256", "ChecksumSHA256"),
-    ("x-amz-checksum-sha512", "sha512", "ChecksumSHA512"),
-    ("x-amz-checksum-md5", "md5", "ChecksumMD5"),
-];
-
 /// Validate an x-amz-checksum-* value against the provided data.
 /// Returns BadDigest if the checksum doesn't match.
 fn validate_amz_checksum(algo: &str, data: &[u8], expected_b64: &str) -> Result<(), S3Error> {
-    use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
-    let computed_b64 = match algo {
-        "crc32" => {
-            let crc = crc32fast::hash(data);
-            BASE64.encode(crc.to_be_bytes())
-        }
-        "crc32c" => {
-            let crc = crc32c::crc32c(data);
-            BASE64.encode(crc.to_be_bytes())
-        }
-        "crc64nvme" => {
-            let mut digest = crc64fast_nvme::Digest::new();
-            digest.write(data);
-            BASE64.encode(digest.sum64().to_be_bytes())
-        }
-        "sha1" => {
-            use sha1::{Digest, Sha1};
-            BASE64.encode(Sha1::digest(data))
-        }
-        "sha256" => {
-            use sha2::{Digest, Sha256};
-            BASE64.encode(Sha256::digest(data))
-        }
-        "sha512" => {
-            use sha2::{Digest, Sha512};
-            BASE64.encode(Sha512::digest(data))
-        }
-        "md5" => {
-            use md5::{Digest, Md5};
-            BASE64.encode(Md5::digest(data))
-        }
-        _ => return Ok(()),
+    let Some(mut hasher) = Hasher::new(algo) else {
+        return Ok(());
     };
+    hasher.update(data);
+    let computed_b64 = hasher.finish_b64();
     if computed_b64 != expected_b64 {
         return Err(S3Error::new(
             S3ErrorCode::BadDigest,
@@ -83,6 +37,270 @@ fn validate_amz_checksum(algo: &str, data: &[u8], expected_b64: &str) -> Result<
         ));
     }
     Ok(())
+}
+
+fn invalid_request(message: impl Into<String>) -> S3Error {
+    S3Error::new(
+        S3ErrorCode::InvalidRequest,
+        message,
+        StatusCode::BAD_REQUEST,
+    )
+}
+
+/// Turns a storage failure into the S3 error the client can act on.
+fn storage_error(e: anyhow::Error) -> S3Error {
+    if e.is::<checksum::ChecksumMismatch>() {
+        S3Error::new(
+            S3ErrorCode::BadDigest,
+            e.to_string(),
+            StatusCode::BAD_REQUEST,
+        )
+    } else if e.to_string().contains("Checksum mismatch") {
+        S3Error::new(
+            S3ErrorCode::XAmzContentSHA256Mismatch,
+            e.to_string(),
+            StatusCode::BAD_REQUEST,
+        )
+    } else {
+        S3Error::internal(e)
+    }
+}
+
+/// The x-amz-checksum-* values sent as headers, as checksums to verify.
+fn checksums_from_headers(headers: &axum::http::HeaderMap) -> Vec<Wanted> {
+    CHECKSUM_ALGORITHMS
+        .iter()
+        .filter_map(|(hdr, algo, _)| {
+            let value = headers.get(*hdr)?.to_str().ok()?;
+            Some((*algo, Some(value.to_string())))
+        })
+        .collect()
+}
+
+/// The algorithm named by x-amz-checksum-algorithm, if the request has one.
+///
+/// An algorithm the server cannot compute is refused. Accepting it would leave
+/// the client believing its data is protected by a checksum nobody stores.
+fn requested_algorithm(headers: &axum::http::HeaderMap) -> Result<Option<&'static str>, S3Error> {
+    let Some(name) = headers
+        .get("x-amz-checksum-algorithm")
+        .and_then(|h| h.to_str().ok())
+    else {
+        return Ok(None);
+    };
+    checksum::find_algorithm(name).map(Some).ok_or_else(|| {
+        S3Error::new(
+            S3ErrorCode::InvalidArgument,
+            format!("Checksum algorithm not supported: {name}"),
+            StatusCode::BAD_REQUEST,
+        )
+    })
+}
+
+/// Where the choice made at CreateMultipartUpload is kept until completion.
+/// The leading underscore marks metadata that is never sent as a header.
+const UPLOAD_CHECKSUM_ALGORITHM: &str = "_s3_checksum_algorithm";
+const UPLOAD_CHECKSUM_TYPE: &str = "_s3_checksum_type";
+
+/// The checksum an upload was created with, if any.
+fn upload_checksum(upload: &crate::MultipartUpload) -> Option<MultipartChecksum> {
+    let metadata: HashMap<String, String> =
+        serde_json::from_str(upload.metadata.as_deref()?).ok()?;
+    let algo = checksum::find_algorithm(metadata.get(UPLOAD_CHECKSUM_ALGORITHM)?)?;
+    let kind = metadata.get(UPLOAD_CHECKSUM_TYPE).map(String::as_str);
+    MultipartChecksum::new(algo, kind).ok()
+}
+
+/// Adds the algorithm the upload was created with, so that every part gets the
+/// checksum completion needs even if the client did not send it along.
+fn want_upload_checksum(wanted: &mut Vec<Wanted>, upload: &crate::MultipartUpload) {
+    if let Some(MultipartChecksum { algo, .. }) = upload_checksum(upload) {
+        if !wanted.iter().any(|(a, _)| *a == algo) {
+            wanted.push((algo, None));
+        }
+    }
+}
+
+/// The body of CompleteMultipartUpload. Each part is read as a plain map of
+/// element name to text, so its checksums can be looked up in the table.
+#[derive(serde::Deserialize)]
+struct CompleteRequest {
+    #[serde(rename = "Part", default)]
+    parts: Vec<HashMap<String, String>>,
+}
+
+/// Picks the parts the client lists, in its order, from those uploaded.
+///
+/// The list used to be ignored and every uploaded part assembled, which put
+/// abandoned parts into the object and left the ETags and checksums the client
+/// sent for verification unread.
+fn select_parts(body: &[u8], uploaded: &[MultipartPart]) -> Result<Vec<MultipartPart>, S3Error> {
+    let malformed = || {
+        S3Error::new(
+            S3ErrorCode::MalformedXML,
+            "The XML you provided was not well-formed or did not validate against our published schema",
+            StatusCode::BAD_REQUEST,
+        )
+    };
+    let text = std::str::from_utf8(body).map_err(|_| malformed())?;
+    let request: CompleteRequest = quick_xml::de::from_str(text).map_err(|_| malformed())?;
+    if request.parts.is_empty() {
+        return Err(malformed());
+    }
+
+    let mut selected: Vec<MultipartPart> = Vec::with_capacity(request.parts.len());
+    for listed in &request.parts {
+        let number: u32 = listed
+            .get("PartNumber")
+            .and_then(|n| n.trim().parse().ok())
+            .ok_or_else(malformed)?;
+        if selected.last().is_some_and(|p| p.part_number >= number) {
+            return Err(S3Error::new(
+                S3ErrorCode::InvalidPartOrder,
+                "The list of parts was not in ascending order. The parts list must be specified in order by part number.",
+                StatusCode::BAD_REQUEST,
+            ));
+        }
+        let invalid_part = |why: &str| {
+            S3Error::new(
+                S3ErrorCode::InvalidPart,
+                format!("Part {number}: {why}"),
+                StatusCode::BAD_REQUEST,
+            )
+        };
+        let part = uploaded
+            .iter()
+            .find(|p| p.part_number == number)
+            .ok_or_else(|| invalid_part("the part has not been uploaded."))?;
+        if let Some(etag) = listed.get("ETag") {
+            if etag.trim().trim_matches('"') != part.checksum {
+                return Err(invalid_part("the ETag does not match the uploaded part."));
+            }
+        }
+        let stored = part.checksum_map();
+        for (hdr, _, element) in CHECKSUM_ALGORITHMS {
+            match listed.get(*element).map(|v| v.trim()) {
+                None | Some("") => {}
+                Some(value) if stored.get(*hdr).is_some_and(|s| s == value) => {}
+                Some(_) => {
+                    return Err(invalid_part(&format!(
+                        "{element} does not match the uploaded part."
+                    )))
+                }
+            }
+        }
+        selected.push(part.clone());
+    }
+    Ok(selected)
+}
+
+/// Works out which object checksum to form at completion, and what the client
+/// says it should be.
+///
+/// Normally the algorithm was chosen when the upload was created. A client
+/// that names none there may still send a checksum with the completion.
+fn completion_checksum(
+    headers: &axum::http::HeaderMap,
+    created_with: Option<MultipartChecksum>,
+) -> Result<Option<(MultipartChecksum, Option<String>)>, S3Error> {
+    let kind = headers.get(CHECKSUM_TYPE).and_then(|h| h.to_str().ok());
+    let mut claimed = checksums_from_headers(headers);
+    if claimed.len() > 1 {
+        return Err(invalid_request(
+            "Expecting a single x-amz-checksum- header.",
+        ));
+    }
+    let claimed = claimed.pop();
+    let spec = match (created_with, &claimed) {
+        (Some(spec), _) => spec,
+        (None, Some((algo, _))) => MultipartChecksum::new(algo, kind).map_err(invalid_request)?,
+        (None, None) => return Ok(None),
+    };
+    if kind.is_some_and(|k| k != spec.kind) {
+        return Err(invalid_request(format!(
+            "The upload was created with checksum type {}.",
+            spec.kind
+        )));
+    }
+    if claimed.as_ref().is_some_and(|(algo, _)| *algo != spec.algo) {
+        return Err(invalid_request(format!(
+            "The upload was created with checksum algorithm {}.",
+            spec.algo.to_uppercase()
+        )));
+    }
+    Ok(Some((spec, claimed.and_then(|(_, value)| value))))
+}
+
+/// Composes the object checksum from the parts and compares it with the one
+/// the client sent, which may or may not carry the `-<parts>` suffix.
+fn composite_checksum(
+    algo: &'static str,
+    parts: &[MultipartPart],
+    claimed: Option<&str>,
+) -> Result<String, S3Error> {
+    let sums: Vec<Checksums> = parts.iter().map(|p| p.checksum_map()).collect();
+    let values: Option<Vec<&str>> = sums
+        .iter()
+        .map(|s| s.get(checksum::header_of(algo)).map(String::as_str))
+        .collect();
+    let value = values
+        .and_then(|v| checksum::composite(algo, &v))
+        .ok_or_else(|| {
+            invalid_request(format!(
+                "Not every part was uploaded with a {} checksum.",
+                algo.to_uppercase()
+            ))
+        })?;
+    let digest = value.split('-').next();
+    if claimed.is_some_and(|c| c != value && Some(c) != digest) {
+        return Err(storage_error(checksum::ChecksumMismatch(algo).into()));
+    }
+    Ok(value)
+}
+
+/// Adds x-amz-checksum-* headers to a response.
+fn insert_checksum_headers(headers: &mut axum::http::HeaderMap, checksums: &Checksums) {
+    for (name, value) in checksums {
+        if let (Ok(name), Ok(value)) = (
+            axum::http::HeaderName::from_bytes(name.as_bytes()),
+            axum::http::HeaderValue::from_str(value),
+        ) {
+            headers.insert(name, value);
+        }
+    }
+}
+
+/// Serializes a response and appends the checksum elements, whose names come
+/// from the table and therefore cannot be fields of the struct.
+fn xml_with_checksums<T: serde::Serialize>(
+    response: &T,
+    checksums: &Checksums,
+) -> Result<String, S3Error> {
+    let mut xml = quick_xml::se::to_string(response).map_err(S3Error::internal)?;
+    let end = xml
+        .rfind("</")
+        .ok_or_else(|| S3Error::internal(anyhow::anyhow!("response without a closing tag")))?;
+    xml.insert_str(end, &checksum::to_xml(checksums));
+    Ok(format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n{}",
+        xml
+    ))
+}
+
+/// Decodes a Content-MD5 header into the form the checksum code compares.
+fn content_md5(headers: &axum::http::HeaderMap) -> Result<Option<String>, S3Error> {
+    use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+    let Some(value) = headers.get("content-md5").and_then(|h| h.to_str().ok()) else {
+        return Ok(None);
+    };
+    match BASE64.decode(value.trim()) {
+        Ok(raw) if raw.len() == 16 => Ok(Some(BASE64.encode(raw))),
+        _ => Err(S3Error::new(
+            S3ErrorCode::InvalidDigest,
+            "The Content-MD5 you specified is not valid.",
+            StatusCode::BAD_REQUEST,
+        )),
+    }
 }
 
 /// Resolves one `&...;` reference that quick-xml reports separately.
@@ -169,6 +387,7 @@ fn is_aws_chunked(payload_hash: &str, headers: &axum::http::HeaderMap) -> bool {
 /// Decode AWS SigV4 streaming chunked body format.
 /// Each chunk: `{hex-size};chunk-signature={sig}\r\n{data}\r\n`
 /// Final chunk: `0;chunk-signature={sig}\r\n\r\n`
+#[cfg(test)]
 fn decode_aws_chunked(data: &[u8]) -> anyhow::Result<Vec<u8>> {
     Ok(decode_aws_chunked_with_trailers(data)?.0)
 }
@@ -464,7 +683,7 @@ pub async fn put_handler(
         .and_then(|p| p.parse::<u32>().ok());
 
     if let (Some(upload_id), Some(part_number)) = (upload_id, part_number) {
-        super::find_upload(&state, upload_id, &bucket, &key).await?;
+        let upload = super::find_upload(&state, upload_id, &bucket, &key).await?;
 
         // Check for UploadPartCopy: uploadId + partNumber + x-amz-copy-source
         if let Some(copy_source) = headers
@@ -498,9 +717,11 @@ pub async fn put_handler(
                     )
                 })?;
 
-            let (size, md5) = state
+            let mut wanted = Vec::new();
+            want_upload_checksum(&mut wanted, &upload);
+            let (size, md5, checksums) = state
                 .storage
-                .copy_to_part(src_bucket, &src_key, upload_id, part_number)
+                .copy_to_part(src_bucket, &src_key, upload_id, part_number, &wanted)
                 .await
                 .map_err(S3Error::internal)?;
 
@@ -512,6 +733,7 @@ pub async fn put_handler(
                         part_number,
                         size,
                         checksum: md5.clone(),
+                        checksums: serde_json::to_string(&checksums).ok(),
                     },
                 )
                 .await?;
@@ -521,7 +743,7 @@ pub async fn put_handler(
                 last_modified: now.format("%Y-%m-%dT%H:%M:%S.000Z").to_string(),
                 etag: format!("\"{}\"", md5),
             };
-            let xml = quick_xml::se::to_string(&response).map_err(S3Error::internal)?;
+            let xml = xml_with_checksums(&response, &checksums)?;
 
             // Also attach the source object's size to metadata for completeness (not strictly needed)
             let _ = src_meta.size;
@@ -529,44 +751,47 @@ pub async fn put_handler(
             return Ok((
                 StatusCode::OK,
                 [(axum::http::header::CONTENT_TYPE, "application/xml")],
-                format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n{}", xml),
+                xml,
             )
                 .into_response());
         }
 
         tracing::info!(upload_id = %upload_id, part = part_number, "Upload Part (Streaming)");
-        let (size, md5) = if is_aws_chunked(&expected_payload_hash, &headers) {
+        let mut wanted = checksums_from_headers(&headers);
+        let (body, payload_hash) = if is_aws_chunked(&expected_payload_hash, &headers) {
             let raw = axum::body::to_bytes(body, usize::MAX)
                 .await
                 .map_err(S3Error::internal)?;
-            let decoded = decode_aws_chunked(&raw).map_err(S3Error::internal)?;
-            state
-                .storage
-                .put_part(
-                    upload_id,
-                    part_number,
-                    axum::body::Body::from(bytes::Bytes::from(decoded)),
-                    "UNSIGNED-PAYLOAD",
-                )
-                .await
-                .map_err(S3Error::internal)?
+            let (decoded, trailers) =
+                decode_aws_chunked_with_trailers(&raw).map_err(S3Error::internal)?;
+            for (name, value) in trailers {
+                if let Some((_, algo, _)) =
+                    CHECKSUM_ALGORITHMS.iter().find(|(hdr, _, _)| *hdr == name)
+                {
+                    wanted.push((*algo, Some(value)));
+                }
+            }
+            (axum::body::Body::from(decoded), "UNSIGNED-PAYLOAD")
         } else {
-            state
-                .storage
-                .put_part(upload_id, part_number, body, &expected_payload_hash)
-                .await
-                .map_err(|e| {
-                    if e.to_string().contains("Checksum mismatch") {
-                        S3Error::new(
-                            S3ErrorCode::XAmzContentSHA256Mismatch,
-                            e.to_string(),
-                            StatusCode::BAD_REQUEST,
-                        )
-                    } else {
-                        S3Error::internal(e)
-                    }
-                })?
+            (body, expected_payload_hash.as_str())
         };
+        want_upload_checksum(&mut wanted, &upload);
+
+        // Content-MD5 is checked like any other checksum, but it is not one of
+        // the x-amz-checksum-* values and is not stored or echoed as such.
+        let md5_is_checksum = wanted.iter().any(|(algo, _)| *algo == "md5");
+        if let Some(value) = content_md5(&headers)? {
+            wanted.push(("md5", Some(value)));
+        }
+
+        let (size, md5, mut checksums) = state
+            .storage
+            .put_part(upload_id, part_number, body, payload_hash, &wanted)
+            .await
+            .map_err(storage_error)?;
+        if !md5_is_checksum {
+            checksums.remove(checksum::header_of("md5"));
+        }
 
         state
             .multipart_meta
@@ -576,14 +801,18 @@ pub async fn put_handler(
                     part_number,
                     size,
                     checksum: md5.clone(),
+                    checksums: serde_json::to_string(&checksums).ok(),
                 },
             )
             .await?;
-        Ok((
-            StatusCode::OK,
-            [(axum::http::header::ETAG, format!("\"{}\"", md5))],
-        )
-            .into_response())
+
+        let mut resp_headers = axum::http::HeaderMap::new();
+        resp_headers.insert(
+            axum::http::header::ETAG,
+            format!("\"{}\"", md5).parse().map_err(S3Error::internal)?,
+        );
+        insert_checksum_headers(&mut resp_headers, &checksums);
+        Ok((StatusCode::OK, resp_headers).into_response())
     } else if let Some(copy_source) = headers
         .get("x-amz-copy-source")
         .and_then(|h| h.to_str().ok())
@@ -677,10 +906,35 @@ pub async fn put_handler(
             }
         }
 
-        state
+        // The copy is one object, however the source was uploaded: it has no
+        // parts, and its checksum covers all of it. A composite value is
+        // therefore replaced by the full-object one, which has to be computed.
+        let mut metadata: HashMap<String, String> = src_meta
+            .metadata
+            .as_deref()
+            .and_then(|json| serde_json::from_str(json).ok())
+            .unwrap_or_default();
+        metadata.remove("_s3_parts");
+        let composite = metadata.get(CHECKSUM_TYPE).is_some_and(|t| t == COMPOSITE);
+        let wanted: Vec<Wanted> = match requested_algorithm(&headers)? {
+            Some(algo) => vec![(algo, None)],
+            None => CHECKSUM_ALGORITHMS
+                .iter()
+                .filter(|(hdr, _, _)| composite && metadata.contains_key(*hdr))
+                .map(|(_, algo, _)| (*algo, None))
+                .collect(),
+        };
+        let computed = state
             .storage
-            .copy(src_bucket, &src_key, &bucket, &key)
+            .copy(src_bucket, &src_key, &bucket, &key, &wanted)
             .await?;
+        if !computed.is_empty() {
+            for (hdr, _, _) in CHECKSUM_ALGORITHMS {
+                metadata.remove(*hdr);
+            }
+            metadata.extend(computed);
+            metadata.insert(CHECKSUM_TYPE.to_string(), FULL_OBJECT.to_string());
+        }
 
         // x-amz-storage-class on the copy request overrides the source; absent means inherit
         let storage_class = headers
@@ -698,7 +952,7 @@ pub async fn put_handler(
                 size: src_meta.size,
                 content_type: src_meta.content_type,
                 checksum: src_meta.checksum.clone(),
-                metadata: src_meta.metadata.clone(),
+                metadata: serde_json::to_string(&metadata).ok(),
                 storage_class,
                 created_at: now,
             })
@@ -708,11 +962,11 @@ pub async fn put_handler(
             last_modified: now.format("%Y-%m-%dT%H:%M:%S.000Z").to_string(),
             etag: format!("\"{}\"", src_meta.checksum),
         };
-        let xml = quick_xml::se::to_string(&response).map_err(S3Error::internal)?;
+        let xml = xml_with_checksums(&response, &metadata)?;
         Ok((
             StatusCode::OK,
             [(axum::http::header::CONTENT_TYPE, "application/xml")],
-            format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n{}", xml),
+            xml,
         )
             .into_response())
     } else {
@@ -929,11 +1183,7 @@ pub async fn put_handler(
             // S3 reports whether the checksum covers the whole object or is
             // composed from part checksums. A single PUT is always the former.
             if !provided_checksums.is_empty() {
-                let checksum_type = headers
-                    .get("x-amz-checksum-type")
-                    .and_then(|h| h.to_str().ok())
-                    .unwrap_or("FULL_OBJECT");
-                metadata.insert("x-amz-checksum-type".to_string(), checksum_type.to_string());
+                metadata.insert(CHECKSUM_TYPE.to_string(), FULL_OBJECT.to_string());
             }
             // Parse x-amz-tagging header (URL-encoded key=value pairs) and store as _s3_tags
             if let Some(tagging) = headers.get("x-amz-tagging").and_then(|h| h.to_str().ok()) {
@@ -1024,6 +1274,12 @@ pub async fn put_handler(
                     resp_headers.insert(name, val);
                 }
             }
+            if !provided_checksums.is_empty() {
+                resp_headers.insert(
+                    CHECKSUM_TYPE,
+                    axum::http::HeaderValue::from_static(FULL_OBJECT),
+                );
+            }
             Ok((StatusCode::OK, resp_headers, "").into_response())
         }
     }
@@ -1045,16 +1301,6 @@ struct ListPartsResponse {
     bucket: String,
     key: String,
     upload_id: String,
-    #[serde(rename = "Part")]
-    parts: Vec<PartEntry>,
-}
-
-#[derive(serde::Serialize)]
-#[serde(rename_all = "PascalCase")]
-struct PartEntry {
-    part_number: u32,
-    etag: String,
-    size: u64,
 }
 
 /// Handler for GET ListParts
@@ -1129,25 +1375,37 @@ pub async fn list_parts_handler(
 
     let upload = super::find_upload(&state, upload_id, &bucket, &key).await?;
 
+    let mut parts = upload.parts.clone();
+    parts.sort_by_key(|p| p.part_number);
+
+    let mut details = String::new();
+    if let Some(spec) = upload_checksum(&upload) {
+        details.push_str(&format!(
+            "<ChecksumAlgorithm>{}</ChecksumAlgorithm><ChecksumType>{}</ChecksumType>",
+            spec.algo.to_uppercase(),
+            spec.kind
+        ));
+    }
+    for part in &parts {
+        details.push_str(&format!(
+            "<Part><PartNumber>{}</PartNumber><ETag>&quot;{}&quot;</ETag><Size>{}</Size>{}</Part>",
+            part.part_number,
+            super::xml_escape(&part.checksum),
+            part.size,
+            checksum::to_xml(&part.checksum_map())
+        ));
+    }
+
     let response = ListPartsResponse {
         bucket: bucket.clone(),
         key: key.clone(),
         upload_id: upload_id.clone(),
-        parts: upload.parts.iter().map(|p| {
-            let etag = format!("\"{}\"", p.checksum);
-            tracing::info!(part_number = p.part_number, checksum = %p.checksum, etag = %etag, "ListParts part");
-            PartEntry {
-                part_number: p.part_number,
-                etag,
-                size: p.size,
-            }
-        }).collect(),
     };
-
-    let xml = quick_xml::se::to_string(&response).map_err(|e| {
-        tracing::error!(error = ?e, "Failed to serialize ListPartsResponse to XML");
-        S3Error::internal(e)
-    })?;
+    let mut xml = quick_xml::se::to_string(&response).map_err(S3Error::internal)?;
+    let end = xml
+        .rfind("</")
+        .ok_or_else(|| S3Error::internal(anyhow::anyhow!("response without a closing tag")))?;
+    xml.insert_str(end, &details);
     tracing::info!(xml = %xml, "ListParts XML response");
     Ok((
         StatusCode::OK,
@@ -1717,6 +1975,22 @@ pub async fn post_handler(
                 metadata.insert(hdr.to_string(), v.to_string());
             }
         }
+        let checksum_type = headers.get(CHECKSUM_TYPE).and_then(|h| h.to_str().ok());
+        let checksum_spec = match (requested_algorithm(&headers)?, checksum_type) {
+            (Some(algo), kind) => {
+                Some(MultipartChecksum::new(algo, kind).map_err(invalid_request)?)
+            }
+            (None, Some(_)) => {
+                return Err(invalid_request(
+                    "x-amz-checksum-type requires x-amz-checksum-algorithm.",
+                ))
+            }
+            (None, None) => None,
+        };
+        if let Some(spec) = checksum_spec {
+            metadata.insert(UPLOAD_CHECKSUM_ALGORITHM.to_string(), spec.algo.to_string());
+            metadata.insert(UPLOAD_CHECKSUM_TYPE.to_string(), spec.kind.to_string());
+        }
         let metadata_json = if metadata.is_empty() {
             None
         } else {
@@ -1740,9 +2014,27 @@ pub async fn post_handler(
             upload_id,
         };
         let xml = quick_xml::se::to_string(&response).map_err(S3Error::internal)?;
+        let mut resp_headers = axum::http::HeaderMap::new();
+        resp_headers.insert(
+            axum::http::header::CONTENT_TYPE,
+            axum::http::HeaderValue::from_static("application/xml"),
+        );
+        if let Some(spec) = checksum_spec {
+            resp_headers.insert(
+                "x-amz-checksum-algorithm",
+                spec.algo
+                    .to_uppercase()
+                    .parse()
+                    .map_err(S3Error::internal)?,
+            );
+            resp_headers.insert(
+                CHECKSUM_TYPE,
+                axum::http::HeaderValue::from_static(spec.kind),
+            );
+        }
         Ok((
             StatusCode::OK,
-            [(axum::http::header::CONTENT_TYPE, "application/xml")],
+            resp_headers,
             format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n{}", xml),
         )
             .into_response())
@@ -1750,12 +2042,17 @@ pub async fn post_handler(
         tracing::info!(upload_id = %upload_id, "Completing Multipart Upload");
         let upload = super::find_upload(&state, upload_id, &bucket, &key).await?;
 
+        // 10,000 parts, each with an ETag and a checksum, stay well below this.
+        const MAX_COMPLETE_BODY: usize = 16 * 1024 * 1024;
+        let request_body = axum::body::to_bytes(body, MAX_COMPLETE_BODY)
+            .await
+            .map_err(|_| invalid_request("The request body could not be read or is too large."))?;
+        let parts = select_parts(&request_body, &upload.parts)?;
+
         // Check part sizes: all parts except the last must be >= 5MB
         const MIN_PART_SIZE: u64 = 5 * 1024 * 1024; // 5MB
-        let mut sorted_for_check = upload.parts.clone();
-        sorted_for_check.sort_by_key(|p| p.part_number);
-        if sorted_for_check.len() > 1 {
-            for part in &sorted_for_check[..sorted_for_check.len() - 1] {
+        if parts.len() > 1 {
+            for part in &parts[..parts.len() - 1] {
                 if part.size < MIN_PART_SIZE {
                     return Err(S3Error::new(
                         S3ErrorCode::EntityTooSmall,
@@ -1766,26 +2063,43 @@ pub async fn post_handler(
             }
         }
 
-        let part_numbers: Vec<u32> = upload.parts.iter().map(|p| p.part_number).collect();
+        // A composite checksum is known, and refused if wrong, before any data
+        // is moved. A full-object one is computed while the parts are joined.
+        let mut object_checksums = Checksums::new();
+        let mut wanted: Vec<Wanted> = Vec::new();
+        let checksum_spec = completion_checksum(&headers, upload_checksum(&upload))?;
+        if let Some((spec, claimed)) = &checksum_spec {
+            if spec.kind == COMPOSITE {
+                let value = composite_checksum(spec.algo, &parts, claimed.as_deref())?;
+                object_checksums.insert(checksum::header_of(spec.algo).to_string(), value);
+            } else {
+                wanted.push((spec.algo, claimed.clone()));
+            }
+        }
+
+        let part_numbers: Vec<u32> = parts.iter().map(|p| p.part_number).collect();
         tracing::info!(upload_id = %upload_id, parts = ?part_numbers, "Assembling parts");
-        let total_size: u64 = state
+        let (total_size, computed) = state
             .storage
-            .assemble(upload_id, &bucket, &key, part_numbers)
-            .await?;
+            .assemble(upload_id, &bucket, &key, part_numbers, &wanted)
+            .await
+            .map_err(storage_error)?;
+        object_checksums.extend(computed);
+        if let Some((spec, _)) = &checksum_spec {
+            object_checksums.insert(CHECKSUM_TYPE.to_string(), spec.kind.to_string());
+        }
 
         // S3 multipart ETag = MD5(concat of each part's MD5 bytes) + "-" + part_count
         let etag = {
             use md5::{Digest as Md5Digest, Md5};
-            let mut sorted_parts = upload.parts.clone();
-            sorted_parts.sort_by_key(|p| p.part_number);
-            let mut combined = Vec::with_capacity(sorted_parts.len() * 16);
-            for part in &sorted_parts {
+            let mut combined = Vec::with_capacity(parts.len() * 16);
+            for part in &parts {
                 if let Ok(bytes) = hex::decode(&part.checksum) {
                     combined.extend_from_slice(&bytes);
                 }
             }
             let md5_hex = hex::encode(Md5::digest(&combined));
-            format!("{}-{}", md5_hex, sorted_parts.len())
+            format!("{}-{}", md5_hex, parts.len())
         };
 
         tracing::info!(upload_id = %upload_id, total_size = total_size, etag = %etag, "Completing Multipart Upload ETag");
@@ -1804,13 +2118,14 @@ pub async fn post_handler(
         };
         tracing::debug!(upload_id = %upload_id, metadata_keys = ?object_metadata.keys().collect::<Vec<_>>(), "Parsed multipart metadata");
         {
-            let mut sorted_parts = upload.parts.clone();
-            sorted_parts.sort_by_key(|p| p.part_number);
-            let parts_json = serde_json::to_string(&sorted_parts.iter().map(|p| {
-                serde_json::json!({"part_number": p.part_number, "size": p.size, "checksum": p.checksum})
+            let parts_json = serde_json::to_string(&parts.iter().map(|p| {
+                serde_json::json!({"part_number": p.part_number, "size": p.size, "checksum": p.checksum, "checksums": p.checksum_map()})
             }).collect::<Vec<_>>()).unwrap_or_default();
             object_metadata.insert("_s3_parts".to_string(), parts_json);
         }
+        object_metadata.remove(UPLOAD_CHECKSUM_ALGORITHM);
+        object_metadata.remove(UPLOAD_CHECKSUM_TYPE);
+        object_metadata.extend(object_checksums.clone());
 
         state
             .bucket_meta
@@ -1853,11 +2168,11 @@ pub async fn post_handler(
             etag: format!("\"{}\"", etag),
         };
 
-        let xml = quick_xml::se::to_string(&response).map_err(S3Error::internal)?;
+        let xml = xml_with_checksums(&response, &object_checksums)?;
         Ok((
             StatusCode::OK,
             [(axum::http::header::CONTENT_TYPE, "application/xml")],
-            format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n{}", xml),
+            xml,
         )
             .into_response())
     } else if query_map.contains_key("select") || query_map.contains_key("select-type") {
@@ -2675,5 +2990,129 @@ mod checksum_tests {
         assert!(!CHECKSUM_ALGORITHMS
             .iter()
             .any(|(hdr, _, _)| *hdr == trailers[0].0));
+    }
+}
+
+#[cfg(test)]
+mod completion_tests {
+    use super::*;
+    use axum::http::{HeaderMap, HeaderValue};
+
+    fn part(number: u32, etag: &str, crc32: &str) -> MultipartPart {
+        MultipartPart {
+            part_number: number,
+            checksum: etag.to_string(),
+            size: 1,
+            checksums: Some(format!(r#"{{"x-amz-checksum-crc32":"{crc32}"}}"#)),
+        }
+    }
+
+    fn uploaded() -> Vec<MultipartPart> {
+        // Out of order, as a database may return them.
+        vec![
+            part(2, "bbb", "AAAAAg=="),
+            part(1, "aaa", "AAAAAQ=="),
+            part(3, "ccc", "AAAAAw=="),
+        ]
+    }
+
+    fn code<T: std::fmt::Debug>(result: Result<T, S3Error>) -> String {
+        match result.unwrap_err() {
+            S3Error::S3(code, _, _) => format!("{code:?}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn only_the_listed_parts_are_selected() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+            <CompleteMultipartUpload xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+              <Part><ETag>&quot;aaa&quot;</ETag><PartNumber>1</PartNumber>
+                <ChecksumCRC32>AAAAAQ==</ChecksumCRC32><ChecksumSHA1></ChecksumSHA1></Part>
+              <Part><PartNumber>3</PartNumber><ETag>"ccc"</ETag></Part>
+            </CompleteMultipartUpload>"#;
+        let parts = select_parts(xml.as_bytes(), &uploaded()).unwrap();
+        let numbers: Vec<u32> = parts.iter().map(|p| p.part_number).collect();
+        assert_eq!(numbers, [1, 3]);
+    }
+
+    #[test]
+    fn a_list_that_does_not_match_the_upload_is_refused() {
+        let complete = |inner: &str| {
+            let xml = format!("<CompleteMultipartUpload>{inner}</CompleteMultipartUpload>");
+            code(select_parts(xml.as_bytes(), &uploaded()))
+        };
+        let p = |n: u32, rest: &str| format!("<Part><PartNumber>{n}</PartNumber>{rest}</Part>");
+
+        assert_eq!(complete(&p(4, "")), "InvalidPart");
+        assert_eq!(complete(&p(1, "<ETag>bbb</ETag>")), "InvalidPart");
+        assert_eq!(
+            complete(&p(1, "<ChecksumCRC32>AAAAAg==</ChecksumCRC32>")),
+            "InvalidPart"
+        );
+        // A checksum the part was never uploaded with cannot be confirmed.
+        assert_eq!(
+            complete(&p(1, "<ChecksumSHA1>x</ChecksumSHA1>")),
+            "InvalidPart"
+        );
+        assert_eq!(complete(&(p(2, "") + &p(1, ""))), "InvalidPartOrder");
+        assert_eq!(complete(&(p(1, "") + &p(1, ""))), "InvalidPartOrder");
+        assert_eq!(complete(""), "MalformedXML");
+        assert_eq!(code(select_parts(b"", &uploaded())), "MalformedXML");
+    }
+
+    fn headers(pairs: &[(&'static str, &'static str)]) -> HeaderMap {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.parse().unwrap(), HeaderValue::from_static(v)))
+            .collect()
+    }
+
+    #[test]
+    fn completion_uses_the_checksum_the_upload_was_created_with() {
+        let spec = MultipartChecksum::new("crc32", None).unwrap();
+        assert_eq!(
+            completion_checksum(&headers(&[]), Some(spec)).unwrap(),
+            Some((spec, None))
+        );
+        assert_eq!(completion_checksum(&headers(&[]), None).unwrap(), None);
+        for wrong in [
+            headers(&[(CHECKSUM_TYPE, FULL_OBJECT)]),
+            headers(&[("x-amz-checksum-sha1", "x")]),
+            headers(&[("x-amz-checksum-sha1", "x"), ("x-amz-checksum-crc32", "x")]),
+        ] {
+            assert_eq!(
+                code(completion_checksum(&wrong, Some(spec))),
+                "InvalidRequest"
+            );
+        }
+    }
+
+    #[test]
+    fn a_composite_is_compared_with_or_without_its_suffix() {
+        let mut parts = uploaded();
+        parts.sort_by_key(|p| p.part_number);
+        let value = composite_checksum("crc32", &parts, None).unwrap();
+        let (digest, suffix) = value.split_once('-').unwrap();
+        assert_eq!(suffix, "3");
+        assert!(composite_checksum("crc32", &parts, Some(&value)).is_ok());
+        assert!(composite_checksum("crc32", &parts, Some(digest)).is_ok());
+        for wrong in ["AAAAAA==", &format!("{digest}-2")] {
+            assert_eq!(
+                code(composite_checksum("crc32", &parts, Some(wrong))),
+                "BadDigest"
+            );
+        }
+        assert_eq!(
+            code(composite_checksum("sha1", &parts, None)),
+            "InvalidRequest"
+        );
+    }
+
+    #[test]
+    fn an_algorithm_the_server_cannot_compute_is_refused() {
+        let ask = |name| requested_algorithm(&headers(&[("x-amz-checksum-algorithm", name)]));
+        assert_eq!(ask("CRC64NVME").unwrap(), Some("crc64nvme"));
+        assert_eq!(code(ask("XXHASH64")), "InvalidArgument");
     }
 }
