@@ -65,6 +65,8 @@ When both variables are set the server switches to HTTPS automatically.
 - [Configuration](doc/configuration.md) — environment variables, database schema, default user
 - [Unit Testing](doc/TESTING.md) — running `cargo test`, writing new tests
 - [Integration Testing with Mint](doc/Other_testing.md) — S3 compatibility test suite results
+- [Deliberate deviations from S3](doc/s3-compatibility.md) — intentional
+  behaviour that will surprise someone testing against real S3
 - [Road map](doc/roadmap.md) — planned features and known limitations
 
 ## S3 Compatibility
