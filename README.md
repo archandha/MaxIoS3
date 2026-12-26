@@ -19,8 +19,8 @@ file system for object data.
 - **SigV4 authentication** — AWS Signature Version 4 request signing
 - **Bucket policies** — JSON-based access control (Allow/Deny by action,
   resource, and principal)
-- **Additional checksum algorithms** — CRC32, CRC32C, SHA-1, SHA-256 alongside
-  the standard MD5 ETag
+- **Additional checksum algorithms** — CRC32, CRC32C, CRC64NVME, SHA-1,
+  SHA-256, SHA-512, MD5 and XXHASH64/3/128 alongside the standard MD5 ETag
 - **Multipart upload garbage collection** — background task cleans up stale
   uploads after 24 hours
 - **TLS/HTTPS** — optional, via PEM certificate and key

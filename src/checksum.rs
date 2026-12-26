@@ -16,9 +16,7 @@ use std::collections::HashMap;
 /// crc32c, sha1 and sha256 were handled while md5, sha512 and crc64nvme were
 /// silently dropped, so a client that sent one got an empty value back.
 ///
-/// CRC32, CRC32C, SHA1, SHA256 and CRC64NVME are the ones every S3 SDK knows.
-/// MD5 and SHA512 are less common, but minio-go sends them and round-tripping
-/// what a client gave us costs nothing.
+/// This is the complete set S3 defines.
 pub const CHECKSUM_ALGORITHMS: &[(&str, &str, &str)] = &[
     ("x-amz-checksum-crc32", "crc32", "ChecksumCRC32"),
     ("x-amz-checksum-crc32c", "crc32c", "ChecksumCRC32C"),
@@ -27,6 +25,9 @@ pub const CHECKSUM_ALGORITHMS: &[(&str, &str, &str)] = &[
     ("x-amz-checksum-sha256", "sha256", "ChecksumSHA256"),
     ("x-amz-checksum-sha512", "sha512", "ChecksumSHA512"),
     ("x-amz-checksum-md5", "md5", "ChecksumMD5"),
+    ("x-amz-checksum-xxhash64", "xxhash64", "ChecksumXXHASH64"),
+    ("x-amz-checksum-xxhash3", "xxhash3", "ChecksumXXHASH3"),
+    ("x-amz-checksum-xxhash128", "xxhash128", "ChecksumXXHASH128"),
 ];
 
 /// Says whether a stored checksum is FULL_OBJECT or COMPOSITE.
@@ -92,6 +93,11 @@ pub enum Hasher {
     Sha256(sha2::Sha256),
     Sha512(sha2::Sha512),
     Md5(md5::Md5),
+    XxHash64(twox_hash::XxHash64),
+    /// The 64-bit variant of XXH3.
+    XxHash3(twox_hash::XxHash3_64),
+    /// The 128-bit variant of XXH3.
+    XxHash128(twox_hash::XxHash3_128),
 }
 
 impl Hasher {
@@ -105,6 +111,9 @@ impl Hasher {
             "sha256" => Self::Sha256(sha2::Sha256::new()),
             "sha512" => Self::Sha512(sha2::Sha512::new()),
             "md5" => Self::Md5(md5::Md5::new()),
+            "xxhash64" => Self::XxHash64(twox_hash::XxHash64::with_seed(0)),
+            "xxhash3" => Self::XxHash3(twox_hash::XxHash3_64::new()),
+            "xxhash128" => Self::XxHash128(twox_hash::XxHash3_128::new()),
             _ => return None,
         })
     }
@@ -118,6 +127,9 @@ impl Hasher {
             Self::Sha256(h) => h.update(data),
             Self::Sha512(h) => h.update(data),
             Self::Md5(h) => h.update(data),
+            Self::XxHash64(h) => std::hash::Hasher::write(h, data),
+            Self::XxHash3(h) => std::hash::Hasher::write(h, data),
+            Self::XxHash128(h) => h.write(data),
         }
     }
 
@@ -130,6 +142,9 @@ impl Hasher {
             Self::Sha256(h) => BASE64.encode(h.finalize()),
             Self::Sha512(h) => BASE64.encode(h.finalize()),
             Self::Md5(h) => BASE64.encode(h.finalize()),
+            Self::XxHash64(h) => BASE64.encode(std::hash::Hasher::finish(&h).to_be_bytes()),
+            Self::XxHash3(h) => BASE64.encode(std::hash::Hasher::finish(&h).to_be_bytes()),
+            Self::XxHash128(h) => BASE64.encode(h.finish_128().to_be_bytes()),
         }
     }
 }
@@ -248,7 +263,28 @@ mod tests {
         ("sha512", "C/HEc13zUZH9s4kBUK4WaZuRLMHXDX5OxDMVhb1l/Wn7H5Wkuh8nvXIQhoWYRHTF988UAluGd2CRQk1bfZRsNQ==-2"),
         ("md5", "4J5P1iZbNhFf49sy35RdhA==-2"),
         ("crc32c", "vUZpoA==-2"),
+        // From the Go packages cespare/xxhash and zeebo/xxh3.
+        ("xxhash64", "xowRWwS+XBY=-2"),
+        ("xxhash3", "mhT1UPoUOqw=-2"),
+        ("xxhash128", "bSznqpX+v/X3mBJBSNfA6Q==-2"),
     ];
+
+    // XXH3 takes a different path for each range of lengths, so agreeing on a
+    // short input says nothing about a long one. Values from the same Go
+    // packages, over bytes counting up to 250 and starting again.
+    #[test]
+    fn xxhash_of_a_long_input_matches_an_independent_reference_value() {
+        let data: Vec<u8> = (0..5000).map(|i| (i % 251) as u8).collect();
+        for (algo, expected) in [
+            ("xxhash64", "poM9ZI/WozI="),
+            ("xxhash3", "tBhQD8QjIO4="),
+            ("xxhash128", "uS7ALDnTPOe0GFAPxCMg7g=="),
+        ] {
+            let mut h = Hasher::new(algo).unwrap();
+            data.chunks(700).for_each(|c| h.update(c));
+            assert_eq!(h.finish_b64(), expected, "{algo}");
+        }
+    }
 
     #[test]
     fn feeding_the_data_in_pieces_gives_the_same_value() {
@@ -284,6 +320,8 @@ mod tests {
         assert_eq!(kind("crc32c", Some(FULL_OBJECT)), Ok(FULL_OBJECT));
         assert!(kind("crc64nvme", Some(COMPOSITE)).is_err());
         assert!(kind("sha256", Some(FULL_OBJECT)).is_err());
+        assert_eq!(kind("xxhash3", None), Ok(COMPOSITE));
+        assert!(kind("xxhash3", Some(FULL_OBJECT)).is_err());
         assert!(kind("crc32", Some("nonsense")).is_err());
     }
 

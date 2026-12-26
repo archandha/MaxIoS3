@@ -207,6 +207,28 @@ if s3 s3api put-object --bucket "$CK_BUCKET" --key ck-bad.txt \
 fi
 ok "a checksum that does not match the body is rejected"
 
+# Older AWS CLIs do not know the XXHASH family, so these go through curl. The
+# expected values come from the Go implementations.
+ck_curl() {
+	curl -s --aws-sigv4 "aws:amz:${AWS_DEFAULT_REGION:-us-east-1}:s3" \
+		--user "$AWS_ACCESS_KEY_ID:$AWS_SECRET_ACCESS_KEY" \
+		-H "x-amz-content-sha256: UNSIGNED-PAYLOAD" "$@"
+}
+for sum in xxhash64=mNplTh6zfZw= xxhash3=uSgPcgDSzQs= xxhash128=EB8RKZLxBX68KcWIA0S5Bw==; do
+	algo="${sum%%=*}"
+	url="$ENDPOINT/$CK_BUCKET/ck-$algo.txt"
+	code="$(ck_curl -o /dev/null -w '%{http_code}' -T "$WORK/ck-body.txt" \
+		-H "x-amz-checksum-$algo: ${sum#*=}" "$url")"
+	[ "$code" = 200 ] || fail "a correct $algo checksum was refused: $code"
+	ck_curl -I -H "x-amz-checksum-mode: ENABLED" "$url" > "$WORK/ck-head.txt"
+	grep -qiF "x-amz-checksum-$algo: ${sum#*=}" "$WORK/ck-head.txt" \
+		|| fail "HEAD did not return the $algo checksum"
+	code="$(ck_curl -o "$WORK/bad.txt" -w '%{http_code}' -T "$WORK/ck-body.txt" \
+		-H "x-amz-checksum-$algo: AAAAAAAAAAA=" "$url")"
+	{ [ "$code" = 400 ] && grep -q BadDigest "$WORK/bad.txt"; } || fail "a wrong $algo checksum gave $code"
+done
+ok "XXHASH64, XXHASH3 and XXHASH128 are verified and returned"
+
 step "Multipart checksums are verified, composed and returned"
 # UploadPart used to discard every checksum, so a part damaged on the way was
 # accepted with 200. Expected values are computed here, not taken from the
