@@ -549,6 +549,7 @@ pub async fn delete_object(
         .await?;
         super::validate_policy(&state, &params, method.as_str(), &bucket, Some(&key)).await?;
 
+        super::find_upload(&state, &upload_id, &bucket, &key).await?;
         state.storage.cleanup_multipart(&upload_id).await?;
         state.multipart_meta.complete_multipart(&upload_id).await?;
         return Ok(StatusCode::NO_CONTENT);

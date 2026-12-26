@@ -191,6 +191,24 @@ impl FileSystemStorage {
         Self { root, temp }
     }
 
+    /// Maps an upload id onto its directory below the temp root.
+    ///
+    /// The id comes straight out of the query string. Joined unchecked, `../..`
+    /// or an absolute path leaves the temp root -- and cleanup_multipart hands
+    /// the result to remove_dir_all, so an abort request could delete any
+    /// directory the server may write to. An empty id is refused as well: it
+    /// names the temp root itself, and with it every upload in progress.
+    fn upload_dir(&self, upload_id: &str) -> Result<std::path::PathBuf> {
+        if upload_id.is_empty()
+            || !upload_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return Err(anyhow!("Invalid upload id: {:?}", upload_id));
+        }
+        Ok(self.temp.join(upload_id))
+    }
+
     /// Maps a bucket and key onto a path below the storage root.
     ///
     /// Returns an error rather than a path for any name that would escape the
@@ -338,7 +356,7 @@ impl StorageEngine for FileSystemStorage {
         body: Body,
         expected_checksum: &str,
     ) -> Result<(u64, String)> {
-        let upload_path = self.temp.join(upload_id);
+        let upload_path = self.upload_dir(upload_id)?;
         tokio::fs::create_dir_all(&upload_path).await?;
         let part_path = upload_path.join(part_number.to_string());
 
@@ -388,7 +406,7 @@ impl StorageEngine for FileSystemStorage {
         }
 
         let mut final_file = tokio::fs::File::create(&file_path).await?;
-        let upload_path = self.temp.join(upload_id);
+        let upload_path = self.upload_dir(upload_id)?;
         let mut total_size = 0;
 
         // Sort part numbers to ensure they are merged in the correct order
@@ -459,7 +477,7 @@ impl StorageEngine for FileSystemStorage {
         part_number: u32,
     ) -> Result<(u64, String)> {
         let src_path = self.get_path(src_bucket, src_key)?;
-        let upload_path = self.temp.join(upload_id);
+        let upload_path = self.upload_dir(upload_id)?;
         tokio::fs::create_dir_all(&upload_path).await?;
         let part_path = upload_path.join(part_number.to_string());
 
@@ -482,7 +500,7 @@ impl StorageEngine for FileSystemStorage {
     }
 
     async fn cleanup_multipart(&self, upload_id: &str) -> Result<()> {
-        let upload_path = self.temp.join(upload_id);
+        let upload_path = self.upload_dir(upload_id)?;
         if upload_path.exists() {
             tokio::fs::remove_dir_all(upload_path).await?;
         }
@@ -917,5 +935,40 @@ mod tests {
 
         storage.cleanup_multipart(upload_id).await.unwrap();
         assert!(!temp_path.exists());
+    }
+
+    #[tokio::test]
+    async fn upload_ids_that_leave_the_temp_root_are_refused() {
+        let (storage, dir) = make_storage();
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("keep"), b"x").unwrap();
+
+        let absolute = outside.to_str().unwrap().to_string();
+        for id in [
+            "",
+            ".",
+            "..",
+            "../..",
+            "../outside",
+            "a/b",
+            "a\\b",
+            &absolute,
+        ] {
+            assert!(
+                storage.cleanup_multipart(id).await.is_err(),
+                "cleanup accepted {id:?}"
+            );
+            assert!(
+                storage
+                    .put_part(id, 1, Body::from("x"), "UNSIGNED-PAYLOAD")
+                    .await
+                    .is_err(),
+                "put_part accepted {id:?}"
+            );
+            assert!(storage.assemble(id, "b", "k", vec![1]).await.is_err());
+        }
+        assert!(outside.join("keep").exists());
+        assert!(!outside.join("1").exists());
     }
 }

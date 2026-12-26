@@ -168,6 +168,45 @@ ok "a checksum that does not match the body is rejected"
 s3 s3 rm "s3://$CK_BUCKET" --recursive >/dev/null
 s3 s3 rb "s3://$CK_BUCKET" >/dev/null
 
+step "Upload ids are confined to their own upload"
+# The id used to be joined onto the temp directory unchecked: `../x` wrote
+# outside it, and aborting such an id deleted whatever directory it named.
+# ListParts, reached through GET, checked no signature at all.
+MP_BUCKET="$BUCKET-mpid"
+s3 s3 mb "s3://$MP_BUCKET" >/dev/null
+UPLOAD_ID="$(s3 s3api create-multipart-upload --bucket "$MP_BUCKET" --key a.bin \
+	--query UploadId --output text)"
+
+expect_no_such_upload() {
+	local what="$1"
+	shift
+	if s3 s3api "$@" --bucket "$MP_BUCKET" > "$WORK/mpid.txt" 2>&1; then
+		fail "$what was ACCEPTED"
+	fi
+	grep -q NoSuchUpload "$WORK/mpid.txt" \
+		|| fail "$what: expected NoSuchUpload, got: $(cat "$WORK/mpid.txt")"
+}
+expect_no_such_upload "UploadPart with a traversing id" \
+	upload-part --key a.bin --part-number 1 --upload-id "../escape-probe" --body "$WORK/small.txt"
+expect_no_such_upload "AbortMultipartUpload with a traversing id" \
+	abort-multipart-upload --key a.bin --upload-id "../escape-probe"
+expect_no_such_upload "UploadPart under another key's id" \
+	upload-part --key b.bin --part-number 1 --upload-id "$UPLOAD_ID" --body "$WORK/small.txt"
+expect_no_such_upload "AbortMultipartUpload under another key's id" \
+	abort-multipart-upload --key b.bin --upload-id "$UPLOAD_ID"
+ok "foreign and traversing upload ids are refused"
+
+s3 s3api list-parts --bucket "$MP_BUCKET" --key a.bin --upload-id "$UPLOAD_ID" >/dev/null \
+	|| fail "a signed ListParts was refused"
+if s3 s3api list-parts --bucket "$MP_BUCKET" --key a.bin --upload-id "$UPLOAD_ID" \
+	--no-sign-request >/dev/null 2>&1; then
+	fail "an unsigned ListParts was ACCEPTED"
+fi
+ok "ListParts requires a signature"
+
+s3 s3api abort-multipart-upload --bucket "$MP_BUCKET" --key a.bin --upload-id "$UPLOAD_ID"
+s3 s3 rb "s3://$MP_BUCKET" >/dev/null
+
 step "A wrong secret key is rejected"
 if AWS_SECRET_ACCESS_KEY="definitely-the-wrong-key" \
    aws --endpoint-url "$ENDPOINT" s3 ls "s3://$BUCKET/" >/dev/null 2>&1; then
