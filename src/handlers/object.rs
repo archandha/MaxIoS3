@@ -549,6 +549,17 @@ pub async fn delete_object(
         .await?;
         super::validate_policy(&state, &params, method.as_str(), &bucket, Some(&key)).await?;
 
+        // Aborting an upload that does not exist, or no longer does, succeeds:
+        // clients repeat the request and expect 204. Nothing is touched then,
+        // because the id is only known to be a safe path once it was found.
+        if state
+            .multipart_meta
+            .get_multipart(&upload_id)
+            .await?
+            .is_none()
+        {
+            return Ok(StatusCode::NO_CONTENT);
+        }
         super::find_upload(&state, &upload_id, &bucket, &key).await?;
         state.storage.cleanup_multipart(&upload_id).await?;
         state.multipart_meta.complete_multipart(&upload_id).await?;
