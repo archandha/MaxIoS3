@@ -864,6 +864,7 @@ pub async fn put_handler(
             .await
             .map(|r| r.into_response());
     }
+    super::reject_sub_resource_strictly(&all_query)?;
 
     // In streaming mode, we rely on the x-amz-content-sha256 header for the signature check.
     let payload_hash = headers
@@ -896,7 +897,20 @@ pub async fn put_handler(
     let upload_id = query_map.get("uploadId");
     let part_number = query_map
         .get("partNumber")
-        .and_then(|p| p.parse::<u32>().ok());
+        .and_then(|p| p.parse::<u32>().ok())
+        .filter(|n| (1..=10_000).contains(n));
+
+    // Half an UploadPart is an error. Taken for a PutObject, it would replace
+    // the finished object with a single part.
+    if (query_map.contains_key("uploadId") || query_map.contains_key("partNumber"))
+        && (upload_id.is_none() || part_number.is_none())
+    {
+        return Err(S3Error::new(
+            S3ErrorCode::InvalidArgument,
+            "UploadPart needs an uploadId and a partNumber between 1 and 10000.",
+            StatusCode::BAD_REQUEST,
+        ));
+    }
 
     if let (Some(upload_id), Some(part_number)) = (upload_id, part_number) {
         let upload = super::find_upload(&state, upload_id, &bucket, &key).await?;

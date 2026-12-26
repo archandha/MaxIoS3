@@ -6,6 +6,80 @@ use crate::{AppState, S3Error, S3ErrorCode, S3User, SigV4Params};
 use axum::http::StatusCode;
 use std::collections::HashMap;
 
+/// Query parameters that turn a request on an object or bucket into one on a
+/// sub-resource of it.
+const SUB_RESOURCES: &[&str] = &[
+    "accelerate",
+    "acl",
+    "analytics",
+    "attributes",
+    "cors",
+    "encryption",
+    "intelligent-tiering",
+    "inventory",
+    "legal-hold",
+    "lifecycle",
+    "logging",
+    "metrics",
+    "notification",
+    "object-lock",
+    "ownershipControls",
+    "policy",
+    "publicAccessBlock",
+    "replication",
+    "requestPayment",
+    "restore",
+    "retention",
+    "select",
+    "tagging",
+    "torrent",
+    "uploads",
+    "versioning",
+    "website",
+];
+
+fn not_implemented(sub_resource: &str) -> S3Error {
+    S3Error::new(
+        S3ErrorCode::NotImplemented,
+        format!("The sub-resource {sub_resource:?} is not implemented for this operation."),
+        StatusCode::NOT_IMPLEMENTED,
+    )
+}
+
+/// Refuses a request for a sub-resource the handler has not dealt with.
+///
+/// Call it once every supported one has been dispatched. Falling through means
+/// acting on the object itself: `PUT ?acl` replaced its content with the ACL
+/// document and `DELETE ?tagging` deleted it, both reported as a success.
+pub fn reject_sub_resource(query: &[(String, String)]) -> Result<(), S3Error> {
+    match query
+        .iter()
+        .find(|(name, _)| SUB_RESOURCES.contains(&name.as_str()))
+    {
+        Some((name, _)) => Err(not_implemented(name)),
+        None => Ok(()),
+    }
+}
+
+/// The same for requests that overwrite or delete something.
+///
+/// Here a parameter without a value is refused even if it is not in the list.
+/// That is what a sub-resource looks like, S3 keeps adding new ones, and a
+/// needless error costs less than lost data. Signature parameters and those
+/// that take a value may legitimately arrive empty.
+pub fn reject_sub_resource_strictly(query: &[(String, String)]) -> Result<(), S3Error> {
+    reject_sub_resource(query)?;
+    match query.iter().find(|(name, value)| {
+        value.is_empty()
+            && !name.is_empty()
+            && !name.to_ascii_lowercase().starts_with("x-amz-")
+            && !["versionId", "uploadId", "partNumber"].contains(&name.as_str())
+    }) {
+        Some((name, _)) => Err(not_implemented(name)),
+        None => Ok(()),
+    }
+}
+
 /// Looks up a multipart upload, answering NoSuchUpload for anything that is not
 /// one belonging to this bucket and key.
 ///
@@ -502,6 +576,37 @@ pub async fn validate_policy(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn query(q: &str) -> Vec<(String, String)> {
+        q.split('&')
+            .map(|p| p.split_once('=').unwrap_or((p, "")))
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn unhandled_sub_resources_are_refused() {
+        for q in ["acl", "acl=1", "retention&versionId=x", "tagging="] {
+            assert!(reject_sub_resource(&query(q)).is_err(), "{q}");
+            assert!(reject_sub_resource_strictly(&query(q)).is_err(), "{q}");
+        }
+        // Not known to the server, but plainly not a request for the object.
+        assert!(reject_sub_resource_strictly(&query("metadataTable")).is_err());
+    }
+
+    #[test]
+    fn ordinary_parameters_are_let_through() {
+        for q in [
+            "",
+            "x-id=PutObject",
+            "uploadId=u&partNumber=1",
+            "versionId=",
+            "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Security-Token=&X-Amz-Expires=60",
+            "AWSAccessKeyId=a&Signature=b&Expires=1",
+        ] {
+            assert!(reject_sub_resource_strictly(&query(q)).is_ok(), "{q}");
+        }
+    }
 
     // ── xml_escape ────────────────────────────────────────────────────────────
 

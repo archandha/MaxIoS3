@@ -268,6 +268,8 @@ pub async fn get_object(
             .into_response());
     }
 
+    super::reject_sub_resource(&all_query)?;
+
     // 1. Authentication
     let (params, _) = validate_auth(
         &state,
@@ -594,6 +596,44 @@ pub async fn delete_object(
     headers: axum::http::HeaderMap,
 ) -> Result<impl IntoResponse, S3Error> {
     super::validate_names(&bucket, Some(&key))?;
+
+    // DELETE /bucket/key?tagging — remove the tags, not the object
+    if all_query.iter().any(|(k, _)| k == "tagging") {
+        let (params, _) = validate_auth(
+            &state,
+            method.as_str(),
+            uri.path(),
+            &all_query,
+            &headers,
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        )
+        .await?;
+        super::validate_policy(&state, &params, method.as_str(), &bucket, Some(&key)).await?;
+
+        let mut meta = state
+            .bucket_meta
+            .get_object(&bucket, &key)
+            .await?
+            .ok_or_else(|| {
+                S3Error::new(
+                    S3ErrorCode::NoSuchKey,
+                    "The specified key does not exist.",
+                    StatusCode::NOT_FOUND,
+                )
+            })?;
+        let mut entries: HashMap<String, String> = meta
+            .metadata
+            .as_deref()
+            .and_then(|json| serde_json::from_str(json).ok())
+            .unwrap_or_default();
+        if entries.remove("_s3_tags").is_some() {
+            meta.metadata = serde_json::to_string(&entries).ok();
+            state.bucket_meta.save_object(meta).await?;
+        }
+        return Ok(StatusCode::NO_CONTENT);
+    }
+    super::reject_sub_resource_strictly(&all_query)?;
+
     // x-minio-force-delete: delete all objects matching key as prefix
     let force_delete = headers
         .get("x-minio-force-delete")

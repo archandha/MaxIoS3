@@ -74,6 +74,20 @@ The sub-resources that do have their own code -- `cors`, `tagging`, `website`,
 
 ---
 
+## Unsupported sub-resources answer 501 NotImplemented
+
+Object ACLs, retention, legal holds and torrents are not implemented. Requests
+for them, such as `PUT /bucket/key?acl`, get `501 NotImplemented`.
+
+`PUT` and `DELETE` also refuse any query parameter without a value that the
+server does not know, because that is what a sub-resource looks like. Real S3
+ignores unknown parameters. The difference is deliberate: until December 2026
+such requests were carried out on the object itself, so `PUT ?acl` replaced its
+content with the ACL document and `DELETE ?tagging` deleted it, and both
+reported success. See `reject_sub_resource_strictly` in `src/handlers/mod.rs`.
+
+---
+
 ## minio-java cannot sign repeated query parameters
 
 MinIO's Mint suite reports `listenBucketNotification()` failing with

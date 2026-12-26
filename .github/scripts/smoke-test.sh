@@ -88,6 +88,25 @@ got="$(s3 s3api get-object-tagging --bucket "$BUCKET" --key small.txt --query 'T
 [ "$got" = "one" ] || fail "tags must survive replacing the metadata, got: $got"
 ok "metadata and tags are replaced independently"
 
+step "Requests for a sub-resource never touch the object itself"
+# Unknown sub-resources used to fall through to the plain operation: deleting
+# the tags deleted the object, setting an ACL overwrote its content.
+s3 s3api put-object-tagging --bucket "$BUCKET" --key small.txt --tagging 'TagSet=[{Key=a,Value=b}]'
+s3 s3api delete-object-tagging --bucket "$BUCKET" --key small.txt
+got="$(s3 s3api get-object-tagging --bucket "$BUCKET" --key small.txt --query 'length(TagSet)' --output text)" \
+    || fail "the object is gone after deleting its tags"
+[ "$got" = "0" ] || fail "$got tags left after deleting them"
+for how in "put-object-acl --acl private" "put-object-retention --retention Mode=GOVERNANCE,RetainUntilDate=2030-01-01"; do
+    # shellcheck disable=SC2086
+    if s3 s3api $how --bucket "$BUCKET" --key small.txt > "$WORK/sub.txt" 2>&1; then
+        fail "${how%% *} is not supported but reported success"
+    fi
+    grep -q NotImplemented "$WORK/sub.txt" || fail "expected NotImplemented, got: $(cat "$WORK/sub.txt")"
+done
+s3 s3api get-object --bucket "$BUCKET" --key small.txt "$WORK/sub.out" >/dev/null
+cmp -s "$WORK/small.txt" "$WORK/sub.out" || fail "a sub-resource request changed the object"
+ok "tags can be deleted, unsupported sub-resources are refused, the object is intact"
+
 step "Multipart upload (16 MiB forces a real MPU)"
 head -c 16777216 /dev/urandom > "$WORK/big.bin"
 cp_quiet "$WORK/big.bin" "s3://$BUCKET/big.bin" --expected-size 16777216

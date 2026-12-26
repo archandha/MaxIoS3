@@ -1062,7 +1062,7 @@ pub async fn delete_bucket(
         "requestPayment",
         "encryption",
         "intelligent-tiering",
-        "inventoryId",
+        "inventory",
         "metrics",
         "ownershipControls",
         "publicAccessBlock",
@@ -1088,6 +1088,8 @@ pub async fn delete_bucket(
         tracing::info!(bucket = %bucket, config_type = %config_type, "Delete bucket config");
         return Ok(StatusCode::NO_CONTENT.into_response());
     }
+
+    super::reject_sub_resource_strictly(&all_query)?;
 
     tracing::info!(bucket = %bucket, "Delete Bucket");
 
