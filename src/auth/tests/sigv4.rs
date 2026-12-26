@@ -180,3 +180,86 @@ fn test_signatures_match_rejects_prefix() {
     // timing attack walks towards.
     assert!(!super::signatures_match(b"abc123def", b"abc123"));
 }
+
+// ── Canonical query string ────────────────────────────────────────────────────
+
+/// Build a canonical request and return only its query-string line (line 3).
+fn canonical_query_line(query: &[(&str, &str)]) -> String {
+    use crate::auth::{SigV4Params, SignatureValidator};
+    let validator = SignatureValidator::new();
+    let owned: Vec<(String, String)> = query
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    let params = SigV4Params {
+        access_key: "AKIAIOSFODNN7EXAMPLE".to_string(),
+        credential_scope: "20260101/us-east-1/s3/aws4_request".to_string(),
+        signed_headers: vec!["host".to_string()],
+        signature: String::new(),
+        is_presigned: false,
+        amz_date: None,
+        expires: None,
+    };
+    let mut headers = HashMap::new();
+    headers.insert("host".to_string(), "127.0.0.1:3000".to_string());
+    let canonical = validator.create_canonical_request(
+        "GET",
+        "/bucket",
+        &owned,
+        &headers,
+        &params,
+        "UNSIGNED-PAYLOAD",
+    );
+    canonical.lines().nth(2).unwrap_or("").to_string()
+}
+
+#[test]
+fn canonical_query_sorts_by_key() {
+    assert_eq!(
+        canonical_query_line(&[("marker", "m"), ("delimiter", "/"), ("prefix", "p")]),
+        "delimiter=%2F&marker=m&prefix=p"
+    );
+}
+
+/// AWS SigV4 requires repeated parameters to be sorted by name and then by
+/// value. minio-java deliberately does not sort the values -- its source says
+/// "ordering values is not performed until MinIO server supports it" -- which
+/// is why Mint's `listenBucketNotification()` test fails against this server
+/// with SignatureDoesNotMatch. Real AWS S3 rejects that signature too.
+///
+/// This test exists to stop anyone "fixing" that failure by dropping the sort:
+/// doing so would break every spec-compliant client.
+#[test]
+fn canonical_query_sorts_repeated_values_per_spec() {
+    // Given in the order minio-java sends them: Created before Accessed.
+    let line = canonical_query_line(&[
+        ("prefix", "prefix"),
+        ("suffix", "suffix"),
+        ("events", "s3:ObjectCreated:*"),
+        ("events", "s3:ObjectAccessed:*"),
+    ]);
+    assert_eq!(
+        line,
+        "events=s3%3AObjectAccessed%3A%2A&events=s3%3AObjectCreated%3A%2A\
+         &prefix=prefix&suffix=suffix",
+        "repeated values must be sorted, not left in request order"
+    );
+}
+
+#[test]
+fn canonical_query_encodes_reserved_characters() {
+    // '*' and ':' are not unreserved, so both must be percent-encoded.
+    assert_eq!(canonical_query_line(&[("key", "a:b*c")]), "key=a%3Ab%2Ac");
+    // A space becomes %20, never '+'.
+    assert_eq!(canonical_query_line(&[("key", "a b")]), "key=a%20b");
+}
+
+#[test]
+fn canonical_query_drops_the_signature_parameter() {
+    // A pre-signed URL carries its own signature, which cannot be part of the
+    // string it signs.
+    assert_eq!(
+        canonical_query_line(&[("X-Amz-Signature", "deadbeef"), ("acl", "")]),
+        "acl="
+    );
+}

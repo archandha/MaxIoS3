@@ -298,6 +298,40 @@ For the remaining sub-resources — `acl`, `logging`, `accelerate`,
 bucket's ACL therefore see an error where S3 gives them an answer. Fixing this
 means writing the default document per sub-resource, not another error code.
 
+## minio-java cannot sign repeated query parameters against this server
+
+MinIO's Mint suite reports one `minio-java` failure that is not a bug here:
+`listenBucketNotification()` sends `events` twice and gets back
+`SignatureDoesNotMatch`.
+
+AWS SigV4 requires the canonical query string to be sorted by parameter name
+and, where names repeat, by value. MaxIOs3 does that. minio-java does not: it
+builds a multimap with sorted keys and insertion-ordered values, and its own
+source explains why --
+
+    // Building a multimap which only order keys, ordering values is not
+    // performed until MinIO server supports it.
+
+So minio-java signs `events=…Created…&events=…Accessed…` in request order while
+every spec-compliant server canonicalises to `Accessed` first. Real AWS S3
+rejects that signature too; MinIO server accepts it because it shares the
+deviation.
+
+Verified by signing the same request both ways against a running server: sorted
+values are accepted (the request then fails on its merits, with
+`NotImplemented`, since bucket notifications are not supported), insertion order
+is rejected. Changing the header set makes no difference.
+
+The decision is to stay spec-compliant. Accepting a second canonicalisation in
+the authentication path to satisfy one client is not worth it, and the choice is
+locked down by `canonical_query_sorts_repeated_values_per_spec` in
+`src/auth/tests/sigv4.rs` so the sort is not quietly dropped later. Count this
+Mint failure as a known, deliberate deviation.
+
+Were bucket notifications ever implemented, this would need revisiting: a
+compatibility fallback restricted to requests that actually repeat a parameter
+is the obvious shape.
+
 ---
 
 ## Non-Goals
