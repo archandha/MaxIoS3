@@ -4,7 +4,7 @@
 //! All operations are protected by SigV4 authentication and bucket policy checks.
 
 use super::validate_auth;
-use crate::{AppState, MultipartPart, MultipartUpload, S3Error, S3ErrorCode, S3ObjectMetadata};
+use crate::{AppState, MultipartPart, S3Error, S3ErrorCode, S3ObjectMetadata};
 use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
@@ -464,6 +464,8 @@ pub async fn put_handler(
         .and_then(|p| p.parse::<u32>().ok());
 
     if let (Some(upload_id), Some(part_number)) = (upload_id, part_number) {
+        super::find_upload(&state, upload_id, &bucket, &key).await?;
+
         // Check for UploadPartCopy: uploadId + partNumber + x-amz-copy-source
         if let Some(copy_source) = headers
             .get("x-amz-copy-source")
@@ -1057,14 +1059,25 @@ struct PartEntry {
 
 /// Handler for GET ListParts
 pub async fn list_parts_handler(
-    _method: axum::http::Method,
-    _uri: axum::extract::OriginalUri,
+    method: axum::http::Method,
+    axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
     Path((bucket, key)): Path<(String, String)>,
     Query(all_query): Query<Vec<(String, String)>>,
     State(state): State<Arc<AppState>>,
-    _headers: axum::http::HeaderMap,
+    headers: axum::http::HeaderMap,
 ) -> Result<impl IntoResponse, S3Error> {
     super::validate_names(&bucket, Some(&key))?;
+    let (params, _) = validate_auth(
+        &state,
+        method.as_str(),
+        uri.path(),
+        &all_query,
+        &headers,
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    )
+    .await?;
+    super::validate_policy(&state, &params, method.as_str(), &bucket, Some(&key)).await?;
+
     let query_map: HashMap<String, String> = all_query.iter().cloned().collect();
     let upload_id = query_map.get("uploadId").ok_or_else(|| {
         S3Error::new(
@@ -1114,17 +1127,7 @@ pub async fn list_parts_handler(
         }
     }
 
-    let upload = state
-        .multipart_meta
-        .get_multipart(upload_id)
-        .await?
-        .ok_or_else(|| {
-            S3Error::new(
-                S3ErrorCode::NoSuchUpload,
-                "Upload not found",
-                StatusCode::NOT_FOUND,
-            )
-        })?;
+    let upload = super::find_upload(&state, upload_id, &bucket, &key).await?;
 
     let response = ListPartsResponse {
         bucket: bucket.clone(),
@@ -1745,17 +1748,7 @@ pub async fn post_handler(
             .into_response())
     } else if let Some(upload_id) = query_map.get("uploadId") {
         tracing::info!(upload_id = %upload_id, "Completing Multipart Upload");
-        let upload: MultipartUpload = state
-            .multipart_meta
-            .get_multipart(upload_id)
-            .await?
-            .ok_or_else(|| {
-                S3Error::new(
-                    S3ErrorCode::NoSuchUpload,
-                    "The specified upload does not exist.",
-                    StatusCode::NOT_FOUND,
-                )
-            })?;
+        let upload = super::find_upload(&state, upload_id, &bucket, &key).await?;
 
         // Check part sizes: all parts except the last must be >= 5MB
         const MIN_PART_SIZE: u64 = 5 * 1024 * 1024; // 5MB

@@ -6,6 +6,31 @@ use crate::{AppState, S3Error, S3ErrorCode, S3User, SigV4Params};
 use axum::http::StatusCode;
 use std::collections::HashMap;
 
+/// Looks up a multipart upload, answering NoSuchUpload for anything that is not
+/// one belonging to this bucket and key.
+///
+/// The bucket and key matter: access was checked against the ones in the URL,
+/// so an id from elsewhere would reach an upload nobody checked access to.
+pub async fn find_upload(
+    state: &AppState,
+    upload_id: &str,
+    bucket: &str,
+    key: &str,
+) -> Result<crate::MultipartUpload, S3Error> {
+    state
+        .multipart_meta
+        .get_multipart(upload_id)
+        .await?
+        .filter(|u| u.bucket == bucket && u.key == key)
+        .ok_or_else(|| {
+            S3Error::new(
+                S3ErrorCode::NoSuchUpload,
+                "The specified upload does not exist.",
+                StatusCode::NOT_FOUND,
+            )
+        })
+}
+
 /// Rejects a bucket name or object key that the storage engine would refuse.
 ///
 /// The storage engine validates these too and is the authority — this exists so
