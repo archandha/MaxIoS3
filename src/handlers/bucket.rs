@@ -142,6 +142,66 @@ pub struct ObjectEntry {
     pub owner: Option<Owner>,
 }
 
+/// Cut one page out of a listing.
+///
+/// `entries` are the whole listing, each paired with the key it sorts and
+/// resumes on; they must already be in order. `resume_after` is exclusive:
+/// the page starts at the first key strictly greater than it. Returns the page,
+/// whether anything was left over, and the key a follow-up request resumes
+/// after.
+///
+/// A truncated page always yields a resume key. The two must not come apart:
+/// `IsTruncated` with nothing to continue from is what makes a well-behaved
+/// client ask for the same page forever.
+fn paginate_listing<T>(
+    mut entries: Vec<(String, T)>,
+    resume_after: Option<&str>,
+    limit: usize,
+) -> (Vec<(String, T)>, bool, Option<String>) {
+    if let Some(after) = resume_after {
+        entries.retain(|(key, _)| key.as_bytes() > after.as_bytes());
+    }
+
+    // A listing capped at zero is never reported as truncated: there is no
+    // last key to resume from, so saying otherwise would strand the client.
+    let is_truncated = limit > 0 && entries.len() > limit;
+    entries.truncate(limit);
+
+    let next_key = if is_truncated {
+        entries.last().map(|(key, _)| key.clone())
+    } else {
+        None
+    };
+    (entries, is_truncated, next_key)
+}
+
+/// A V2 continuation token, as it goes on the wire.
+///
+/// S3's token is opaque and clients hand it back untouched, so the only real
+/// requirements are that it survives a round trip through a query string and
+/// that it does not invite anyone to hand-craft one. Base64 of the key the
+/// next page resumes after satisfies both.
+fn encode_continuation_token(key: &str) -> String {
+    use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+    BASE64.encode(key.as_bytes())
+}
+
+/// The reverse. A token this server did not hand out is rejected rather than
+/// guessed at: resuming from a key we cannot read would silently skip or
+/// repeat part of the listing.
+fn decode_continuation_token(token: &str) -> Result<String, S3Error> {
+    use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+    let invalid = || {
+        S3Error::new(
+            S3ErrorCode::InvalidArgument,
+            "The continuation token provided is incorrect",
+            StatusCode::BAD_REQUEST,
+        )
+    };
+    let bytes = BASE64.decode(token.as_bytes()).map_err(|_| invalid())?;
+    String::from_utf8(bytes).map_err(|_| invalid())
+}
+
 /// Handler for GET List Buckets
 pub async fn list_buckets(
     method: axum::http::Method,
@@ -454,7 +514,17 @@ pub async fn list_objects(
         objects.retain(|o| o.key.starts_with(&prefix));
     }
 
-    let mut common_prefixes = std::collections::HashSet::new();
+    // S3 lists keys in lexicographic order of their UTF-8 bytes, and without a
+    // stable order pagination means nothing: the same page could come back
+    // twice while another is never served. The order is imposed here rather
+    // than in SQL because the backends disagree -- SQLite compares BINARY,
+    // PostgreSQL uses the database collation, which is locale-dependent and
+    // would, for instance, sort "B" before "a".
+    objects.sort_by(|a, b| a.key.as_bytes().cmp(b.key.as_bytes()));
+
+    // BTreeSet, not HashSet: common prefixes have to come out in a defined
+    // order for the same reason.
+    let mut common_prefixes = std::collections::BTreeSet::new();
     if let Some(delim) = &delimiter {
         let mut filtered_objects = Vec::new();
         for obj in objects {
@@ -488,15 +558,66 @@ pub async fn list_objects(
         ));
     }
     let effective_limit = max_keys as usize;
+    let is_v2 = all_query.iter().any(|(k, v)| k == "list-type" && v == "2");
 
-    // Apply max-keys limit (0 means return no results)
-    let is_truncated = objects.len() > effective_limit;
-    if is_truncated || effective_limit == 0 {
-        objects.truncate(effective_limit);
+    let query_value = |name: &str| -> Option<String> {
+        all_query
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.clone())
+            .filter(|v| !v.is_empty())
+    };
+    let marker_param = query_value("marker");
+    let continuation_token_param = query_value("continuation-token");
+    let start_after_param = query_value("start-after");
+
+    // Where this page resumes. V2 prefers its continuation token and falls
+    // back to start-after; V1 uses marker. All three are exclusive: listing
+    // continues at the first key strictly after the one given.
+    let resume_after: Option<String> = if is_v2 {
+        match &continuation_token_param {
+            Some(token) => Some(decode_continuation_token(token)?),
+            None => start_after_param.clone(),
+        }
+    } else {
+        marker_param.clone()
+    };
+
+    // Objects and common prefixes are paginated as one sequence. S3 counts
+    // both against MaxKeys and resumes after whichever key came last, so
+    // truncating only the objects -- as this used to -- drops prefixes from
+    // the count and loses the position.
+    enum ListEntry {
+        Object(Box<S3ObjectMetadata>),
+        Prefix(String),
+    }
+    let mut entries: Vec<(String, ListEntry)> =
+        Vec::with_capacity(objects.len() + common_prefixes.len());
+    for obj in objects {
+        entries.push((obj.key.clone(), ListEntry::Object(Box::new(obj))));
+    }
+    for p in common_prefixes {
+        entries.push((p.clone(), ListEntry::Prefix(p)));
+    }
+    entries.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+
+    if let Some(after) = &resume_after {
+        entries.retain(|(key, _)| key.as_bytes() > after.as_bytes());
+    }
+
+    let (entries, is_truncated, next_key) =
+        paginate_listing(entries, resume_after.as_deref(), effective_limit);
+
+    let mut objects: Vec<S3ObjectMetadata> = Vec::new();
+    let mut common_prefixes: Vec<String> = Vec::new();
+    for (_, entry) in entries {
+        match entry {
+            ListEntry::Object(obj) => objects.push(*obj),
+            ListEntry::Prefix(p) => common_prefixes.push(p),
+        }
     }
 
     let key_count = objects.len() + common_prefixes.len();
-    let is_v2 = all_query.iter().any(|(k, v)| k == "list-type" && v == "2");
     let with_metadata = is_v2
         && all_query
             .iter()
@@ -567,14 +688,8 @@ pub async fn list_objects(
                 )
             })
             .unwrap_or_default();
-        let cont_token = all_query
-            .iter()
-            .find(|(k, _)| k == "continuation-token")
-            .map(|(_, v)| v.clone());
-        let start_after = all_query
-            .iter()
-            .find(|(k, _)| k == "start-after")
-            .map(|(_, v)| v.clone());
+        let cont_token = continuation_token_param.clone();
+        let start_after = start_after_param.clone();
 
         let mut xml = format!(
             "<ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Name>{}</Name><Prefix>{}</Prefix><MaxKeys>{}</MaxKeys>{}",
@@ -592,6 +707,15 @@ pub async fn list_objects(
         }
         if let Some(sa) = &start_after {
             xml.push_str(&format!("<StartAfter>{}</StartAfter>", xml_escape(sa)));
+        }
+        // This branch builds its XML by hand, so the continuation token has to
+        // be added here too -- leaving it out is what made a truncated listing
+        // unresumable.
+        if let Some(key) = &next_key {
+            xml.push_str(&format!(
+                "<NextContinuationToken>{}</NextContinuationToken>",
+                xml_escape(&encode_continuation_token(key))
+            ));
         }
 
         for o in &objects {
@@ -701,15 +825,15 @@ pub async fn list_objects(
             key_count,
             contents,
             common_prefixes: common_prefixes_encoded,
-            continuation_token: all_query
-                .iter()
-                .find(|(k, _)| k == "continuation-token")
-                .map(|(_, v)| maybe_encode(v.clone(), use_url_encoding)),
-            next_continuation_token: None,
-            start_after: all_query
-                .iter()
-                .find(|(k, _)| k == "start-after")
-                .map(|(_, v)| maybe_encode(v.clone(), use_url_encoding)),
+            continuation_token: continuation_token_param
+                .clone()
+                .map(|v| maybe_encode(v, use_url_encoding)),
+            // The token is already base64 and carries no character that needs
+            // URL encoding, so it is handed back as it is.
+            next_continuation_token: next_key.as_deref().map(encode_continuation_token),
+            start_after: start_after_param
+                .clone()
+                .map(|v| maybe_encode(v, use_url_encoding)),
             encoding_type,
         };
         to_string(&response).map_err(S3Error::internal)?
@@ -717,17 +841,21 @@ pub async fn list_objects(
         let response = ListObjectsV1Response {
             name: bucket,
             prefix: maybe_encode(prefix, use_url_encoding),
-            marker: all_query
-                .iter()
-                .find(|(k, _)| k == "marker")
-                .map(|(_, v)| maybe_encode(v.clone(), use_url_encoding))
+            marker: marker_param
+                .clone()
+                .map(|v| maybe_encode(v, use_url_encoding))
                 .unwrap_or_default(),
             max_keys,
             delimiter: delimiter.map(|d| maybe_encode(d, use_url_encoding)),
             is_truncated,
             contents,
             common_prefixes: common_prefixes_encoded,
-            next_marker: None,
+            // V1 clients that see no NextMarker fall back to the last key they
+            // were sent, so sending it is belt and braces -- but a listing
+            // rolled up by a delimiter can end on a common prefix, which is
+            // not among the keys, and then the fallback would resume in the
+            // wrong place.
+            next_marker: next_key.clone().map(|k| maybe_encode(k, use_url_encoding)),
             encoding_type,
         };
         to_string(&response).map_err(S3Error::internal)?
@@ -1465,4 +1593,133 @@ async fn get_metrics() -> Result<axum::response::Response, S3Error> {
         "maxios3_metrics 1\n".to_string(),
     )
         .into_response())
+}
+
+#[cfg(test)]
+mod pagination_tests {
+    use super::{decode_continuation_token, encode_continuation_token, paginate_listing};
+
+    /// Build a listing of bare keys, as the handler does after merging objects
+    /// and common prefixes.
+    fn listing(keys: &[&str]) -> Vec<(String, ())> {
+        keys.iter().map(|k| (k.to_string(), ())).collect()
+    }
+
+    fn keys(page: &[(String, ())]) -> Vec<String> {
+        page.iter().map(|(k, _)| k.clone()).collect()
+    }
+
+    /// Regression: a truncated listing used to come back without any resume
+    /// key, so a client asking for the next page got the first one again --
+    /// for ever. One run of Mint's minio-java suite sent 8924 identical
+    /// ListObjects requests before it gave up.
+    ///
+    /// Truncation and a resume key must always appear together.
+    #[test]
+    fn a_truncated_page_always_carries_a_resume_key() {
+        let (page, truncated, next) = paginate_listing(listing(&["a", "b", "c"]), None, 2);
+        assert_eq!(keys(&page), ["a", "b"]);
+        assert!(truncated);
+        assert_eq!(next.as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn a_complete_page_carries_none() {
+        let (page, truncated, next) = paginate_listing(listing(&["a", "b"]), None, 2);
+        assert_eq!(keys(&page), ["a", "b"]);
+        assert!(!truncated);
+        assert_eq!(next, None);
+    }
+
+    /// The property that matters: following the resume key to the end visits
+    /// every entry exactly once and stops.
+    #[test]
+    fn paging_through_visits_every_entry_once() {
+        let all: Vec<String> = (0..25).map(|i| format!("key-{:02}", i)).collect();
+        let refs: Vec<&str> = all.iter().map(|s| s.as_str()).collect();
+
+        let mut seen: Vec<String> = Vec::new();
+        let mut resume: Option<String> = None;
+        for _ in 0..100 {
+            let (page, truncated, next) = paginate_listing(listing(&refs), resume.as_deref(), 4);
+            seen.extend(keys(&page));
+            if !truncated {
+                break;
+            }
+            resume = Some(next.expect("a truncated page must say where to resume"));
+        }
+        assert_eq!(seen, all, "every key exactly once, in order");
+    }
+
+    /// Resuming is exclusive: the key handed back is not served again.
+    #[test]
+    fn the_resume_key_is_not_repeated() {
+        let (page, _, _) = paginate_listing(listing(&["a", "b", "c"]), Some("a"), 2);
+        assert_eq!(keys(&page), ["b", "c"]);
+    }
+
+    #[test]
+    fn resuming_past_the_end_yields_nothing() {
+        let (page, truncated, next) = paginate_listing(listing(&["a", "b"]), Some("z"), 10);
+        assert!(page.is_empty());
+        assert!(!truncated);
+        assert_eq!(next, None);
+    }
+
+    /// A zero limit must not claim truncation: there would be no key to resume
+    /// from, which is the looping shape again.
+    #[test]
+    fn a_zero_limit_is_never_truncated() {
+        let (page, truncated, next) = paginate_listing(listing(&["a", "b"]), None, 0);
+        assert!(page.is_empty());
+        assert!(
+            !truncated,
+            "IsTruncated=true with no resume key strands the client"
+        );
+        assert_eq!(next, None);
+    }
+
+    /// Objects and common prefixes are paginated as one sequence, so a page
+    /// boundary can fall on a prefix and the resume key is then that prefix.
+    #[test]
+    fn a_page_can_end_on_a_common_prefix() {
+        let (page, truncated, next) =
+            paginate_listing(listing(&["a.txt", "dir1/", "dir2/", "m.txt"]), None, 3);
+        assert_eq!(keys(&page), ["a.txt", "dir1/", "dir2/"]);
+        assert!(truncated);
+        assert_eq!(next.as_deref(), Some("dir2/"));
+    }
+
+    /// Ordering is by UTF-8 bytes, which is what S3 specifies -- not by any
+    /// locale-aware collation a database might apply.
+    #[test]
+    fn comparison_is_by_bytes_not_collation() {
+        // Under a typical locale collation "a" sorts before "B"; by bytes it
+        // does not, and resuming after "B" must still yield "a".
+        let (page, _, _) = paginate_listing(listing(&["B", "a"]), Some("B"), 10);
+        assert_eq!(keys(&page), ["a"]);
+    }
+
+    // ── Continuation tokens ───────────────────────────────────────────────────
+
+    #[test]
+    fn a_token_round_trips() {
+        for key in ["simple.txt", "dir/with spaces/ümlaut.txt", "a+b=c&d", ""] {
+            let token = encode_continuation_token(key);
+            assert_eq!(decode_continuation_token(&token).unwrap(), key);
+        }
+    }
+
+    #[test]
+    fn a_token_is_not_the_bare_key() {
+        // Opaque by contract: clients must not read or construct one.
+        assert_ne!(encode_continuation_token("obj-2.txt"), "obj-2.txt");
+    }
+
+    #[test]
+    fn a_token_we_did_not_issue_is_rejected() {
+        // Guessing at it would silently skip or repeat part of the listing.
+        assert!(decode_continuation_token("not base64!!!").is_err());
+        assert!(decode_continuation_token("////").is_err());
+    }
 }

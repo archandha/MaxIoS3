@@ -97,6 +97,34 @@ s3 s3 ls "s3://$BUCKET/" > "$WORK/objects.txt"
 grep -q small.txt "$WORK/objects.txt" || fail "small.txt missing from the object listing"
 ok "objects are listed"
 
+step "Paginated ListObjects terminates and is complete"
+# A truncated listing has to carry a resume key. Without one the client asks
+# for the same page for ever: this used to hang any listing past MaxKeys.
+# --page-size forces several round trips over a handful of objects, and the
+# timeout turns a loop into a failure instead of a stuck job.
+PAGE_BUCKET="$BUCKET-pages"
+s3 s3 mb "s3://$PAGE_BUCKET" >/dev/null
+for i in 1 2 3 4 5 6 7; do
+	printf 'x' | cp_quiet - "s3://$PAGE_BUCKET/key-$i.txt" >/dev/null
+done
+
+for api in list-objects-v2 list-objects; do
+	if ! timeout 60 aws --endpoint-url "$ENDPOINT" --no-cli-pager s3api "$api" \
+		--bucket "$PAGE_BUCKET" --page-size 2 \
+		--query 'Contents[].Key' --output text > "$WORK/paged.txt" 2>/dev/null; then
+		fail "$api did not finish paging in 60s -- truncated listing with no resume key?"
+	fi
+	tr '\t' '\n' < "$WORK/paged.txt" | grep -c . > "$WORK/paged-count.txt"
+	count=$(cat "$WORK/paged-count.txt")
+	[ "$count" -eq 7 ] || fail "$api returned $count keys over several pages, expected 7"
+	tr '\t' '\n' < "$WORK/paged.txt" | sort -u | grep -c . > "$WORK/paged-uniq.txt"
+	[ "$(cat "$WORK/paged-uniq.txt")" -eq 7 ] || fail "$api repeated a key across pages"
+	ok "$api paged through 7 keys in pages of 2, each exactly once"
+done
+
+s3 s3 rm "s3://$PAGE_BUCKET" --recursive >/dev/null
+s3 s3 rb "s3://$PAGE_BUCKET" >/dev/null
+
 step "A wrong secret key is rejected"
 if AWS_SECRET_ACCESS_KEY="definitely-the-wrong-key" \
    aws --endpoint-url "$ENDPOINT" s3 ls "s3://$BUCKET/" >/dev/null 2>&1; then
