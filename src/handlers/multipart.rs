@@ -1166,20 +1166,112 @@ fn parse_where_conditions(expr: &str) -> Vec<(String, String)> {
     conditions
 }
 
-/// Strip outer CSV double-quotes and unescape internal "" pairs.
-fn unquote_csv_field(s: &str) -> String {
-    let s = s.trim();
-    if s.starts_with('"') && s.ends_with('"') && s.len() >= 2 {
-        s[1..s.len() - 1].replace("\"\"", "\"")
+/// Parse a CSV document into records of fields, honouring double-quoted fields.
+///
+/// Both the record and the field delimiter lose their meaning inside a quoted
+/// field, and a doubled quote `""` stands for one literal quote. A quote only
+/// opens a quoted field at the start of a field: `A",B` is the two fields `A"`
+/// and `B`, not an unterminated quote.
+///
+/// Records and fields have to be split in one pass. Splitting the document into
+/// lines first and each line into fields afterwards -- what this used to do --
+/// breaks any record holding a quoted newline, and there is no way to repair it
+/// later because the record boundary is already gone.
+///
+/// Whitespace is significant and is never trimmed: ` abs` and `abs` are
+/// different values, and S3 Select keeps them apart.
+fn parse_csv(data: &str, field_delim: &str, record_delim: &str) -> Vec<Vec<String>> {
+    let fd = if field_delim.is_empty() {
+        ","
     } else {
-        s.to_string()
+        field_delim
+    };
+    let rd = if record_delim.is_empty() {
+        "\n"
+    } else {
+        record_delim
+    };
+
+    let mut records: Vec<Vec<String>> = Vec::new();
+    let mut fields: Vec<String> = Vec::new();
+    let mut field = String::new();
+    let mut in_quotes = false;
+    let mut at_field_start = true;
+    let mut rest = data;
+
+    while !rest.is_empty() {
+        if in_quotes {
+            if let Some(r) = rest.strip_prefix("\"\"") {
+                field.push('"');
+                rest = r;
+                continue;
+            }
+            if let Some(r) = rest.strip_prefix('"') {
+                in_quotes = false;
+                rest = r;
+                continue;
+            }
+        } else {
+            // The record delimiter is tested first: where one delimiter is a
+            // prefix of the other, ending the record is the safer reading.
+            if let Some(r) = rest.strip_prefix(rd) {
+                fields.push(std::mem::take(&mut field));
+                records.push(std::mem::take(&mut fields));
+                at_field_start = true;
+                rest = r;
+                continue;
+            }
+            if let Some(r) = rest.strip_prefix(fd) {
+                fields.push(std::mem::take(&mut field));
+                at_field_start = true;
+                rest = r;
+                continue;
+            }
+            if at_field_start {
+                if let Some(r) = rest.strip_prefix('"') {
+                    in_quotes = true;
+                    at_field_start = false;
+                    rest = r;
+                    continue;
+                }
+            }
+        }
+
+        // Copy one character. Stepping by char keeps every slice index on a
+        // UTF-8 boundary, so multi-byte data cannot panic here.
+        let c = match rest.chars().next() {
+            Some(c) => c,
+            None => break,
+        };
+        field.push(c);
+        at_field_start = false;
+        rest = &rest[c.len_utf8()..];
     }
+
+    fields.push(field);
+    records.push(fields);
+    records
 }
 
-/// Split a CSV row by the given delimiter, handling double-quoted fields.
-fn split_csv_row(row: &str, delim: &str) -> Vec<String> {
-    // Simple split with quote stripping — handles basic cases
-    row.split(delim).map(unquote_csv_field).collect()
+/// Render one field for CSV output, quoting it only where it has to be.
+///
+/// This is S3's `QuoteFields=ASNEEDED`: a field is wrapped in double quotes
+/// when it holds the field delimiter, the record delimiter, a double quote or a
+/// bare newline, and any double quote inside is doubled. Without this the
+/// output cannot be parsed back -- a value containing a comma would read as two
+/// fields.
+fn format_csv_field(field: &str, out_field_delim: &str, out_record_delim: &str) -> String {
+    let needs_quotes = field.contains('"')
+        || field.contains('\n')
+        || field.contains('\r')
+        || (!out_field_delim.is_empty() && field.contains(out_field_delim))
+        || (!out_record_delim.is_empty() && field.contains(out_record_delim));
+
+    if needs_quotes {
+        format!("\"{}\"", field.replace('"', "\"\""))
+    } else {
+        field.to_string()
+    }
 }
 
 /// Process CSV data with a SQL SELECT/WHERE expression.
@@ -1227,40 +1319,36 @@ fn process_csv_select(
         Vec::new()
     };
 
-    let rows: Vec<&str> = data.split(in_rd).collect();
+    let rows: Vec<Vec<String>> = parse_csv(data, in_fd, in_rd);
     // col_names: the names used in the row_map for WHERE/SELECT lookup
     // data_rows: the rows to process (may or may not skip header)
-    let (col_names, data_rows): (Vec<String>, &[&str]) =
+    let (col_names, data_rows): (Vec<String>, &[Vec<String>]) =
         match file_header_info.to_uppercase().as_str() {
             "USE" if !rows.is_empty() => {
                 // Header row provides column names; skip it from output
-                let hdrs = split_csv_row(rows[0], in_fd);
-                (hdrs, &rows[1..])
+                (rows[0].clone(), &rows[1..])
             }
             "IGNORE" if !rows.is_empty() => {
                 // Skip header row; use positional names _1, _2, ...
-                let n = rows[0].split(in_fd).count();
+                let n = rows[0].len();
                 let hdrs = (1..=n).map(|i| format!("_{}", i)).collect();
                 (hdrs, &rows[1..])
             }
             _ => {
                 // No header; use positional names for all rows
-                let max = rows
-                    .iter()
-                    .map(|r| r.split(in_fd).count())
-                    .max()
-                    .unwrap_or(0);
+                let max = rows.iter().map(|r| r.len()).max().unwrap_or(0);
                 let hdrs = (1..=max).map(|i| format!("_{}", i)).collect();
                 (hdrs, &rows[..])
             }
         };
 
     let mut result = Vec::new();
-    for row in data_rows {
-        if row.trim().is_empty() {
+    for fields in data_rows {
+        // A document ending in the record delimiter yields a final record of
+        // one empty field; it is not a row.
+        if fields.iter().all(|f| f.trim().is_empty()) {
             continue;
         }
-        let fields: Vec<String> = split_csv_row(row, in_fd);
         // Build column map (unquoted values) for WHERE evaluation and SELECT
         let row_map: HashMap<&str, &str> = col_names
             .iter()
@@ -1282,7 +1370,11 @@ fn process_csv_select(
                     .filter_map(|c| row_map.get(c.as_str()).copied())
                     .collect()
             };
-            let out_row = out_fields.join(out_fd);
+            let out_row = out_fields
+                .iter()
+                .map(|f| format_csv_field(f, out_fd, out_rd))
+                .collect::<Vec<_>>()
+                .join(out_fd);
             result.extend_from_slice(out_row.as_bytes());
             result.extend_from_slice(out_rd.as_bytes());
         }
@@ -2009,5 +2101,170 @@ mod tests {
     fn test_validate_checksum_unknown_algo_passthrough() {
         // Unknown algorithms should not error — they are ignored.
         assert!(validate_amz_checksum("adler32", b"any data", "anything").is_ok());
+    }
+}
+
+#[cfg(test)]
+mod csv_tests {
+    use super::{format_csv_field, parse_csv, process_csv_select};
+
+    /// The exact document MinIO Mint's minio-java `selectObjectContent()` test
+    /// uploads. Note the fourth record: it carries a newline inside a quoted
+    /// field.
+    const MINT_CSV: &str = "1997,Ford,E350,\"ac, abs, moon\",3000.00\n\
+         1999,Chevy,\"Venture \"\"Extended Edition\"\"\",,4900.00\n\
+         1999,Chevy,\"Venture \"\"Extended Edition, Very Large\"\"\",,5000.00\n\
+         1996,Jeep,Grand Cherokee,\"MUST SELL!\n\
+         air, moon roof, loaded\",4799.00\n";
+
+    // ── Parsing ───────────────────────────────────────────────────────────────
+
+    #[test]
+    fn quoted_field_delimiter_does_not_split_the_field() {
+        let rows = parse_csv("a,\"b, c\",d\n", ",", "\n");
+        assert_eq!(rows[0], vec!["a", "b, c", "d"]);
+    }
+
+    /// Regression: splitting on every comma turned `"ac, abs, moon"` into three
+    /// fields, and the spaces were eaten by a trim on each piece.
+    #[test]
+    fn spaces_inside_a_quoted_field_survive() {
+        let rows = parse_csv(MINT_CSV, ",", "\n");
+        assert_eq!(rows[0][3], "ac, abs, moon");
+    }
+
+    #[test]
+    fn doubled_quotes_become_one_literal_quote() {
+        let rows = parse_csv("\"Venture \"\"Extended Edition\"\"\"\n", ",", "\n");
+        assert_eq!(rows[0][0], "Venture \"Extended Edition\"");
+    }
+
+    /// Regression: the record delimiter used to be applied before quoting was
+    /// considered, so this one record was read as two broken ones.
+    #[test]
+    fn a_newline_inside_quotes_stays_in_the_field() {
+        let rows = parse_csv(MINT_CSV, ",", "\n");
+        let records: Vec<_> = rows.iter().filter(|r| r.len() > 1).collect();
+        assert_eq!(records.len(), 4, "expected exactly four records");
+        assert_eq!(records[3][3], "MUST SELL!\nair, moon roof, loaded");
+    }
+
+    /// A quote only opens a quoted field at the start of a field.
+    #[test]
+    fn a_quote_in_mid_field_is_literal() {
+        assert_eq!(parse_csv("A\",B\n", ",", "\n")[0], vec!["A\"", "B"]);
+        assert_eq!(parse_csv("A\"\",B\n", ",", "\n")[0], vec!["A\"\"", "B"]);
+    }
+
+    #[test]
+    fn unquoted_whitespace_is_kept() {
+        // RFC 4180 and S3 Select both treat leading spaces as data.
+        assert_eq!(parse_csv("a, b ,c\n", ",", "\n")[0], vec!["a", " b ", "c"]);
+    }
+
+    #[test]
+    fn empty_fields_are_preserved() {
+        assert_eq!(parse_csv("a,,c\n", ",", "\n")[0], vec!["a", "", "c"]);
+    }
+
+    #[test]
+    fn multi_byte_characters_do_not_break_slicing() {
+        let rows = parse_csv("ä,\"ö, ü\",日本語\n", ",", "\n");
+        assert_eq!(rows[0], vec!["ä", "ö, ü", "日本語"]);
+    }
+
+    #[test]
+    fn custom_delimiters_are_honoured() {
+        let rows = parse_csv("a|b|c;d|e|f;", "|", ";");
+        assert_eq!(rows[0], vec!["a", "b", "c"]);
+        assert_eq!(rows[1], vec!["d", "e", "f"]);
+    }
+
+    // ── Output quoting ────────────────────────────────────────────────────────
+
+    #[test]
+    fn plain_fields_are_not_quoted() {
+        assert_eq!(format_csv_field("abc", ",", "\n"), "abc");
+        assert_eq!(format_csv_field("", ",", "\n"), "");
+    }
+
+    #[test]
+    fn fields_needing_quotes_get_them() {
+        assert_eq!(format_csv_field("a, b", ",", "\n"), "\"a, b\"");
+        assert_eq!(format_csv_field("a\nb", ",", "\n"), "\"a\nb\"");
+        assert_eq!(
+            format_csv_field("Venture \"Extended Edition\"", ",", "\n"),
+            "\"Venture \"\"Extended Edition\"\"\""
+        );
+    }
+
+    #[test]
+    fn output_quoting_follows_the_output_delimiter() {
+        // A comma is harmless when the output delimiter is a pipe.
+        assert_eq!(format_csv_field("a,b", "|", "\n"), "a,b");
+        assert_eq!(format_csv_field("a|b", "|", "\n"), "\"a|b\"");
+    }
+
+    // ── End to end ────────────────────────────────────────────────────────────
+
+    /// `SELECT * FROM S3Object` over Mint's document must return it unchanged.
+    /// This is the assertion that aborted the whole minio-java suite, taking
+    /// twelve further tests down with it.
+    #[test]
+    fn mint_select_star_round_trips_byte_for_byte() {
+        let out = process_csv_select(
+            MINT_CSV,
+            "select * from S3Object",
+            "NONE",
+            ",",
+            "\n",
+            ",",
+            "\n",
+        );
+        assert_eq!(String::from_utf8(out).unwrap(), MINT_CSV);
+    }
+
+    #[test]
+    fn select_star_with_a_header_row_skips_the_header() {
+        let data = "year,make\n1997,Ford\n";
+        let out = process_csv_select(data, "select * from S3Object", "USE", ",", "\n", ",", "\n");
+        assert_eq!(String::from_utf8(out).unwrap(), "1997,Ford\n");
+    }
+
+    #[test]
+    fn selecting_named_columns_still_works() {
+        let data = "year,make,model\n1997,Ford,E350\n1999,Chevy,Venture\n";
+        let out = process_csv_select(
+            data,
+            "select make from S3Object",
+            "USE",
+            ",",
+            "\n",
+            ",",
+            "\n",
+        );
+        assert_eq!(String::from_utf8(out).unwrap(), "Ford\nChevy\n");
+    }
+
+    #[test]
+    fn a_selected_column_is_requoted_on_output() {
+        let data = "a\n\"x, y\"\n";
+        let out = process_csv_select(data, "select a from S3Object", "USE", ",", "\n", ",", "\n");
+        assert_eq!(String::from_utf8(out).unwrap(), "\"x, y\"\n");
+    }
+
+    #[test]
+    fn a_where_clause_matches_the_unquoted_value() {
+        let data = "a,b\n\"x, y\",1\nz,2\n";
+        let out = process_csv_select(
+            data,
+            "select b from S3Object where a = 'x, y'",
+            "USE",
+            ",",
+            "\n",
+            ",",
+            "\n",
+        );
+        assert_eq!(String::from_utf8(out).unwrap(), "1\n");
     }
 }

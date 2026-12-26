@@ -332,6 +332,31 @@ Were bucket notifications ever implemented, this would need revisiting: a
 compatibility fallback restricted to requests that actually repeat a parameter
 is the obvious shape.
 
+## S3 Select ignores most of the serialization options
+
+Quoted CSV is now parsed and written correctly, with `"` as the quote character
+and `""` as the escape, which is the default and what every ordinary client
+sends. Everything else in `CSVInputSerialization` and `CSVOutputSerialization`
+is still ignored:
+
+- `QuoteCharacter` and `QuoteEscapeCharacter` are fixed at `"`. A request
+  asking for `'` or a UTF-8 quote character is accepted and then quietly
+  handled as if it had asked for `"`. An invalid quote character, such as a
+  two-character string, should be rejected with an error and is not.
+- `QuoteFields` is always `ASNEEDED`; `ALWAYS` is not implemented.
+- `Comments` and `AllowQuotedRecordDelimiter` are not read. Quoted record
+  delimiters are in fact always honoured, which is the `TRUE` behaviour.
+- `JSONOutputSerialization` is not implemented: output is always CSV, whatever
+  the request asks for.
+
+Mint's `s3select` suite tests exactly these, so it stops at its first case and
+reports a single failure for the whole suite. Closing that gap is a feature,
+not a parser fix: the request XML has to be read for these fields first, since
+`select_object_content` does not currently parse them at all.
+
+The SQL side is narrow too -- `parse_where_conditions` understands only
+equality against a literal -- but that is a separate piece of work.
+
 ---
 
 ## Non-Goals
