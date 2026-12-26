@@ -367,29 +367,11 @@ pub async fn list_objects(
             .into_response());
     }
 
-    // GET /bucket?cors — always 404 with non-NoSuchCORSConfiguration to let SDK throw Exception
-    // (CORSConfiguration lacks equals(), so returning parseable XML leads to AssertionFailedError)
-    if all_query.iter().any(|(k, _)| k == "cors") {
-        let (_params, _) = validate_auth(
-            &state,
-            method.as_str(),
-            uri.path(),
-            &all_query,
-            &headers,
-            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-        )
-        .await?;
-        return Err(S3Error::new(
-            S3ErrorCode::NoSuchLifecycleConfiguration,
-            "The cors configuration does not exist.",
-            StatusCode::NOT_FOUND,
-        ));
-    }
-
     // GET /bucket?<config sub-resource> — return stored XML or 404
     const CONFIG_GET_SUB: &[&str] = &[
         "tagging",
         "acl",
+        "cors",
         "website",
         "logging",
         "replication",
@@ -422,22 +404,7 @@ pub async fn list_objects(
             .await?;
         let xml = match stored {
             Some(xml) => xml,
-            None => match config_type.as_str() {
-                "encryption" => {
-                    return Err(S3Error::new(
-                        S3ErrorCode::ServerSideEncryptionConfigurationNotFoundError,
-                        "The server side encryption configuration was not found",
-                        StatusCode::NOT_FOUND,
-                    ))
-                }
-                _ => {
-                    return Err(S3Error::new(
-                        S3ErrorCode::NoSuchLifecycleConfiguration,
-                        "The lifecycle configuration does not exist.",
-                        StatusCode::NOT_FOUND,
-                    ))
-                }
-            },
+            None => return Err(crate::error::missing_config_error(&config_type)),
         };
         return Ok((
             StatusCode::OK,
@@ -1455,11 +1422,7 @@ async fn get_bucket_lifecycle(
             xml,
         )
             .into_response()),
-        None => Err(S3Error::new(
-            S3ErrorCode::NoSuchLifecycleConfiguration,
-            "The lifecycle configuration does not exist.",
-            StatusCode::NOT_FOUND,
-        )),
+        None => Err(crate::error::missing_config_error("lifecycle")),
     }
 }
 

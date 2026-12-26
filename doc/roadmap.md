@@ -283,6 +283,21 @@ The `Owner` element in `ListBuckets` and `ListObjects` responses is still the
 hardcoded `admin` and does not reflect the recorded owner. Objects have no owner
 of their own at all; the bucket's owner is the only ownership the server tracks.
 
+## Bucket sub-resource GET returns 404 where S3 returns a default
+
+`GET /bucket?<sub-resource>` answers 404 with a sub-resource-specific error code
+when nothing has been stored. That is correct for `cors`, `tagging`, `website`,
+`replication`, `encryption`, `publicAccessBlock`, `ownershipControls` and
+`lifecycle`, and `missing_config_error` in `src/error.rs` holds that table.
+
+For the remaining sub-resources — `acl`, `logging`, `accelerate`,
+`requestPayment`, `intelligent-tiering`, `inventory`, `metrics` — real S3 answers
+200 with a default document instead: an unset ACL still has an owner, an unset
+`requestPayment` is still `BucketOwner`. MaxIOs3 returns the historical
+`NoSuchLifecycleConfiguration` fallback for all of them. Clients that ask for a
+bucket's ACL therefore see an error where S3 gives them an answer. Fixing this
+means writing the default document per sub-resource, not another error code.
+
 ---
 
 ## Non-Goals

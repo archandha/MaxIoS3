@@ -20,13 +20,20 @@ s3() { aws --endpoint-url "$ENDPOINT" --no-cli-pager "$@"; }
 # --no-progress keeps the per-chunk upload bar out of the CI log.
 cp_quiet() { s3 s3 cp --no-progress "$@"; }
 
+# Listings go to a file before they are searched, never straight into a pipe.
+# Under `set -o pipefail`, `aws ... | grep -q X` fails whenever grep finds its
+# match and exits before aws has finished writing: aws then dies of SIGPIPE
+# (exit 141) and pipefail reports the whole pipeline as failed, even though the
+# match succeeded. That made this script fail at random.
+
 step() { printf '\n\033[1m==> %s\033[0m\n' "$1"; }
 ok()   { printf '    \033[32mok\033[0m  %s\n' "$1"; }
 fail() { printf '    \033[31mFAIL\033[0m %s\n' "$1" >&2; exit 1; }
 
 step "CreateBucket / ListBuckets"
 s3 s3 mb "s3://$BUCKET"
-s3 s3 ls | grep -q "$BUCKET" || fail "new bucket missing from ListBuckets"
+s3 s3 ls > "$WORK/buckets.txt"
+grep -q "$BUCKET" "$WORK/buckets.txt" || fail "new bucket missing from ListBuckets"
 ok "bucket $BUCKET created and listed"
 
 step "PutObject / GetObject round trip"
@@ -86,7 +93,8 @@ step "ListObjects"
 # Uses `s3 ls` rather than `s3api list-objects-v2`: some aws-cli builds crash
 # rendering that subcommand's help string, which has nothing to do with the
 # server. Both hit the same ListObjectsV2 endpoint.
-s3 s3 ls "s3://$BUCKET/" | grep -q small.txt || fail "small.txt missing from the object listing"
+s3 s3 ls "s3://$BUCKET/" > "$WORK/objects.txt"
+grep -q small.txt "$WORK/objects.txt" || fail "small.txt missing from the object listing"
 ok "objects are listed"
 
 step "A wrong secret key is rejected"
@@ -101,7 +109,8 @@ s3 s3 rm "s3://$BUCKET/small.txt"
 s3 s3 rm "s3://$BUCKET/checksummed.txt"
 s3 s3 rm "s3://$BUCKET/big.bin"
 s3 s3 rb "s3://$BUCKET"
-s3 s3 ls | grep -q "$BUCKET" && fail "bucket still listed after DeleteBucket"
+s3 s3 ls > "$WORK/buckets-after.txt"
+grep -q "$BUCKET" "$WORK/buckets-after.txt" && fail "bucket still listed after DeleteBucket"
 ok "bucket and objects removed"
 
 printf '\n\033[32mSmoke test passed.\033[0m\n'
