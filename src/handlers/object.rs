@@ -115,29 +115,25 @@ pub async fn get_object(
             if let Some(ref mj) = meta.metadata {
                 if let Ok(mmap) = serde_json::from_str::<HashMap<String, String>>(mj) {
                     let mut parts = String::new();
-                    if let Some(v) = mmap.get("x-amz-checksum-crc32") {
-                        parts.push_str(&format!(
-                            "<ChecksumCRC32>{}</ChecksumCRC32>",
-                            super::xml_escape(v)
-                        ));
+                    for (hdr, _, element) in super::multipart::CHECKSUM_ALGORITHMS {
+                        if let Some(v) = mmap.get(*hdr) {
+                            parts.push_str(&format!(
+                                "<{0}>{1}</{0}>",
+                                element,
+                                super::xml_escape(v)
+                            ));
+                        }
                     }
-                    if let Some(v) = mmap.get("x-amz-checksum-crc32c") {
-                        parts.push_str(&format!(
-                            "<ChecksumCRC32C>{}</ChecksumCRC32C>",
-                            super::xml_escape(v)
-                        ));
-                    }
-                    if let Some(v) = mmap.get("x-amz-checksum-sha1") {
-                        parts.push_str(&format!(
-                            "<ChecksumSHA1>{}</ChecksumSHA1>",
-                            super::xml_escape(v)
-                        ));
-                    }
-                    if let Some(v) = mmap.get("x-amz-checksum-sha256") {
-                        parts.push_str(&format!(
-                            "<ChecksumSHA256>{}</ChecksumSHA256>",
-                            super::xml_escape(v)
-                        ));
+                    // S3 reports alongside the value whether it covers the whole
+                    // object or was composed from part checksums; minio-go reads
+                    // it back and fails the object when it is absent.
+                    if !parts.is_empty() {
+                        if let Some(v) = mmap.get("x-amz-checksum-type") {
+                            parts.push_str(&format!(
+                                "<ChecksumType>{}</ChecksumType>",
+                                super::xml_escape(v)
+                            ));
+                        }
                     }
                     if !parts.is_empty() {
                         format!("<Checksum>{}</Checksum>", parts)
@@ -461,6 +457,14 @@ pub async fn get_object(
             for (key, value) in &metadata {
                 // Skip internal keys not meant to be HTTP headers
                 if key.starts_with('_') {
+                    continue;
+                }
+                // A stored checksum covers the whole object, so it must not be
+                // sent with a partial body: the client checks what it received
+                // against the header and rejects a range it read correctly.
+                // S3 omits the checksum from a ranged response for the same
+                // reason.
+                if is_range && key.starts_with("x-amz-checksum-") {
                     continue;
                 }
                 tracing::debug!(key = %key, value = %value, "Setting metadata header");

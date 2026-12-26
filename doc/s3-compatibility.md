@@ -92,3 +92,31 @@ Count this Mint failure as expected.
 `AllowQuotedRecordDelimiter` and `JSONOutputSerialization` are accepted and then
 ignored; the quote character is always `"` and the output is always CSV. Mint's
 `s3select` suite tests exactly these and therefore fails. See `roadmap.md`.
+
+## Checksums are not returned on a ranged GET
+
+A stored `x-amz-checksum-*` value covers the whole object. A ranged `GET`
+returns part of it, so the header is left off that response, exactly as S3
+does.
+
+This matters because a client that receives the header checks the bytes it got
+against it. Sent with a partial body, the whole-object checksum never matches,
+and the client rejects a range it read perfectly well. The AWS CLI fails such a
+read with
+
+```
+Expected checksum 4BkqeRjBx3E= did not match calculated checksum: M3eFcAZSQlc=
+```
+
+S3 answers a ranged read of a multipart object with that part's checksum. We
+store only the whole-object value, so there is nothing to put in its place and
+the header is simply absent. A client that needs the checksum should read the
+object whole, or ask `GetObjectAttributes`.
+
+## Checksum algorithms beyond S3's own set
+
+S3 defines CRC32, CRC32C, CRC64NVME, SHA1 and SHA256. This server also accepts,
+validates and returns `x-amz-checksum-md5` and `x-amz-checksum-sha512`, because
+minio-go sends them. Against real S3 those two are ordinary metadata and are
+not checked; here they are verified like the rest, so a corrupt body is
+rejected rather than stored.

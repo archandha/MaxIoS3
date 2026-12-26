@@ -14,6 +14,28 @@ use percent_encoding::percent_decode_str;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+/// Every checksum algorithm this server understands, as (header, algorithm
+/// name, the element name used in GetObjectAttributes XML).
+///
+/// One table rather than a list per call site: the header has to be validated
+/// on the way in, stored, echoed on the PUT response, returned on GET and
+/// HEAD, and rendered into XML. Those lists drifted apart before -- crc32,
+/// crc32c, sha1 and sha256 were handled while md5, sha512 and crc64nvme were
+/// silently dropped, so a client that sent one got an empty value back.
+///
+/// CRC32, CRC32C, SHA1, SHA256 and CRC64NVME are S3's own set. MD5 and SHA512
+/// are not, but minio-go sends them and round-tripping what a client gave us
+/// costs nothing.
+pub(crate) const CHECKSUM_ALGORITHMS: &[(&str, &str, &str)] = &[
+    ("x-amz-checksum-crc32", "crc32", "ChecksumCRC32"),
+    ("x-amz-checksum-crc32c", "crc32c", "ChecksumCRC32C"),
+    ("x-amz-checksum-crc64nvme", "crc64nvme", "ChecksumCRC64NVME"),
+    ("x-amz-checksum-sha1", "sha1", "ChecksumSHA1"),
+    ("x-amz-checksum-sha256", "sha256", "ChecksumSHA256"),
+    ("x-amz-checksum-sha512", "sha512", "ChecksumSHA512"),
+    ("x-amz-checksum-md5", "md5", "ChecksumMD5"),
+];
+
 /// Validate an x-amz-checksum-* value against the provided data.
 /// Returns BadDigest if the checksum doesn't match.
 fn validate_amz_checksum(algo: &str, data: &[u8], expected_b64: &str) -> Result<(), S3Error> {
@@ -27,6 +49,11 @@ fn validate_amz_checksum(algo: &str, data: &[u8], expected_b64: &str) -> Result<
             let crc = crc32c::crc32c(data);
             BASE64.encode(crc.to_be_bytes())
         }
+        "crc64nvme" => {
+            let mut digest = crc64fast_nvme::Digest::new();
+            digest.write(data);
+            BASE64.encode(digest.sum64().to_be_bytes())
+        }
         "sha1" => {
             use sha1::{Digest, Sha1};
             BASE64.encode(Sha1::digest(data))
@@ -34,6 +61,14 @@ fn validate_amz_checksum(algo: &str, data: &[u8], expected_b64: &str) -> Result<
         "sha256" => {
             use sha2::{Digest, Sha256};
             BASE64.encode(Sha256::digest(data))
+        }
+        "sha512" => {
+            use sha2::{Digest, Sha512};
+            BASE64.encode(Sha512::digest(data))
+        }
+        "md5" => {
+            use md5::{Digest, Md5};
+            BASE64.encode(Md5::digest(data))
         }
         _ => return Ok(()),
     };
@@ -135,7 +170,23 @@ fn is_aws_chunked(payload_hash: &str, headers: &axum::http::HeaderMap) -> bool {
 /// Each chunk: `{hex-size};chunk-signature={sig}\r\n{data}\r\n`
 /// Final chunk: `0;chunk-signature={sig}\r\n\r\n`
 fn decode_aws_chunked(data: &[u8]) -> anyhow::Result<Vec<u8>> {
+    Ok(decode_aws_chunked_with_trailers(data)?.0)
+}
+
+/// An aws-chunked body: the payload, and the trailing headers after it.
+type ChunkedBody = (Vec<u8>, Vec<(String, String)>);
+
+/// The same, but also returning the trailing headers that follow the final
+/// zero-length chunk.
+///
+/// A client asking for a trailing checksum announces it with `x-amz-trailer`
+/// and sends the value only at the end, after the body -- that is the whole
+/// point of a trailer, since the checksum is not known until the data has been
+/// read. Stopping at the zero chunk threw it away, so every trailing checksum
+/// arrived as nothing and was stored as nothing.
+fn decode_aws_chunked_with_trailers(data: &[u8]) -> anyhow::Result<ChunkedBody> {
     let mut result = Vec::new();
+    let mut trailers: Vec<(String, String)> = Vec::new();
     let mut pos = 0;
     while pos < data.len() {
         let header_end = data[pos..]
@@ -148,6 +199,22 @@ fn decode_aws_chunked(data: &[u8]) -> anyhow::Result<Vec<u8>> {
         let chunk_size = usize::from_str_radix(size_str, 16)?;
         pos += header_end + 2;
         if chunk_size == 0 {
+            // What follows the final chunk are the trailing headers, one
+            // `name: value` per line, ending at a blank line or the body's end.
+            while pos < data.len() {
+                let line_end = match data[pos..].windows(2).position(|w| w == b"\r\n") {
+                    Some(end) => end,
+                    None => data.len() - pos,
+                };
+                let line = std::str::from_utf8(&data[pos..pos + line_end])?.trim();
+                pos += line_end + 2;
+                if line.is_empty() {
+                    continue;
+                }
+                if let Some((name, value)) = line.split_once(':') {
+                    trailers.push((name.trim().to_ascii_lowercase(), value.trim().to_string()));
+                }
+            }
             break;
         }
 
@@ -171,7 +238,7 @@ fn decode_aws_chunked(data: &[u8]) -> anyhow::Result<Vec<u8>> {
         result.extend_from_slice(&data[pos..chunk_end]);
         pos = chunk_end + 2; // skip data + trailing \r\n
     }
-    Ok(result)
+    Ok((result, trailers))
 }
 
 #[derive(serde::Serialize)]
@@ -730,27 +797,40 @@ pub async fn put_handler(
 
             tracing::info!(bucket = %bucket, key = %key, "PUT Object (Streaming)");
 
-            // Detect any x-amz-checksum-* header that needs validation
-            const CHECKSUM_NAMES: &[(&str, &str)] = &[
-                ("x-amz-checksum-crc32", "crc32"),
-                ("x-amz-checksum-crc32c", "crc32c"),
-                ("x-amz-checksum-sha1", "sha1"),
-                ("x-amz-checksum-sha256", "sha256"),
-            ];
-            let provided_checksum: Option<(&str, String)> =
-                CHECKSUM_NAMES.iter().find_map(|(hdr, algo)| {
+            // Checksums sent up front, as headers. A trailing one arrives only
+            // after the body and is collected further down.
+            let mut provided_checksums: Vec<(&str, &str, String)> = CHECKSUM_ALGORITHMS
+                .iter()
+                .filter_map(|(hdr, algo, _)| {
                     headers
                         .get(*hdr)
                         .and_then(|h| h.to_str().ok())
-                        .map(|v| (*algo, v.to_string()))
-                });
+                        .map(|v| (*hdr, *algo, v.to_string()))
+                })
+                .collect();
 
             let (size, md5) = if is_aws_chunked(&expected_payload_hash, &headers) {
                 let raw = axum::body::to_bytes(body, usize::MAX)
                     .await
                     .map_err(S3Error::internal)?;
-                let decoded = decode_aws_chunked(&raw).map_err(S3Error::internal)?;
-                if let Some((algo, ref expected_b64)) = provided_checksum {
+                let (decoded, trailers) =
+                    decode_aws_chunked_with_trailers(&raw).map_err(S3Error::internal)?;
+
+                // A trailing checksum is the one the client announced with
+                // x-amz-trailer and could only compute once the body was
+                // written. It counts exactly like a header one.
+                for (name, value) in &trailers {
+                    if let Some((hdr, algo, _)) = CHECKSUM_ALGORITHMS
+                        .iter()
+                        .find(|(hdr, _, _)| *hdr == name.as_str())
+                    {
+                        if !provided_checksums.iter().any(|(h, _, _)| h == hdr) {
+                            provided_checksums.push((*hdr, *algo, value.clone()));
+                        }
+                    }
+                }
+
+                for (_, algo, expected_b64) in &provided_checksums {
                     validate_amz_checksum(algo, &decoded, expected_b64)?;
                 }
                 state
@@ -763,13 +843,14 @@ pub async fn put_handler(
                     )
                     .await
                     .map_err(S3Error::internal)?
-            } else if provided_checksum.is_some() {
+            } else if !provided_checksums.is_empty() {
                 // Buffer to validate checksum
                 let data = axum::body::to_bytes(body, usize::MAX)
                     .await
                     .map_err(S3Error::internal)?;
-                let (algo, ref expected_b64) = provided_checksum.as_ref().unwrap();
-                validate_amz_checksum(algo, &data, expected_b64)?;
+                for (_, algo, expected_b64) in &provided_checksums {
+                    validate_amz_checksum(algo, &data, expected_b64)?;
+                }
                 state
                     .storage
                     .put_bytes(&bucket, &key, data, &expected_payload_hash)
@@ -837,16 +918,20 @@ pub async fn put_handler(
                     metadata.insert(hdr.to_string(), v.to_string());
                 }
             }
-            // Store x-amz-checksum-* headers so they can be returned on GET
-            for hdr in &[
-                "x-amz-checksum-crc32",
-                "x-amz-checksum-crc32c",
-                "x-amz-checksum-sha1",
-                "x-amz-checksum-sha256",
-            ] {
-                if let Some(v) = headers.get(*hdr).and_then(|h| h.to_str().ok()) {
-                    metadata.insert(hdr.to_string(), v.to_string());
-                }
+            // Store the checksums so GET, HEAD and GetObjectAttributes can
+            // return them. provided_checksums already holds whatever arrived,
+            // header or trailer, so a trailing checksum is kept too.
+            for (hdr, _, value) in &provided_checksums {
+                metadata.insert(hdr.to_string(), value.clone());
+            }
+            // S3 reports whether the checksum covers the whole object or is
+            // composed from part checksums. A single PUT is always the former.
+            if !provided_checksums.is_empty() {
+                let checksum_type = headers
+                    .get("x-amz-checksum-type")
+                    .and_then(|h| h.to_str().ok())
+                    .unwrap_or("FULL_OBJECT");
+                metadata.insert("x-amz-checksum-type".to_string(), checksum_type.to_string());
             }
             // Parse x-amz-tagging header (URL-encoded key=value pairs) and store as _s3_tags
             if let Some(tagging) = headers.get("x-amz-tagging").and_then(|h| h.to_str().ok()) {
@@ -926,19 +1011,15 @@ pub async fn put_handler(
                 axum::http::header::ETAG,
                 axum::http::HeaderValue::from_str(&format!("\"{}\"", md5)).unwrap(),
             );
-            for hdr in &[
-                "x-amz-checksum-crc32",
-                "x-amz-checksum-crc32c",
-                "x-amz-checksum-sha1",
-                "x-amz-checksum-sha256",
-            ] {
-                if let Some(v) = headers.get(*hdr).and_then(|h| h.to_str().ok()) {
-                    if let (Ok(name), Ok(val)) = (
-                        axum::http::HeaderName::from_bytes(hdr.as_bytes()),
-                        axum::http::HeaderValue::from_str(v),
-                    ) {
-                        resp_headers.insert(name, val);
-                    }
+            // Echo the checksums back, including one that arrived as a
+            // trailer -- the client cannot see its own trailer reflected
+            // anywhere else.
+            for (hdr, _, value) in &provided_checksums {
+                if let (Ok(name), Ok(val)) = (
+                    axum::http::HeaderName::from_bytes(hdr.as_bytes()),
+                    axum::http::HeaderValue::from_str(value),
+                ) {
+                    resp_headers.insert(name, val);
                 }
             }
             Ok((StatusCode::OK, resp_headers, "").into_response())
@@ -2443,5 +2524,163 @@ mod csv_tests {
             "\n",
         );
         assert_eq!(String::from_utf8(out).unwrap(), "1\n");
+    }
+}
+
+#[cfg(test)]
+mod checksum_tests {
+    use super::*;
+
+    // Reference values for b"hello world", computed independently with
+    // Python's hashlib/zlib and a textbook CRC-64/NVME implementation, so a
+    // bug in our digest wiring cannot agree with itself and pass.
+    const DATA: &[u8] = b"hello world";
+    const MD5: &str = "XrY7u+Ae7tCTyyK7j1rNww==";
+    const SHA1: &str = "Kq5sNclPz7QV2+lfQIuc6R7oRu0=";
+    const SHA256: &str = "uU0nuZNNPgilLlLX2n2r+sSE7+N6U4DukIj3rOLvzek=";
+    const SHA512: &str =
+        "MJ7MSJwS1utMxA9QyQLytNDtd+5RGnx6m808qG1M2G+YndNbxf9JlnDaNCVbRbDP2DDoH2Bdz33FVC6TrpzXbw==";
+    const CRC32: &str = "DUoRhQ==";
+    const CRC64NVME: &str = "jSnVw/bqjr4=";
+
+    #[test]
+    fn every_algorithm_matches_an_independent_reference_value() {
+        for (algo, expected) in [
+            ("md5", MD5),
+            ("sha1", SHA1),
+            ("sha256", SHA256),
+            ("sha512", SHA512),
+            ("crc32", CRC32),
+            ("crc64nvme", CRC64NVME),
+        ] {
+            validate_amz_checksum(algo, DATA, expected)
+                .unwrap_or_else(|e| panic!("{algo} rejected its own reference value: {e:?}"));
+        }
+    }
+
+    #[test]
+    fn a_wrong_value_is_rejected_for_every_algorithm() {
+        for (_, algo, _) in CHECKSUM_ALGORITHMS {
+            let err = validate_amz_checksum(algo, DATA, "AAAAAAAAAAA=").unwrap_err();
+            assert!(
+                matches!(err, S3Error::S3(S3ErrorCode::BadDigest, _, _)),
+                "{algo} accepted a wrong checksum, or failed with the wrong code: {err:?}"
+            );
+        }
+    }
+
+    // The regression this whole change exists for: md5, sha512 and crc64nvme
+    // were absent from every list, so a client that sent one got an empty
+    // value back from GET, HEAD and GetObjectAttributes.
+    #[test]
+    fn the_table_covers_the_algorithms_clients_actually_send() {
+        for name in [
+            "x-amz-checksum-crc32",
+            "x-amz-checksum-crc32c",
+            "x-amz-checksum-crc64nvme",
+            "x-amz-checksum-sha1",
+            "x-amz-checksum-sha256",
+            "x-amz-checksum-sha512",
+            "x-amz-checksum-md5",
+        ] {
+            assert!(
+                CHECKSUM_ALGORITHMS.iter().any(|(hdr, _, _)| *hdr == name),
+                "{name} missing from CHECKSUM_ALGORITHMS"
+            );
+        }
+    }
+
+    #[test]
+    fn every_algorithm_is_actually_computed_not_silently_accepted() {
+        // validate_amz_checksum returns Ok for an unknown algorithm. An entry
+        // in the table that falls into that arm would accept any value at all,
+        // which is worse than not supporting it.
+        for (_, algo, _) in CHECKSUM_ALGORITHMS {
+            assert!(
+                validate_amz_checksum(algo, DATA, "definitely-not-the-checksum").is_err(),
+                "{algo} is in the table but is not computed: it accepts anything"
+            );
+        }
+    }
+
+    #[test]
+    fn table_entries_are_unique() {
+        for (i, (hdr, algo, element)) in CHECKSUM_ALGORITHMS.iter().enumerate() {
+            for (hdr2, algo2, element2) in &CHECKSUM_ALGORITHMS[i + 1..] {
+                assert_ne!(hdr, hdr2);
+                assert_ne!(algo, algo2);
+                assert_ne!(element, element2);
+            }
+        }
+    }
+
+    // ── trailing checksums ────────────────────────────────────────────────
+
+    #[test]
+    fn a_trailing_checksum_is_read_from_the_chunked_body() {
+        // What a client sending `x-amz-trailer: x-amz-checksum-crc32` puts on
+        // the wire: the body, a zero chunk, then the checksum.
+        let body = format!("b\r\nhello world\r\n0\r\nx-amz-checksum-crc32:{CRC32}\r\n\r\n");
+        let (data, trailers) = decode_aws_chunked_with_trailers(body.as_bytes()).unwrap();
+        assert_eq!(data, DATA);
+        assert_eq!(
+            trailers,
+            vec![("x-amz-checksum-crc32".to_string(), CRC32.to_string())]
+        );
+    }
+
+    #[test]
+    fn a_body_without_trailers_still_decodes() {
+        let (data, trailers) =
+            decode_aws_chunked_with_trailers(b"b\r\nhello world\r\n0\r\n\r\n").unwrap();
+        assert_eq!(data, DATA);
+        assert!(trailers.is_empty());
+    }
+
+    #[test]
+    fn trailer_names_are_matched_case_insensitively() {
+        // Header names are case-insensitive on the wire; the table is lower
+        // case, so a trailer must be folded before it is looked up.
+        let body = format!("b\r\nhello world\r\n0\r\nX-Amz-Checksum-CRC32: {CRC32}\r\n\r\n");
+        let (_, trailers) = decode_aws_chunked_with_trailers(body.as_bytes()).unwrap();
+        assert_eq!(trailers[0].0, "x-amz-checksum-crc32");
+        assert_eq!(trailers[0].1, CRC32);
+    }
+
+    #[test]
+    fn several_trailers_are_all_returned() {
+        let body = format!(
+            "b\r\nhello world\r\n0\r\nx-amz-checksum-crc32:{CRC32}\r\nx-amz-checksum-md5:{MD5}\r\n\r\n"
+        );
+        let (_, trailers) = decode_aws_chunked_with_trailers(body.as_bytes()).unwrap();
+        assert_eq!(trailers.len(), 2);
+    }
+
+    #[test]
+    fn a_trailing_checksum_validates_against_the_decoded_body() {
+        let body = format!("b\r\nhello world\r\n0\r\nx-amz-checksum-md5:{MD5}\r\n\r\n");
+        let (data, trailers) = decode_aws_chunked_with_trailers(body.as_bytes()).unwrap();
+        let (_, algo, _) = CHECKSUM_ALGORITHMS
+            .iter()
+            .find(|(hdr, _, _)| *hdr == trailers[0].0)
+            .expect("md5 trailer should map to a known algorithm");
+        validate_amz_checksum(algo, &data, &trailers[0].1).unwrap();
+    }
+
+    #[test]
+    fn a_wrong_trailing_checksum_is_caught() {
+        let body = "b\r\nhello world\r\n0\r\nx-amz-checksum-md5:AAAAAAAAAAAAAAAAAAAAAA==\r\n\r\n";
+        let (data, trailers) = decode_aws_chunked_with_trailers(body.as_bytes()).unwrap();
+        assert!(validate_amz_checksum("md5", &data, &trailers[0].1).is_err());
+    }
+
+    #[test]
+    fn a_trailer_that_is_not_a_checksum_is_kept_but_maps_to_nothing() {
+        let body = "b\r\nhello world\r\n0\r\nx-amz-trailer-signature:abc123\r\n\r\n";
+        let (_, trailers) = decode_aws_chunked_with_trailers(body.as_bytes()).unwrap();
+        assert_eq!(trailers[0].0, "x-amz-trailer-signature");
+        assert!(!CHECKSUM_ALGORITHMS
+            .iter()
+            .any(|(hdr, _, _)| *hdr == trailers[0].0));
     }
 }

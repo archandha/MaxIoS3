@@ -125,6 +125,49 @@ done
 s3 s3 rm "s3://$PAGE_BUCKET" --recursive >/dev/null
 s3 s3 rb "s3://$PAGE_BUCKET" >/dev/null
 
+step "Object checksums are stored and returned"
+# The server used to take an x-amz-checksum-* value, drop it, and answer every
+# later read with nothing -- and a trailing checksum was never even read off
+# the wire, so a corrupt upload was accepted with 200. Both are checked here.
+# Its own bucket, so the objects do not outlive the step.
+CK_BUCKET="$BUCKET-ck"
+s3 s3 mb "s3://$CK_BUCKET" >/dev/null
+for algo in CRC32 CRC32C CRC64NVME SHA1 SHA256; do
+	printf 'checksum payload' | cp_quiet - "s3://$CK_BUCKET/ck-$algo.txt" \
+		--checksum-algorithm "$algo" >/dev/null
+	s3 s3api head-object --bucket "$CK_BUCKET" --key "ck-$algo.txt" > "$WORK/ck.json"
+	grep -q "Checksum$algo" "$WORK/ck.json" \
+		|| fail "$algo was accepted on upload but HEAD returned no checksum"
+done
+ok "all five checksum algorithms survive a round trip"
+
+s3 s3api get-object-attributes --bucket "$CK_BUCKET" --key "ck-SHA256.txt" \
+	--object-attributes Checksum > "$WORK/ck-attrs.json"
+grep -q "ChecksumSHA256" "$WORK/ck-attrs.json" \
+	|| fail "GetObjectAttributes returned no checksum"
+ok "GetObjectAttributes reports the checksum"
+
+# A ranged read returns part of the body, so the whole-object checksum must be
+# left off: sent anyway, the client compares it against the bytes it got and
+# rejects a range it read perfectly well.
+s3 s3api get-object --bucket "$CK_BUCKET" --key ck-SHA256.txt \
+	--range "bytes=0-3" "$WORK/ck-range.out" > "$WORK/ck-range.json"
+grep -q "Checksum" "$WORK/ck-range.json" \
+	&& fail "a ranged GET returned a whole-object checksum"
+ok "a ranged GET omits the whole-object checksum"
+
+# A value that does not match the body must be refused, not stored.
+printf 'checksum payload' > "$WORK/ck-body.txt"
+if s3 s3api put-object --bucket "$CK_BUCKET" --key ck-bad.txt \
+	--body "$WORK/ck-body.txt" \
+	--checksum-sha256 "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" >/dev/null 2>&1; then
+	fail "an upload whose checksum did not match the body was ACCEPTED"
+fi
+ok "a checksum that does not match the body is rejected"
+
+s3 s3 rm "s3://$CK_BUCKET" --recursive >/dev/null
+s3 s3 rb "s3://$CK_BUCKET" >/dev/null
+
 step "A wrong secret key is rejected"
 if AWS_SECRET_ACCESS_KEY="definitely-the-wrong-key" \
    aws --endpoint-url "$ENDPOINT" s3 ls "s3://$BUCKET/" >/dev/null 2>&1; then
