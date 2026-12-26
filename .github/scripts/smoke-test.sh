@@ -259,13 +259,14 @@ expect_no_such_upload() {
 }
 expect_no_such_upload "UploadPart with a traversing id" \
 	upload-part --key a.bin --part-number 1 --upload-id "../escape-probe" --body "$WORK/small.txt"
-expect_no_such_upload "AbortMultipartUpload with a traversing id" \
-	abort-multipart-upload --key a.bin --upload-id "../escape-probe"
 expect_no_such_upload "UploadPart under another key's id" \
 	upload-part --key b.bin --part-number 1 --upload-id "$UPLOAD_ID" --body "$WORK/small.txt"
 expect_no_such_upload "AbortMultipartUpload under another key's id" \
 	abort-multipart-upload --key b.bin --upload-id "$UPLOAD_ID"
 ok "foreign and traversing upload ids are refused"
+s3 s3api abort-multipart-upload --bucket "$MP_BUCKET" --key a.bin --upload-id "no-such-upload" \
+	|| fail "aborting an unknown upload must succeed, clients repeat the request"
+ok "aborting an unknown upload is a no-op"
 
 s3 s3api list-parts --bucket "$MP_BUCKET" --key a.bin --upload-id "$UPLOAD_ID" >/dev/null \
 	|| fail "a signed ListParts was refused"
