@@ -108,10 +108,23 @@ read with
 Expected checksum 4BkqeRjBx3E= did not match calculated checksum: M3eFcAZSQlc=
 ```
 
-S3 answers a ranged read of a multipart object with that part's checksum. We
-store only the whole-object value, so there is nothing to put in its place and
-the header is simply absent. A client that needs the checksum should read the
-object whole, or ask `GetObjectAttributes`.
+A read with `partNumber` is different: it returns exactly the bytes of one part,
+so the response carries that part's checksum. An arbitrary `Range` never does,
+even if it happens to match a part. A client that needs the checksum should read
+the whole object or a whole part.
+
+## Multipart checksums
+
+The algorithm and type named at `CreateMultipartUpload` apply to the whole
+upload. A part sent without that checksum is not refused, as S3 does; the server
+computes the value itself. A checksum the client does send is always verified.
+
+- `COMPOSITE` is the default, `FULL_OBJECT` is available for the CRCs and is the
+  only type for CRC64NVME, as in S3.
+- An algorithm the server cannot compute, currently the XXHASH family, is
+  refused with `InvalidArgument` at `CreateMultipartUpload`.
+- `CopyObject` stores a full-object checksum in place of a composite one, since
+  the copy has no parts. The ETag is still taken over from the source.
 
 ## Checksum algorithms beyond S3's own set
 
