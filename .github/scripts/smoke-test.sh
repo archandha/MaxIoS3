@@ -174,6 +174,68 @@ if s3 s3api put-object --bucket "$CK_BUCKET" --key ck-bad.txt \
 fi
 ok "a checksum that does not match the body is rejected"
 
+step "Multipart checksums are verified, composed and returned"
+# UploadPart used to discard every checksum, so a part damaged on the way was
+# accepted with 200. Expected values are computed here, not taken from the
+# server: a composite is the hash over the raw digests of the parts.
+head -c 5242880 "$WORK/big.bin" > "$WORK/p1"
+tail -c 1000 "$WORK/big.bin" > "$WORK/p2"
+cat "$WORK/p1" "$WORK/p2" > "$WORK/p12"
+sha_b64() { openssl dgst -sha256 -binary "$1" | base64; }
+SUM1="$(sha_b64 "$WORK/p1")"
+SUM2="$(sha_b64 "$WORK/p2")"
+{ openssl dgst -sha256 -binary "$WORK/p1"; openssl dgst -sha256 -binary "$WORK/p2"; } > "$WORK/digests"
+COMPOSITE="$(sha_b64 "$WORK/digests")"
+WHOLE="$(sha_b64 "$WORK/p12")"
+
+mpu() { local op="$1"; shift; s3 s3api "$op" --bucket "$CK_BUCKET" --key mpu.bin "$@"; }
+MPU_ID="$(mpu create-multipart-upload --checksum-algorithm SHA256 --query UploadId --output text)"
+mpu upload-part --upload-id "$MPU_ID" --part-number 1 --body "$WORK/p1" --checksum-sha256 "$SUM1" > "$WORK/up1.json"
+grep -qF "$SUM1" "$WORK/up1.json" || fail "UploadPart did not return the part's checksum"
+
+# Damaged retry of part 1: refused, and the good part has to survive it.
+if mpu upload-part --upload-id "$MPU_ID" --part-number 1 --body "$WORK/p2" \
+	--checksum-sha256 "$SUM1" > "$WORK/bad.txt" 2>&1; then
+	fail "a part whose checksum did not match its body was ACCEPTED"
+fi
+grep -q BadDigest "$WORK/bad.txt" || fail "expected BadDigest, got: $(cat "$WORK/bad.txt")"
+ok "a damaged part is rejected"
+
+ETAG1="$(mpu list-parts --upload-id "$MPU_ID" --query 'Parts[0].ETag' --output text)"
+ETAG2="$(mpu upload-part --upload-id "$MPU_ID" --part-number 2 --body "$WORK/p2" \
+	--checksum-sha256 "$SUM2" --query ETag --output text)"
+# Uploaded, but not listed at completion: must not end up in the object.
+mpu upload-part --upload-id "$MPU_ID" --part-number 3 --body "$WORK/small.txt" --checksum-algorithm SHA256 >/dev/null
+PARTS="Parts=[{PartNumber=1,ETag=$ETAG1,ChecksumSHA256=$SUM1},{PartNumber=2,ETag=$ETAG2,ChecksumSHA256=$SUM2}]"
+
+if mpu complete-multipart-upload --upload-id "$MPU_ID" --multipart-upload "$PARTS" \
+	--checksum-sha256 "$WHOLE" > "$WORK/bad.txt" 2>&1; then
+	fail "completion with a wrong object checksum was ACCEPTED"
+fi
+grep -q BadDigest "$WORK/bad.txt" || fail "expected BadDigest, got: $(cat "$WORK/bad.txt")"
+ok "a wrong object checksum is rejected at completion"
+
+expect() {
+	local what="$1" want="$2" got="$3"
+	[ "$got" = "$want" ] || fail "$what: expected $want, got $got"
+}
+expect "CompleteMultipartUpload" "$COMPOSITE-2" "$(mpu complete-multipart-upload --upload-id "$MPU_ID" \
+	--multipart-upload "$PARTS" --query ChecksumSHA256 --output text)"
+expect "HeadObject" "$COMPOSITE-2/COMPOSITE" "$(mpu head-object --checksum-mode ENABLED \
+	--query "join('/',[ChecksumSHA256,ChecksumType])" --output text)"
+expect "GetObjectAttributes" "$COMPOSITE/$SUM2" "$(mpu get-object-attributes \
+	--object-attributes Checksum ObjectParts \
+	--query "join('/',[Checksum.ChecksumSHA256,ObjectParts.Parts[1].ChecksumSHA256])" --output text)"
+mpu get-object --checksum-mode ENABLED "$WORK/mpu.out" >/dev/null
+cmp -s "$WORK/p12" "$WORK/mpu.out" || fail "the object is not made of exactly the listed parts"
+expect "GetObject of part 2" "$SUM2" "$(mpu get-object --part-number 2 --checksum-mode ENABLED \
+	"$WORK/part2.out" --query ChecksumSHA256 --output text)"
+cmp -s "$WORK/p2" "$WORK/part2.out" || fail "partNumber=2 did not return the second part"
+s3 s3api copy-object --bucket "$CK_BUCKET" --key mpu-copy.bin --copy-source "$CK_BUCKET/mpu.bin" >/dev/null
+expect "HeadObject of a copy" "$WHOLE/FULL_OBJECT" "$(s3 s3api head-object --bucket "$CK_BUCKET" \
+	--key mpu-copy.bin --checksum-mode ENABLED --query "join('/',[ChecksumSHA256,ChecksumType])" --output text)"
+ok "composite, per-part and full-object checksums are all correct"
+
 s3 s3 rm "s3://$CK_BUCKET" --recursive >/dev/null
 s3 s3 rb "s3://$CK_BUCKET" >/dev/null
 

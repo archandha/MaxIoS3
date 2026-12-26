@@ -114,27 +114,18 @@ pub async fn get_object(
         {
             if let Some(ref mj) = meta.metadata {
                 if let Ok(mmap) = serde_json::from_str::<HashMap<String, String>>(mj) {
-                    let mut parts = String::new();
-                    for (hdr, _, element) in super::multipart::CHECKSUM_ALGORITHMS {
-                        if let Some(v) = mmap.get(*hdr) {
-                            parts.push_str(&format!(
-                                "<{0}>{1}</{0}>",
-                                element,
-                                super::xml_escape(v)
-                            ));
+                    // A composite value is reported here without its
+                    // `-<parts>` suffix, unlike in the HEAD response; the
+                    // number of parts is an attribute of its own.
+                    let mut sums = mmap;
+                    for (hdr, _, _) in crate::checksum::CHECKSUM_ALGORITHMS {
+                        if let Some(v) = sums.get_mut(*hdr) {
+                            if let Some((digest, _)) = v.split_once('-') {
+                                *v = digest.to_string();
+                            }
                         }
                     }
-                    // S3 reports alongside the value whether it covers the whole
-                    // object or was composed from part checksums; minio-go reads
-                    // it back and fails the object when it is absent.
-                    if !parts.is_empty() {
-                        if let Some(v) = mmap.get("x-amz-checksum-type") {
-                            parts.push_str(&format!(
-                                "<ChecksumType>{}</ChecksumType>",
-                                super::xml_escape(v)
-                            ));
-                        }
-                    }
+                    let parts = crate::checksum::to_xml(&sums);
                     if !parts.is_empty() {
                         format!("<Checksum>{}</Checksum>", parts)
                     } else {
@@ -166,9 +157,15 @@ pub async fn get_object(
                                     let num =
                                         p.get("part_number").and_then(|v| v.as_u64()).unwrap_or(0);
                                     let sz = p.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+                                    let sums: crate::checksum::Checksums = p
+                                        .get("checksums")
+                                        .and_then(|v| serde_json::from_value(v.clone()).ok())
+                                        .unwrap_or_default();
                                     format!(
-                                        "<Part><PartNumber>{}</PartNumber><Size>{}</Size></Part>",
-                                        num, sz
+                                        "<Part><PartNumber>{}</PartNumber><Size>{}</Size>{}</Part>",
+                                        num,
+                                        sz,
+                                        crate::checksum::to_xml(&sums)
                                     )
                                 })
                                 .collect();
@@ -320,7 +317,26 @@ pub async fn get_object(
         .or_else(|| headers.get("Range"))
         .and_then(|h| h.to_str().ok())
         .and_then(|s| s.strip_prefix("bytes="));
-    let (range_start, range_end) = if let Some(range_str) = range_header {
+
+    let requested_part = all_query
+        .iter()
+        .find(|(k, _)| k == "partNumber")
+        .map(|(_, v)| v.as_str());
+    if requested_part.is_some() && range_header.is_some() {
+        return Err(S3Error::new(
+            S3ErrorCode::InvalidRequest,
+            "Cannot specify both Range header and partNumber query parameter.",
+            StatusCode::BAD_REQUEST,
+        ));
+    }
+    let part = match requested_part {
+        Some(n) => find_part(n, meta.metadata.as_deref())?,
+        None => None,
+    };
+
+    let (range_start, range_end) = if let Some(part) = &part {
+        (part.first_byte, part.last_byte)
+    } else if let Some(range_str) = range_header {
         let parts: Vec<&str> = range_str.splitn(2, '-').collect();
         if parts.first().map(|s| s.is_empty()).unwrap_or(false) {
             // Suffix range: bytes=-N means last N bytes
@@ -483,7 +499,89 @@ pub async fn get_object(
         }
     }
 
+    // The part's own checksum covers exactly the bytes sent, so unlike the
+    // object's it belongs in this response.
+    if let Some(part) = part {
+        response_headers.insert("x-amz-mp-parts-count", HeaderValue::from(part.count));
+        for (name, value) in &part.checksums {
+            if let (Ok(name), Ok(value)) =
+                (HeaderName::from_str(name), HeaderValue::from_str(value))
+            {
+                response_headers.insert(name, value);
+            }
+        }
+    }
+
     Ok((status, response_headers, response_body).into_response())
+}
+
+/// One part of an object that was uploaded in parts, as a byte range of it.
+#[derive(Debug, PartialEq)]
+struct ObjectPart {
+    /// Both None when the only part is empty, and with it the object.
+    first_byte: Option<u64>,
+    last_byte: Option<u64>,
+    count: usize,
+    checksums: crate::checksum::Checksums,
+}
+
+/// Resolves the partNumber query parameter against the parts recorded when the
+/// upload was completed.
+///
+/// An object uploaded in one go counts as having a single part, itself; asking
+/// for part 1 of it returns None, meaning the whole object. Otherwise the
+/// number is the one the part was uploaded under, which is also the one
+/// GetObjectAttributes reports; the numbers may have gaps.
+fn find_part(requested: &str, metadata: Option<&str>) -> Result<Option<ObjectPart>, S3Error> {
+    #[derive(serde::Deserialize)]
+    struct Stored {
+        part_number: usize,
+        size: u64,
+        #[serde(default)]
+        checksums: crate::checksum::Checksums,
+    }
+
+    let number = requested
+        .parse::<usize>()
+        .ok()
+        .filter(|n| (1..=10_000).contains(n))
+        .ok_or_else(|| {
+            S3Error::new(
+                S3ErrorCode::InvalidArgument,
+                "Part number must be an integer between 1 and 10000, inclusive",
+                StatusCode::BAD_REQUEST,
+            )
+        })?;
+    let mut parts: Vec<Stored> = metadata
+        .and_then(|json| serde_json::from_str::<HashMap<String, String>>(json).ok())
+        .and_then(|m| serde_json::from_str(m.get("_s3_parts")?).ok())
+        .unwrap_or_default();
+
+    if parts.is_empty() && number == 1 {
+        return Ok(None);
+    }
+    let count = parts.len();
+    // An empty last part has no bytes a range could name.
+    let index = parts
+        .iter()
+        .position(|p| p.part_number == number)
+        .filter(|i| parts[*i].size > 0 || count == 1)
+        .ok_or_else(|| {
+            S3Error::new(
+                S3ErrorCode::InvalidPartNumber,
+                "The requested partnumber is not satisfiable",
+                StatusCode::RANGE_NOT_SATISFIABLE,
+            )
+        })?;
+    let start: u64 = parts[..index].iter().map(|p| p.size).sum();
+    let part = parts.swap_remove(index);
+    let range = (part.size > 0).then(|| (start, start + part.size - 1));
+    Ok(Some(ObjectPart {
+        first_byte: range.map(|r| r.0),
+        last_byte: range.map(|r| r.1),
+        count,
+        checksums: part.checksums,
+    }))
 }
 
 /// Handler for DELETE Object requests
@@ -605,4 +703,56 @@ pub async fn delete_object(
     state.bucket_meta.delete_object(&bucket, &key).await?;
 
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn metadata(parts: &str) -> String {
+        serde_json::to_string(&HashMap::from([("_s3_parts", parts)])).unwrap()
+    }
+
+    fn code(result: Result<Option<ObjectPart>, S3Error>) -> String {
+        match result.unwrap_err() {
+            S3Error::S3(code, _, _) => format!("{code:?}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_part_is_found_by_its_upload_number_and_becomes_a_byte_range() {
+        // Written before parts had checksums, and with a gap in the numbers.
+        let m = metadata(
+            r#"[{"part_number":1,"size":10,"checksum":"x"},{"part_number":3,"size":5,"checksum":"y"}]"#,
+        );
+        let part = find_part("3", Some(&m)).unwrap().unwrap();
+        assert_eq!((part.first_byte, part.last_byte), (Some(10), Some(14)));
+        assert_eq!(part.count, 2);
+        assert_eq!(code(find_part("2", Some(&m))), "InvalidPartNumber");
+    }
+
+    #[test]
+    fn an_object_uploaded_in_one_go_has_only_part_one() {
+        assert_eq!(find_part("1", None).unwrap(), None);
+        assert_eq!(code(find_part("2", None)), "InvalidPartNumber");
+    }
+
+    #[test]
+    fn empty_parts_do_not_underflow() {
+        let only = metadata(r#"[{"part_number":1,"size":0}]"#);
+        assert_eq!(
+            find_part("1", Some(&only)).unwrap().unwrap().first_byte,
+            None
+        );
+        let last = metadata(r#"[{"part_number":1,"size":4},{"part_number":2,"size":0}]"#);
+        assert_eq!(code(find_part("2", Some(&last))), "InvalidPartNumber");
+    }
+
+    #[test]
+    fn a_part_number_that_is_not_one_is_refused() {
+        for n in ["0", "-1", "x", "", "10001"] {
+            assert_eq!(code(find_part(n, None)), "InvalidArgument", "{n:?}");
+        }
+    }
 }

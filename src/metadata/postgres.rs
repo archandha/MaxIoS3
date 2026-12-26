@@ -80,11 +80,16 @@ impl PostgresMetadata {
                 part_number INTEGER NOT NULL,
                 size BIGINT NOT NULL,
                 checksum TEXT NOT NULL,
+                checksums TEXT,
                 PRIMARY KEY (upload_id, part_number)
             )",
         )
         .execute(&pool)
         .await?;
+
+        sqlx::query("ALTER TABLE multipart_parts ADD COLUMN IF NOT EXISTS checksums TEXT")
+            .execute(&pool)
+            .await?;
 
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS users (
@@ -464,16 +469,18 @@ impl MultipartMetadataEngine for PostgresMetadata {
 
     async fn save_part(&self, upload_id: &str, part: MultipartPart) -> Result<()> {
         sqlx::query(
-            "INSERT INTO multipart_parts (upload_id, part_number, size, checksum)
-             VALUES ($1, $2, $3, $4)
+            "INSERT INTO multipart_parts (upload_id, part_number, size, checksum, checksums)
+             VALUES ($1, $2, $3, $4, $5)
              ON CONFLICT (upload_id, part_number) DO UPDATE SET
                 size = EXCLUDED.size,
-                checksum = EXCLUDED.checksum",
+                checksum = EXCLUDED.checksum,
+                checksums = EXCLUDED.checksums",
         )
         .bind(upload_id)
         .bind(part.part_number as i32)
         .bind(part.size as i64)
         .bind(&part.checksum)
+        .bind(&part.checksums)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -490,7 +497,7 @@ impl MultipartMetadataEngine for PostgresMetadata {
 
         if let Some(row) = upload_row {
             let part_rows = sqlx::query(
-                "SELECT part_number, checksum, size FROM multipart_parts WHERE upload_id = $1",
+                "SELECT part_number, checksum, size, checksums FROM multipart_parts WHERE upload_id = $1",
             )
             .bind(upload_id)
             .fetch_all(&self.pool)
@@ -501,6 +508,7 @@ impl MultipartMetadataEngine for PostgresMetadata {
                     part_number: r.get::<i32, _>("part_number") as u32,
                     checksum: r.get("checksum"),
                     size: r.get::<i64, _>("size") as u64,
+                    checksums: r.get("checksums"),
                 })
                 .collect();
 

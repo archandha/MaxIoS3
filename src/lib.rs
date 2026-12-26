@@ -3,6 +3,7 @@
 //! This file also contains the `AppState` struct, which is shared across all request handlers.
 
 pub mod auth;
+pub mod checksum;
 pub mod config;
 pub mod error;
 pub mod handlers;
