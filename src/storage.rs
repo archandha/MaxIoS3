@@ -439,8 +439,20 @@ impl StorageEngine for FileSystemStorage {
             tokio::fs::create_dir_all(parent).await?;
         }
 
-        tokio::fs::copy(src_path, dst_path).await?;
-        Ok(())
+        // Copy to a temporary file and rename it into place. fs::copy truncates
+        // the destination before it reads the source, so copying an object onto
+        // itself -- how S3 clients change metadata -- left it empty. The rename
+        // also keeps an existing destination intact when the copy fails.
+        let tmp_path = self.temp.join(format!("copy-{}", uuid::Uuid::new_v4()));
+        let result = async {
+            tokio::fs::copy(&src_path, &tmp_path).await?;
+            tokio::fs::rename(&tmp_path, &dst_path).await
+        }
+        .await;
+        if result.is_err() {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+        }
+        Ok(result?)
     }
 
     async fn put_bytes(
@@ -889,6 +901,41 @@ mod tests {
             "expected $folder$ sentinel file at {:?}",
             sentinel
         );
+    }
+
+    async fn read_object(storage: &FileSystemStorage, key: &str) -> Vec<u8> {
+        let body = storage.get("bucket", key).await.unwrap();
+        axum::body::to_bytes(body, usize::MAX)
+            .await
+            .unwrap()
+            .to_vec()
+    }
+
+    #[tokio::test]
+    async fn copying_an_object_onto_itself_keeps_its_content() {
+        let (storage, dir) = make_storage();
+        storage
+            .put("bucket", "k", Body::from("payload"), "UNSIGNED-PAYLOAD")
+            .await
+            .unwrap();
+        storage.copy("bucket", "k", "bucket", "k").await.unwrap();
+        assert_eq!(read_object(&storage, "k").await, b"payload");
+        let leftovers = std::fs::read_dir(dir.path().join(".temp")).unwrap().count();
+        assert_eq!(leftovers, 0);
+    }
+
+    #[tokio::test]
+    async fn a_failed_copy_leaves_the_destination_alone() {
+        let (storage, _dir) = make_storage();
+        storage
+            .put("bucket", "dst", Body::from("payload"), "UNSIGNED-PAYLOAD")
+            .await
+            .unwrap();
+        assert!(storage
+            .copy("bucket", "missing", "bucket", "dst")
+            .await
+            .is_err());
+        assert_eq!(read_object(&storage, "dst").await, b"payload");
     }
 
     #[tokio::test]

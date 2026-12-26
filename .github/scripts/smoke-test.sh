@@ -65,6 +65,15 @@ cmp -s "$WORK/small.txt" "$WORK/checksummed.out" \
     || fail "object uploaded with a trailing CRC32 differs after round trip"
 ok "trailing-checksum upload round trips intact"
 
+step "Copying an object onto itself keeps its content"
+# The S3 idiom for changing metadata. It used to truncate the object to zero
+# bytes and answer 200, while HEAD went on reporting the old size.
+s3 s3api copy-object --bucket "$BUCKET" --key small.txt \
+    --copy-source "$BUCKET/small.txt" --metadata-directive REPLACE >/dev/null
+s3 s3api get-object --bucket "$BUCKET" --key small.txt "$WORK/selfcopy.out" >/dev/null
+cmp -s "$WORK/small.txt" "$WORK/selfcopy.out" || fail "self-copy changed the object's content"
+ok "self-copy leaves the content intact"
+
 step "Multipart upload (16 MiB forces a real MPU)"
 head -c 16777216 /dev/urandom > "$WORK/big.bin"
 cp_quiet "$WORK/big.bin" "s3://$BUCKET/big.bin" --expected-size 16777216
