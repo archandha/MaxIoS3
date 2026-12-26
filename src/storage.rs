@@ -173,12 +173,14 @@ pub trait StorageEngine: Send + Sync {
         expected_checksum: &str,
     ) -> Result<(u64, String)>;
 
-    /// Copies an existing object into a multipart upload part.
+    /// Copies an existing object, or the inclusive byte range of it, into a
+    /// multipart upload part. Fails if the source ends before the range does.
     /// Returns (size, md5_hex, checksums); md5_hex is the part ETag.
     async fn copy_to_part(
         &self,
         src_bucket: &str,
         src_key: &str,
+        range: Option<(u64, u64)>,
         upload_id: &str,
         part_number: u32,
         wanted: &[Wanted],
@@ -543,34 +545,25 @@ impl StorageEngine for FileSystemStorage {
         &self,
         src_bucket: &str,
         src_key: &str,
+        range: Option<(u64, u64)>,
         upload_id: &str,
         part_number: u32,
         wanted: &[Wanted],
     ) -> Result<(u64, String, Checksums)> {
-        let src_path = self.get_path(src_bucket, src_key)?;
-        let upload_path = self.upload_dir(upload_id)?;
-        tokio::fs::create_dir_all(&upload_path).await?;
-        let part_path = upload_path.join(part_number.to_string());
+        use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
-        // Copy while computing MD5
+        let src_path = self.get_path(src_bucket, src_key)?;
         let mut src_file = tokio::fs::File::open(&src_path).await?;
-        let mut dst_file = tokio::fs::File::create(&part_path).await?;
-        let mut md5 = Md5::new();
-        let mut digests = Digests::new(wanted);
-        let mut total_size = 0u64;
-        let mut buf = vec![0u8; 256 * 1024];
-        loop {
-            let n = tokio::io::AsyncReadExt::read(&mut src_file, &mut buf).await?;
-            if n == 0 {
-                break;
-            }
-            dst_file.write_all(&buf[..n]).await?;
-            md5.update(&buf[..n]);
-            digests.update(&buf[..n]);
-            total_size += n as u64;
-        }
-        dst_file.flush().await?;
-        Ok((total_size, hex::encode(md5.finalize()), digests.finish()?))
+        let size = src_file.metadata().await?.len();
+        let (first, length) = match range {
+            Some((first, last)) if first <= last && last < size => (first, last - first + 1),
+            Some(_) => return Err(anyhow!("Copy range exceeds the source object")),
+            None => (0, size),
+        };
+        src_file.seek(std::io::SeekFrom::Start(first)).await?;
+        let body = Body::from_stream(ReaderStream::new(src_file.take(length)));
+        self.put_part(upload_id, part_number, body, "UNSIGNED-PAYLOAD", wanted)
+            .await
     }
 
     async fn cleanup_multipart(&self, upload_id: &str) -> Result<()> {
@@ -1149,5 +1142,33 @@ mod tests {
         // The parts are still there, so the client can complete again.
         assert_eq!(assemble(HELLO_CRC32).await.unwrap().0, 11);
         assert_eq!(read_object(&storage, "k").await, b"hello world");
+    }
+
+    #[tokio::test]
+    async fn copying_a_range_into_a_part_copies_exactly_that_range() {
+        let (storage, dir) = make_storage();
+        storage
+            .put("bucket", "k", Body::from("0123456789"), "UNSIGNED-PAYLOAD")
+            .await
+            .unwrap();
+        let part = dir.path().join(".temp/up/1");
+        for (range, expected) in [
+            (Some((2, 4)), "234"),
+            (Some((9, 9)), "9"),
+            (None, "0123456789"),
+        ] {
+            let (size, md5, _) = storage
+                .copy_to_part("bucket", "k", range, "up", 1, &[])
+                .await
+                .unwrap();
+            assert_eq!(size, expected.len() as u64);
+            assert_eq!(md5, hex::encode(Md5::digest(expected)));
+            assert_eq!(std::fs::read(&part).unwrap(), expected.as_bytes());
+        }
+        assert!(storage
+            .copy_to_part("bucket", "k", Some((5, 10)), "up", 1, &[])
+            .await
+            .is_err());
+        assert_eq!(std::fs::read(&part).unwrap(), b"0123456789");
     }
 }
