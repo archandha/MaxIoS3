@@ -30,7 +30,7 @@ integration test suite:
 - `PutObject` — including `x-amz-copy-source` (CopyObject), streaming SigV4, chunked encoding, and additional checksum verification (CRC32, CRC32C, SHA-1, SHA-256)
 - `DeleteObject` — including conditional delete via `If-Match`
 - `DeleteObjects` (multi-delete)
-- `GetObjectTagging` / `PutObjectTagging` — with validation (max 10 tags, no duplicates, key/value length limits)
+- `GetObjectTagging` / `PutObjectTagging` / `DeleteObjectTagging` — with validation (max 10 tags, no duplicates, key/value length limits)
 - `GetObjectAttributes` — returns ETag, ObjectSize, StorageClass, Checksum, ObjectParts
 - `SelectObjectContent` — basic CSV input with `SELECT *` / `SELECT col1, col2` and `WHERE col = 'val'`; supports `FileHeaderInfo` USE / IGNORE / NONE
 
