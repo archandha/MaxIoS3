@@ -279,6 +279,50 @@ ok "ListParts requires a signature"
 s3 s3api abort-multipart-upload --bucket "$MP_BUCKET" --key a.bin --upload-id "$UPLOAD_ID"
 s3 s3 rb "s3://$MP_BUCKET" >/dev/null
 
+step "UploadPartCopy honours the range and the source's policy"
+# The range used to be ignored: every part became a copy of the whole source,
+# and the assembled object was larger than asked for, with status 200.
+CP_BUCKET="$BUCKET-cp"
+s3 s3 mb "s3://$CP_BUCKET" >/dev/null
+cpart() { s3 s3api upload-part-copy --bucket "$CP_BUCKET" --key joined.bin --upload-id "$CP_ID" \
+	--copy-source "$BUCKET/big.bin" "$@"; }
+CP_ID="$(s3 s3api create-multipart-upload --bucket "$CP_BUCKET" --key joined.bin --query UploadId --output text)"
+CP1="$(cpart --part-number 1 --copy-source-range bytes=1000-5243879 --query CopyPartResult.ETag --output text)"
+CP2="$(cpart --part-number 2 --copy-source-range bytes=16777116-16777215 --query CopyPartResult.ETag --output text)"
+if cpart --part-number 3 --copy-source-range bytes=0-16777216 > "$WORK/cp.txt" 2>&1; then
+	fail "a copy range past the end of the source was ACCEPTED"
+fi
+grep -q InvalidArgument "$WORK/cp.txt" || fail "expected InvalidArgument, got: $(cat "$WORK/cp.txt")"
+if cpart --part-number 3 --copy-source-if-match '"0"' > "$WORK/cp.txt" 2>&1; then
+	fail "UploadPartCopy ignored a condition that does not hold"
+fi
+s3 s3api complete-multipart-upload --bucket "$CP_BUCKET" --key joined.bin --upload-id "$CP_ID" \
+	--multipart-upload "Parts=[{PartNumber=1,ETag=$CP1},{PartNumber=2,ETag=$CP2}]" >/dev/null
+s3 s3api get-object --bucket "$CP_BUCKET" --key joined.bin "$WORK/joined.out" >/dev/null
+{ tail -c +1001 "$WORK/big.bin" | head -c 5242880 || true; tail -c 100 "$WORK/big.bin"; } > "$WORK/joined.want"
+cmp -s "$WORK/joined.want" "$WORK/joined.out" || fail "the object is not made of the requested ranges"
+ok "parts contain exactly the requested ranges"
+
+# Permission on the destination is not permission to read the source.
+s3 s3api put-object --bucket "$CP_BUCKET" --key secret.txt --body "$WORK/small.txt" >/dev/null
+s3 s3api put-bucket-policy --bucket "$CP_BUCKET" --policy "{\"Version\":\"2012-10-17\",\"Statement\":[{
+	\"Effect\":\"Deny\",\"Principal\":\"*\",\"Action\":\"s3:GetObject\",
+	\"Resource\":\"arn:aws:s3:::$CP_BUCKET/secret.txt\"}]}"
+CP_ID="$(s3 s3api create-multipart-upload --bucket "$BUCKET" --key stolen.txt --query UploadId --output text)"
+for how in copy-object "upload-part-copy --part-number 1 --upload-id $CP_ID"; do
+	# shellcheck disable=SC2086
+	if s3 s3api $how --bucket "$BUCKET" --key stolen.txt \
+		--copy-source "$CP_BUCKET/secret.txt" > "$WORK/cp.txt" 2>&1; then
+		fail "${how%% *} copied an object its caller may not read"
+	fi
+	grep -q AccessDenied "$WORK/cp.txt" || fail "expected AccessDenied, got: $(cat "$WORK/cp.txt")"
+done
+ok "copying needs read access to the source"
+s3 s3api abort-multipart-upload --bucket "$BUCKET" --key stolen.txt --upload-id "$CP_ID"
+s3 s3api delete-bucket-policy --bucket "$CP_BUCKET"
+s3 s3 rm "s3://$CP_BUCKET" --recursive >/dev/null
+s3 s3 rb "s3://$CP_BUCKET" >/dev/null
+
 step "A wrong secret key is rejected"
 if AWS_SECRET_ACCESS_KEY="definitely-the-wrong-key" \
    aws --endpoint-url "$ENDPOINT" s3 ls "s3://$BUCKET/" >/dev/null 2>&1; then

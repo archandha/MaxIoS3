@@ -287,6 +287,121 @@ fn xml_with_checksums<T: serde::Serialize>(
     ))
 }
 
+/// The object a copy reads from, once the request is known to be allowed to.
+struct CopySource {
+    bucket: String,
+    key: String,
+    meta: S3ObjectMetadata,
+}
+
+/// Resolves x-amz-copy-source for CopyObject and UploadPartCopy.
+///
+/// The policy check the handlers run covers the destination. The source is a
+/// second object, and reading it needs permission of its own: without that
+/// check, anyone denied GetObject could copy the object somewhere they may read.
+async fn resolve_copy_source(
+    state: &AppState,
+    params: &crate::SigV4Params,
+    copy_source: &str,
+    headers: &axum::http::HeaderMap,
+) -> Result<CopySource, S3Error> {
+    // Format: /bucket/key or bucket/key, potentially with ?versionId=...
+    let path = copy_source.trim_start_matches('/');
+    let path = path.split_once('?').map_or(path, |(path, _)| path);
+    let (bucket, key) = path.split_once('/').ok_or_else(|| {
+        S3Error::new(
+            S3ErrorCode::InvalidArgument,
+            "Invalid copy source",
+            StatusCode::BAD_REQUEST,
+        )
+    })?;
+    let key = percent_decode_str(key).decode_utf8_lossy().to_string();
+
+    super::validate_names(bucket, Some(&key))?;
+    super::validate_policy(state, params, "GET", bucket, Some(&key)).await?;
+
+    let meta = state
+        .bucket_meta
+        .get_object(bucket, &key)
+        .await?
+        .ok_or_else(|| {
+            S3Error::new(
+                S3ErrorCode::NoSuchKey,
+                "Source object not found",
+                StatusCode::NOT_FOUND,
+            )
+        })?;
+    check_copy_conditions(headers, &meta)?;
+    Ok(CopySource {
+        bucket: bucket.to_string(),
+        key,
+        meta,
+    })
+}
+
+/// Evaluates the x-amz-copy-source-if-* headers against the source object.
+fn check_copy_conditions(
+    headers: &axum::http::HeaderMap,
+    source: &S3ObjectMetadata,
+) -> Result<(), S3Error> {
+    let header = |name: &str| headers.get(name).and_then(|h| h.to_str().ok());
+    // HTTP dates have whole seconds. Compared with the stored fraction, an
+    // object would count as modified after its own Last-Modified.
+    let date = |name: &str| {
+        let value = header(name)?;
+        chrono::DateTime::parse_from_rfc2822(value)
+            .ok()
+            .map(|d| d.timestamp())
+    };
+    let etag = source.checksum.trim_matches('"');
+    let modified = source.created_at.timestamp();
+
+    let holds = header("x-amz-copy-source-if-match").is_none_or(|v| v.trim_matches('"') == etag)
+        && header("x-amz-copy-source-if-none-match").is_none_or(|v| v.trim_matches('"') != etag)
+        && date("x-amz-copy-source-if-unmodified-since").is_none_or(|d| modified <= d)
+        && date("x-amz-copy-source-if-modified-since").is_none_or(|d| modified > d);
+    if holds {
+        Ok(())
+    } else {
+        Err(S3Error::new(
+            S3ErrorCode::PreconditionFailed,
+            "At least one of the preconditions you specified did not hold",
+            StatusCode::PRECONDITION_FAILED,
+        ))
+    }
+}
+
+/// Parses x-amz-copy-source-range, `bytes=first-last` with both ends inclusive.
+///
+/// Stricter than Range on a GET, as in S3: both ends are required and must lie
+/// within the source. Clamping would silently make a shorter part than asked.
+fn parse_copy_range(value: &str, size: u64) -> Result<(u64, u64), S3Error> {
+    let invalid = |message: String| {
+        S3Error::new(
+            S3ErrorCode::InvalidArgument,
+            message,
+            StatusCode::BAD_REQUEST,
+        )
+    };
+    let (first, last) = value
+        .trim()
+        .strip_prefix("bytes=")
+        .and_then(|r| r.split_once('-'))
+        .and_then(|(a, b)| Some((a.parse::<u64>().ok()?, b.parse::<u64>().ok()?)))
+        .filter(|(first, last)| first <= last)
+        .ok_or_else(|| {
+            invalid(
+                "The x-amz-copy-source-range value must be of the form bytes=first-last where first and last are the zero-based offsets of the first and last bytes to copy".into(),
+            )
+        })?;
+    if last >= size {
+        return Err(invalid(format!(
+            "Range specified is not valid for source object of size: {size}"
+        )));
+    }
+    Ok((first, last))
+}
+
 /// Decodes a Content-MD5 header into the form the checksum code compares.
 fn content_md5(headers: &axum::http::HeaderMap) -> Result<Option<String>, S3Error> {
     use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
@@ -692,36 +807,31 @@ pub async fn put_handler(
         {
             tracing::info!(upload_id = %upload_id, part = part_number, source = %copy_source, "Upload Part Copy");
 
-            let source_path = copy_source.trim_start_matches('/');
-            let (full_key, _) = source_path.split_once('?').unwrap_or((source_path, ""));
-            let (src_bucket, src_key_encoded) = full_key.split_once('/').ok_or_else(|| {
-                S3Error::new(
-                    S3ErrorCode::InvalidArgument,
-                    "Invalid copy source",
-                    StatusCode::BAD_REQUEST,
-                )
-            })?;
-            let src_key = percent_decode_str(src_key_encoded)
-                .decode_utf8_lossy()
-                .to_string();
-
-            let src_meta = state
-                .bucket_meta
-                .get_object(src_bucket, &src_key)
-                .await?
-                .ok_or_else(|| {
-                    S3Error::new(
-                        S3ErrorCode::NoSuchKey,
-                        "Source object not found",
-                        StatusCode::NOT_FOUND,
-                    )
-                })?;
+            let source = resolve_copy_source(&state, &params, copy_source, &headers).await?;
+            let range = match headers.get("x-amz-copy-source-range") {
+                Some(value) => {
+                    let size = state
+                        .storage
+                        .size(&source.bucket, &source.key)
+                        .await
+                        .map_err(S3Error::internal)?;
+                    Some(parse_copy_range(value.to_str().unwrap_or(""), size)?)
+                }
+                None => None,
+            };
 
             let mut wanted = Vec::new();
             want_upload_checksum(&mut wanted, &upload);
             let (size, md5, checksums) = state
                 .storage
-                .copy_to_part(src_bucket, &src_key, upload_id, part_number, &wanted)
+                .copy_to_part(
+                    &source.bucket,
+                    &source.key,
+                    range,
+                    upload_id,
+                    part_number,
+                    &wanted,
+                )
                 .await
                 .map_err(S3Error::internal)?;
 
@@ -744,9 +854,6 @@ pub async fn put_handler(
                 etag: format!("\"{}\"", md5),
             };
             let xml = xml_with_checksums(&response, &checksums)?;
-
-            // Also attach the source object's size to metadata for completeness (not strictly needed)
-            let _ = src_meta.size;
 
             return Ok((
                 StatusCode::OK,
@@ -819,92 +926,8 @@ pub async fn put_handler(
     {
         tracing::info!(bucket = %bucket, key = %key, source = %copy_source, "Copy Object");
 
-        // S3 copy source format: /bucket/key or bucket/key, potentially with ?versionId=...
-        let source_path = copy_source.trim_start_matches('/');
-        let (full_key, _version) = source_path.split_once('?').unwrap_or((source_path, ""));
-
-        let (src_bucket, src_key_encoded) = full_key.split_once('/').ok_or_else(|| {
-            S3Error::new(
-                S3ErrorCode::InvalidArgument,
-                "Invalid copy source",
-                StatusCode::BAD_REQUEST,
-            )
-        })?;
-
-        let src_key = percent_decode_str(src_key_encoded).decode_utf8_lossy();
-
-        let src_meta = state
-            .bucket_meta
-            .get_object(src_bucket, &src_key)
-            .await?
-            .ok_or_else(|| {
-                S3Error::new(
-                    S3ErrorCode::NoSuchKey,
-                    "Source object not found",
-                    StatusCode::NOT_FOUND,
-                )
-            })?;
-
-        // Check copy conditions
-        let src_etag = src_meta.checksum.trim_matches('"').to_string();
-        if let Some(if_match) = headers
-            .get("x-amz-copy-source-if-match")
-            .and_then(|h| h.to_str().ok())
-        {
-            let if_match = if_match.trim_matches('"');
-            if if_match != src_etag {
-                return Err(S3Error::new(
-                    S3ErrorCode::AccessDenied,
-                    "At least one of the preconditions you specified did not hold",
-                    StatusCode::PRECONDITION_FAILED,
-                ));
-            }
-        }
-        if let Some(if_none_match) = headers
-            .get("x-amz-copy-source-if-none-match")
-            .and_then(|h| h.to_str().ok())
-        {
-            let if_none_match = if_none_match.trim_matches('"');
-            if if_none_match == src_etag {
-                return Err(S3Error::new(
-                    S3ErrorCode::AccessDenied,
-                    "At least one of the preconditions you specified did not hold",
-                    StatusCode::PRECONDITION_FAILED,
-                ));
-            }
-        }
-        if let Some(since) = headers
-            .get("x-amz-copy-source-if-unmodified-since")
-            .and_then(|h| h.to_str().ok())
-        {
-            if let Ok(since_dt) = chrono::DateTime::parse_from_rfc2822(since)
-                .or_else(|_| chrono::DateTime::parse_from_str(since, "%a, %d %b %Y %H:%M:%S %Z"))
-            {
-                if src_meta.created_at > since_dt.with_timezone(&chrono::Utc) {
-                    return Err(S3Error::new(
-                        S3ErrorCode::AccessDenied,
-                        "At least one of the preconditions you specified did not hold",
-                        StatusCode::PRECONDITION_FAILED,
-                    ));
-                }
-            }
-        }
-        if let Some(since) = headers
-            .get("x-amz-copy-source-if-modified-since")
-            .and_then(|h| h.to_str().ok())
-        {
-            if let Ok(since_dt) = chrono::DateTime::parse_from_rfc2822(since)
-                .or_else(|_| chrono::DateTime::parse_from_str(since, "%a, %d %b %Y %H:%M:%S %Z"))
-            {
-                if src_meta.created_at <= since_dt.with_timezone(&chrono::Utc) {
-                    return Err(S3Error::new(
-                        S3ErrorCode::AccessDenied,
-                        "At least one of the preconditions you specified did not hold",
-                        StatusCode::PRECONDITION_FAILED,
-                    ));
-                }
-            }
-        }
+        let source = resolve_copy_source(&state, &params, copy_source, &headers).await?;
+        let src_meta = source.meta;
 
         // The copy is one object, however the source was uploaded: it has no
         // parts, and its checksum covers all of it. A composite value is
@@ -926,7 +949,7 @@ pub async fn put_handler(
         };
         let computed = state
             .storage
-            .copy(src_bucket, &src_key, &bucket, &key, &wanted)
+            .copy(&source.bucket, &source.key, &bucket, &key, &wanted)
             .await?;
         if !computed.is_empty() {
             for (hdr, _, _) in CHECKSUM_ALGORITHMS {
@@ -3114,5 +3137,59 @@ mod completion_tests {
         let ask = |name| requested_algorithm(&headers(&[("x-amz-checksum-algorithm", name)]));
         assert_eq!(ask("CRC64NVME").unwrap(), Some("crc64nvme"));
         assert_eq!(code(ask("XXHASH64")), "InvalidArgument");
+    }
+}
+
+#[cfg(test)]
+mod copy_source_tests {
+    use super::*;
+    use axum::http::HeaderMap;
+
+    #[test]
+    fn a_copy_range_must_be_complete_and_inside_the_source() {
+        assert_eq!(parse_copy_range("bytes=0-9", 10).unwrap(), (0, 9));
+        assert_eq!(parse_copy_range("bytes=4-4", 10).unwrap(), (4, 4));
+        for bad in [
+            "bytes=0-10",
+            "bytes=5-4",
+            "bytes=5-",
+            "bytes=-5",
+            "bytes=a-b",
+            "0-5",
+            "",
+            "bytes=0-1,3-4",
+            "bytes=0-99999999999999999999999",
+        ] {
+            assert!(parse_copy_range(bad, 10).is_err(), "{bad:?}");
+        }
+        assert!(parse_copy_range("bytes=0-0", 0).is_err());
+    }
+
+    #[test]
+    fn copy_conditions_compare_etag_and_whole_seconds() {
+        let source = S3ObjectMetadata {
+            bucket: "b".into(),
+            key: "k".into(),
+            size: 1,
+            content_type: String::new(),
+            checksum: "abc".into(),
+            metadata: None,
+            storage_class: None,
+            created_at: "2026-12-26T10:00:00.750Z".parse().unwrap(),
+        };
+        let holds = |name: &'static str, value: &str| {
+            let mut h = HeaderMap::new();
+            h.insert(name, value.parse().unwrap());
+            check_copy_conditions(&h, &source).is_ok()
+        };
+        let same = "Sat, 26 Dec 2026 10:00:00 GMT";
+        let before = "Sat, 26 Dec 2026 09:59:59 GMT";
+        assert!(holds("x-amz-copy-source-if-match", "\"abc\""));
+        assert!(!holds("x-amz-copy-source-if-match", "abd"));
+        assert!(!holds("x-amz-copy-source-if-none-match", "abc"));
+        assert!(holds("x-amz-copy-source-if-unmodified-since", same));
+        assert!(!holds("x-amz-copy-source-if-unmodified-since", before));
+        assert!(!holds("x-amz-copy-source-if-modified-since", same));
+        assert!(holds("x-amz-copy-source-if-modified-since", before));
     }
 }

@@ -38,7 +38,7 @@ integration test suite:
 
 - `CreateMultipartUpload`
 - `UploadPart` — including streaming SigV4 and chunked encoding
-- `UploadPartCopy` — copies an existing object into a multipart part
+- `UploadPartCopy` — copies an existing object, or a byte range of it, into a multipart part
 - `CompleteMultipartUpload` — enforces 5 MB minimum part size (except last), computes multipart ETag, verifies the part list and composes or computes the object checksum
 - `AbortMultipartUpload`
 - `ListParts`
