@@ -74,6 +74,20 @@ s3 s3api get-object --bucket "$BUCKET" --key small.txt "$WORK/selfcopy.out" >/de
 cmp -s "$WORK/small.txt" "$WORK/selfcopy.out" || fail "self-copy changed the object's content"
 ok "self-copy leaves the content intact"
 
+step "CopyObject replaces metadata and tags when told to"
+# Both directives used to be ignored: 200, and the old values stayed.
+s3 s3api copy-object --bucket "$BUCKET" --key small.txt --copy-source "$BUCKET/small.txt" \
+    --metadata-directive REPLACE --metadata colour=blue --content-type text/x-one \
+    --tagging-directive REPLACE --tagging "stage=one" >/dev/null
+s3 s3api copy-object --bucket "$BUCKET" --key small.txt --copy-source "$BUCKET/small.txt" \
+    --metadata-directive REPLACE --metadata shape=round --content-type text/x-two >/dev/null
+got="$(s3 s3api head-object --bucket "$BUCKET" --key small.txt \
+    --query "join('/',[ContentType,to_string(Metadata.shape),to_string(Metadata.colour)])" --output text)"
+[ "$got" = "text/x-two/round/null" ] || fail "metadata after REPLACE: $got"
+got="$(s3 s3api get-object-tagging --bucket "$BUCKET" --key small.txt --query 'TagSet[0].Value' --output text)"
+[ "$got" = "one" ] || fail "tags must survive replacing the metadata, got: $got"
+ok "metadata and tags are replaced independently"
+
 step "Multipart upload (16 MiB forces a real MPU)"
 head -c 16777216 /dev/urandom > "$WORK/big.bin"
 cp_quiet "$WORK/big.bin" "s3://$BUCKET/big.bin" --expected-size 16777216

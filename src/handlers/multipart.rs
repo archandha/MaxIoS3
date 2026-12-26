@@ -287,6 +287,107 @@ fn xml_with_checksums<T: serde::Serialize>(
     ))
 }
 
+/// Where an object's tags are kept in its metadata, as a JSON object.
+const OBJECT_TAGS: &str = "_s3_tags";
+
+/// The metadata a request sets on an object: its x-amz-meta-* headers and the
+/// standard content headers that GET and HEAD return.
+fn metadata_from_headers(headers: &axum::http::HeaderMap) -> HashMap<String, String> {
+    let mut metadata: HashMap<String, String> = headers
+        .iter()
+        .filter(|(k, _)| k.as_str().starts_with("x-amz-meta-"))
+        .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or("").to_string()))
+        .collect();
+    for hdr in [
+        "content-language",
+        "content-disposition",
+        "cache-control",
+        "expires",
+    ] {
+        if let Some(v) = headers.get(hdr).and_then(|h| h.to_str().ok()) {
+            metadata.insert(hdr.to_string(), v.to_string());
+        }
+    }
+    // aws-chunked describes how the upload was framed. The framing is gone
+    // once the body is stored, so a reader must not be told about it.
+    if let Some(v) = headers
+        .get("content-encoding")
+        .and_then(|h| h.to_str().ok())
+    {
+        let encodings: Vec<&str> = v
+            .split(',')
+            .map(str::trim)
+            .filter(|e| !e.is_empty() && !e.eq_ignore_ascii_case("aws-chunked"))
+            .collect();
+        if !encodings.is_empty() {
+            metadata.insert("content-encoding".to_string(), encodings.join(","));
+        }
+    }
+    metadata
+}
+
+/// The x-amz-tagging header, URL-encoded key=value pairs, in stored form.
+fn tags_from_header(headers: &axum::http::HeaderMap) -> Option<String> {
+    let tagging = headers.get("x-amz-tagging")?.to_str().ok()?;
+    let decode = |s: &str| percent_decode_str(s).decode_utf8_lossy().to_string();
+    let tags: HashMap<String, String> = tagging
+        .split('&')
+        .map(|pair| pair.split_once('=').unwrap_or((pair, "")))
+        .map(|(k, v)| (decode(k), decode(v)))
+        .filter(|(k, _)| !k.is_empty())
+        .collect();
+    serde_json::to_string(&tags).ok()
+}
+
+/// Reads a COPY/REPLACE directive; true means REPLACE. COPY is the default.
+fn is_replace(headers: &axum::http::HeaderMap, name: &str) -> Result<bool, S3Error> {
+    match headers.get(name).map(|v| v.to_str().unwrap_or("")) {
+        None | Some("COPY") => Ok(false),
+        Some("REPLACE") => Ok(true),
+        Some(other) => Err(S3Error::new(
+            S3ErrorCode::InvalidArgument,
+            format!("Unknown {name}: {other}"),
+            StatusCode::BAD_REQUEST,
+        )),
+    }
+}
+
+/// Works out the metadata and content type of a copy from the source's and
+/// what the request replaces.
+///
+/// Metadata and tags have a directive each. Checksums follow neither: they
+/// describe the content, which a copy does not change.
+fn copied_metadata(
+    headers: &axum::http::HeaderMap,
+    source: &S3ObjectMetadata,
+) -> Result<(HashMap<String, String>, String), S3Error> {
+    let mut metadata: HashMap<String, String> = source
+        .metadata
+        .as_deref()
+        .and_then(|json| serde_json::from_str(json).ok())
+        .unwrap_or_default();
+    // The copy is one object, however the source was uploaded.
+    metadata.remove("_s3_parts");
+
+    let mut content_type = source.content_type.clone();
+    if is_replace(headers, "x-amz-metadata-directive")? {
+        metadata.retain(|k, _| k.starts_with('_') || k.starts_with("x-amz-checksum-"));
+        metadata.extend(metadata_from_headers(headers));
+        content_type = headers
+            .get("content-type")
+            .and_then(|h| h.to_str().ok())
+            .unwrap_or("application/octet-stream")
+            .to_string();
+    }
+    if is_replace(headers, "x-amz-tagging-directive")? {
+        metadata.remove(OBJECT_TAGS);
+        if let Some(tags) = tags_from_header(headers) {
+            metadata.insert(OBJECT_TAGS.to_string(), tags);
+        }
+    }
+    Ok((metadata, content_type))
+}
+
 /// The object a copy reads from, once the request is known to be allowed to.
 struct CopySource {
     bucket: String,
@@ -929,15 +1030,10 @@ pub async fn put_handler(
         let source = resolve_copy_source(&state, &params, copy_source, &headers).await?;
         let src_meta = source.meta;
 
-        // The copy is one object, however the source was uploaded: it has no
-        // parts, and its checksum covers all of it. A composite value is
-        // therefore replaced by the full-object one, which has to be computed.
-        let mut metadata: HashMap<String, String> = src_meta
-            .metadata
-            .as_deref()
-            .and_then(|json| serde_json::from_str(json).ok())
-            .unwrap_or_default();
-        metadata.remove("_s3_parts");
+        let (mut metadata, content_type) = copied_metadata(&headers, &src_meta)?;
+
+        // Without parts, the checksum has to cover the whole object. A
+        // composite value is therefore replaced by one that is computed here.
         let composite = metadata.get(CHECKSUM_TYPE).is_some_and(|t| t == COMPOSITE);
         let wanted: Vec<Wanted> = match requested_algorithm(&headers)? {
             Some(algo) => vec![(algo, None)],
@@ -973,7 +1069,7 @@ pub async fn put_handler(
                 bucket: bucket.clone(),
                 key: key.clone(),
                 size: src_meta.size,
-                content_type: src_meta.content_type,
+                content_type,
                 checksum: src_meta.checksum.clone(),
                 metadata: serde_json::to_string(&metadata).ok(),
                 storage_class,
@@ -1180,23 +1276,7 @@ pub async fn put_handler(
                 }
             }
 
-            let mut metadata: HashMap<String, String> = headers
-                .iter()
-                .filter(|(k, _)| k.as_str().starts_with("x-amz-meta-"))
-                .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or("").to_string()))
-                .collect();
-            // Store standard content headers so they're returned on GET/HEAD
-            for hdr in &[
-                "content-language",
-                "content-disposition",
-                "content-encoding",
-                "cache-control",
-                "expires",
-            ] {
-                if let Some(v) = headers.get(*hdr).and_then(|h| h.to_str().ok()) {
-                    metadata.insert(hdr.to_string(), v.to_string());
-                }
-            }
+            let mut metadata = metadata_from_headers(&headers);
             // Store the checksums so GET, HEAD and GetObjectAttributes can
             // return them. provided_checksums already holds whatever arrived,
             // header or trailer, so a trailing checksum is kept too.
@@ -1208,31 +1288,8 @@ pub async fn put_handler(
             if !provided_checksums.is_empty() {
                 metadata.insert(CHECKSUM_TYPE.to_string(), FULL_OBJECT.to_string());
             }
-            // Parse x-amz-tagging header (URL-encoded key=value pairs) and store as _s3_tags
-            if let Some(tagging) = headers.get("x-amz-tagging").and_then(|h| h.to_str().ok()) {
-                let tags: HashMap<String, String> = tagging
-                    .split('&')
-                    .filter_map(|pair| {
-                        let mut parts = pair.splitn(2, '=');
-                        let k = parts.next().map(|s| {
-                            percent_encoding::percent_decode_str(s)
-                                .decode_utf8_lossy()
-                                .to_string()
-                        })?;
-                        let v = parts.next().unwrap_or("").to_string();
-                        let v = percent_encoding::percent_decode_str(&v)
-                            .decode_utf8_lossy()
-                            .to_string();
-                        if k.is_empty() {
-                            None
-                        } else {
-                            Some((k, v))
-                        }
-                    })
-                    .collect();
-                if let Ok(tags_json) = serde_json::to_string(&tags) {
-                    metadata.insert("_s3_tags".to_string(), tags_json);
-                }
+            if let Some(tags) = tags_from_header(&headers) {
+                metadata.insert(OBJECT_TAGS.to_string(), tags);
             }
             let metadata_json = serde_json::to_string(&metadata).ok();
 
@@ -1981,23 +2038,7 @@ pub async fn post_handler(
 
     // 2. Proceed with Logic
     if query_map.contains_key("uploads") {
-        let mut metadata: HashMap<String, String> = headers
-            .iter()
-            .filter(|(k, _)| k.as_str().starts_with("x-amz-meta-"))
-            .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or("").to_string()))
-            .collect();
-        // Store standard content headers so they're preserved in the final object
-        for hdr in &[
-            "content-language",
-            "content-disposition",
-            "content-encoding",
-            "cache-control",
-            "expires",
-        ] {
-            if let Some(v) = headers.get(*hdr).and_then(|h| h.to_str().ok()) {
-                metadata.insert(hdr.to_string(), v.to_string());
-            }
-        }
+        let mut metadata = metadata_from_headers(&headers);
         let checksum_type = headers.get(CHECKSUM_TYPE).and_then(|h| h.to_str().ok());
         let checksum_spec = match (requested_algorithm(&headers)?, checksum_type) {
             (Some(algo), kind) => {
@@ -3191,5 +3232,78 @@ mod copy_source_tests {
         assert!(!holds("x-amz-copy-source-if-unmodified-since", before));
         assert!(!holds("x-amz-copy-source-if-modified-since", same));
         assert!(holds("x-amz-copy-source-if-modified-since", before));
+    }
+
+    fn request(pairs: &[(&'static str, &'static str)]) -> HeaderMap {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.parse().unwrap(), v.parse().unwrap()))
+            .collect()
+    }
+
+    #[test]
+    fn directives_replace_metadata_and_tags_independently() {
+        let source = S3ObjectMetadata {
+            bucket: "b".into(),
+            key: "k".into(),
+            size: 1,
+            content_type: "text/plain".into(),
+            checksum: "abc".into(),
+            metadata: Some(
+                r#"{"x-amz-meta-old":"1","cache-control":"no-cache","_s3_tags":"{}","_s3_parts":"[]",
+                    "x-amz-checksum-crc32":"DUoRhQ==","x-amz-checksum-type":"FULL_OBJECT"}"#
+                    .into(),
+            ),
+            storage_class: None,
+            created_at: chrono::Utc::now(),
+        };
+        let keys = |m: &HashMap<String, String>| {
+            let mut k: Vec<_> = m.keys().cloned().collect();
+            k.sort();
+            k.join(" ")
+        };
+
+        // New values without a directive are ignored, as in S3.
+        let headers = request(&[("x-amz-meta-new", "2"), ("content-type", "text/html")]);
+        let (m, content_type) = copied_metadata(&headers, &source).unwrap();
+        assert_eq!(content_type, "text/plain");
+        assert_eq!(
+            keys(&m),
+            "_s3_tags cache-control x-amz-checksum-crc32 x-amz-checksum-type x-amz-meta-old"
+        );
+
+        let headers = request(&[
+            ("x-amz-metadata-directive", "REPLACE"),
+            ("x-amz-meta-new", "2"),
+        ]);
+        let (m, content_type) = copied_metadata(&headers, &source).unwrap();
+        assert_eq!(content_type, "application/octet-stream");
+        assert_eq!(
+            keys(&m),
+            "_s3_tags x-amz-checksum-crc32 x-amz-checksum-type x-amz-meta-new"
+        );
+
+        let headers = request(&[
+            ("x-amz-tagging-directive", "REPLACE"),
+            ("x-amz-tagging", "a%20b=c%26d&e"),
+        ]);
+        let (m, _) = copied_metadata(&headers, &source).unwrap();
+        assert_eq!(m["x-amz-meta-old"], "1");
+        let tags: HashMap<String, String> = serde_json::from_str(&m[OBJECT_TAGS]).unwrap();
+        assert_eq!((tags["a b"].as_str(), tags["e"].as_str()), ("c&d", ""));
+
+        let bad = request(&[("x-amz-metadata-directive", "replace")]);
+        assert!(copied_metadata(&bad, &source).is_err());
+    }
+
+    #[test]
+    fn the_transfer_framing_is_not_stored_as_content_encoding() {
+        let stored = |v| {
+            metadata_from_headers(&request(&[("content-encoding", v)])).remove("content-encoding")
+        };
+        assert_eq!(stored("aws-chunked"), None);
+        assert_eq!(stored("aws-chunked, gzip").as_deref(), Some("gzip"));
+        assert_eq!(stored("gzip,aws-chunked").as_deref(), Some("gzip"));
+        assert_eq!(stored("gzip").as_deref(), Some("gzip"));
     }
 }
