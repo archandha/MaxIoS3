@@ -334,6 +334,10 @@ is the obvious shape.
 
 ## S3 Select ignores most of the serialization options
 
+One behaviour that is deliberate rather than missing -- CSV whitespace is not
+trimmed -- is written up in `s3-compatibility.md`, because it changes what a
+`WHERE` clause matches.
+
 Quoted CSV is now parsed and written correctly, with `"` as the quote character
 and `""` as the escape, which is the default and what every ordinary client
 sends. Everything else in `CSVInputSerialization` and `CSVOutputSerialization`

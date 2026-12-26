@@ -2253,6 +2253,38 @@ mod csv_tests {
         assert_eq!(String::from_utf8(out).unwrap(), "\"x, y\"\n");
     }
 
+    /// Whitespace around an unquoted value is part of that value, so a WHERE
+    /// clause has to match it. This used to be hidden by a trim on every field,
+    /// which also ate whitespace inside quotes. Documented in
+    /// doc/s3-compatibility.md because it will surprise anyone testing.
+    #[test]
+    fn unquoted_whitespace_counts_in_a_where_clause() {
+        let data = "a,b\n x,1\nx,2\n";
+        // ' x' is not 'x'.
+        let out = process_csv_select(
+            data,
+            "select b from S3Object where a = 'x'",
+            "USE",
+            ",",
+            "\n",
+            ",",
+            "\n",
+        );
+        assert_eq!(String::from_utf8(out).unwrap(), "2\n");
+
+        // Matching it means asking for the space.
+        let out = process_csv_select(
+            data,
+            "select b from S3Object where a = ' x'",
+            "USE",
+            ",",
+            "\n",
+            ",",
+            "\n",
+        );
+        assert_eq!(String::from_utf8(out).unwrap(), "1\n");
+    }
+
     #[test]
     fn a_where_clause_matches_the_unquoted_value() {
         let data = "a,b\n\"x, y\",1\nz,2\n";
