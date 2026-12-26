@@ -1396,16 +1396,27 @@ async fn select_object_content(
         .map_err(S3Error::internal)?;
     let body_str = std::str::from_utf8(&body_bytes).map_err(S3Error::internal)?;
 
-    // Extract fields from XML using quick_xml
+    // Extract fields from XML using quick_xml.
+    //
+    // Every one of these starts empty. The text events are appended, not
+    // assigned, because an entity reference splits the surrounding text into
+    // several events -- so seeding a delimiter with its default would append
+    // the client's value to that default: a request that spells out
+    // `<FieldDelimiter>,</FieldDelimiter>` would end up splitting on ",,".
+    // process_csv_select applies the defaults for whatever stays empty.
     let mut expression = String::new();
     let mut file_header_info = String::new();
-    let mut in_field_delim = String::from(",");
-    let mut in_record_delim = String::from("\n");
-    let mut out_field_delim = String::from(",");
-    let mut out_record_delim = String::from("\n");
+    let mut in_field_delim = String::new();
+    let mut in_record_delim = String::new();
+    let mut out_field_delim = String::new();
+    let mut out_record_delim = String::new();
 
     let mut reader = quick_xml::Reader::from_str(body_str);
-    reader.config_mut().trim_text(true);
+    // trim_text would discard a delimiter that is whitespace -- a tab or a
+    // newline is a legitimate one, and dropping it silently falls back to the
+    // default. Text outside a known element is ignored anyway, because
+    // current_tag is cleared on every End event.
+    reader.config_mut().trim_text(false);
     let mut current_tag = String::new();
     let mut in_input = false;
     let mut in_output = false;
@@ -1481,6 +1492,13 @@ async fn select_object_content(
             _ => {}
         }
     }
+
+    // With trim_text off, a pretty-printed request leaves the SQL surrounded by
+    // whitespace. The expression parser expects it to start at "SELECT ", so it
+    // is trimmed here rather than in the reader, where it would also strip the
+    // delimiters.
+    let expression = expression.trim().to_string();
+    let file_header_info = file_header_info.trim().to_string();
 
     // Read the S3 object
     let obj_body = state.storage.get(&bucket, &key).await.map_err(|_| {
@@ -2203,6 +2221,133 @@ mod csv_tests {
         // A comma is harmless when the output delimiter is a pipe.
         assert_eq!(format_csv_field("a,b", "|", "\n"), "a,b");
         assert_eq!(format_csv_field("a|b", "|", "\n"), "\"a|b\"");
+    }
+
+    // ── Serialization fields from the request XML ─────────────────────────────
+
+    /// The handler's parse state, so these tests exercise the same accumulation
+    /// the XML reader drives.
+    #[derive(Default)]
+    struct SelectFields {
+        expression: String,
+        file_header_info: String,
+        in_field_delim: String,
+        in_record_delim: String,
+        out_field_delim: String,
+        out_record_delim: String,
+    }
+
+    impl SelectFields {
+        fn feed(&mut self, tag: &str, in_input: bool, in_output: bool, text: &str) {
+            super::append_select_field(
+                tag,
+                in_input,
+                in_output,
+                text,
+                &mut self.expression,
+                &mut self.file_header_info,
+                &mut self.in_field_delim,
+                &mut self.in_record_delim,
+                &mut self.out_field_delim,
+                &mut self.out_record_delim,
+            );
+        }
+    }
+
+    /// Regression: the delimiters used to be seeded with their defaults while
+    /// the reader appends to them, so a request that spelled out
+    /// `<FieldDelimiter>,</FieldDelimiter>` -- which every AWS SDK does -- ended
+    /// up splitting on ",,". Nothing split, and `SELECT *` returned each whole
+    /// record as a single field.
+    ///
+    /// They must start empty; process_csv_select supplies the defaults.
+    #[test]
+    fn an_explicit_delimiter_is_not_appended_to_a_default() {
+        let mut f = SelectFields::default();
+        f.feed("FieldDelimiter", true, false, ",");
+        f.feed("RecordDelimiter", true, false, "\n");
+        assert_eq!(f.in_field_delim, ",", "delimiter must not be doubled");
+        assert_eq!(f.in_record_delim, "\n");
+
+        // And the empty default still resolves to a comma downstream.
+        let out = process_csv_select(
+            "a,b\nc,d\n",
+            "select * from S3Object",
+            "NONE",
+            &f.in_field_delim,
+            &f.in_record_delim,
+            "",
+            "",
+        );
+        assert_eq!(String::from_utf8(out).unwrap(), "a,b\nc,d\n");
+    }
+
+    #[test]
+    fn an_absent_delimiter_falls_back_to_the_default() {
+        let f = SelectFields::default();
+        let out = process_csv_select(
+            "a,b\n",
+            "select * from S3Object",
+            "NONE",
+            &f.in_field_delim,
+            &f.in_record_delim,
+            &f.out_field_delim,
+            &f.out_record_delim,
+        );
+        assert_eq!(String::from_utf8(out).unwrap(), "a,b\n");
+    }
+
+    /// A tab or any other whitespace delimiter has to survive. The reader used
+    /// to trim text nodes, which dropped it and silently fell back to a comma.
+    #[test]
+    fn a_whitespace_delimiter_survives() {
+        let mut f = SelectFields::default();
+        f.feed("FieldDelimiter", true, false, "\t");
+        assert_eq!(f.in_field_delim, "\t");
+
+        let out = process_csv_select(
+            "a\tb\tc\n",
+            "select _2 from S3Object",
+            "NONE",
+            &f.in_field_delim,
+            "",
+            "",
+            "",
+        );
+        assert_eq!(String::from_utf8(out).unwrap(), "b\n");
+    }
+
+    /// A multi-byte delimiter, as Mint's aws-sdk-go-v2 test uses.
+    #[test]
+    fn a_multi_byte_delimiter_works() {
+        let mut f = SelectFields::default();
+        f.feed("FieldDelimiter", true, false, "\u{2566}");
+        let out = process_csv_select(
+            "\"2011\"\u{2566}\"FEMALE\"\u{2566}\"SOPHIA\"\n",
+            "select s._1 from S3Object s",
+            "NONE",
+            &f.in_field_delim,
+            "",
+            "",
+            "",
+        );
+        assert_eq!(String::from_utf8(out).unwrap(), "2011\n");
+    }
+
+    /// An entity reference splits the text into several events, which is why
+    /// the reader appends. That must keep working.
+    #[test]
+    fn an_expression_split_across_events_is_reassembled() {
+        let mut f = SelectFields::default();
+        f.feed(
+            "Expression",
+            false,
+            false,
+            "select a from S3Object where b ",
+        );
+        f.feed("Expression", false, false, ">");
+        f.feed("Expression", false, false, " 5");
+        assert_eq!(f.expression, "select a from S3Object where b > 5");
     }
 
     // ── End to end ────────────────────────────────────────────────────────────
