@@ -221,6 +221,11 @@ pub trait StorageEngine: Send + Sync {
 
     /// Cleans up temporary files after a multipart upload.
     async fn cleanup_multipart(&self, upload_id: &str) -> Result<()>;
+
+    /// Removes staged data nobody has written to for at least `idle`. It is
+    /// left behind when the server dies in the middle of an upload or a copy.
+    /// Returns how many files were removed.
+    async fn cleanup_staged(&self, idle: std::time::Duration) -> Result<usize>;
 }
 
 /// A filesystem implementation of the StorageEngine.
@@ -579,6 +584,31 @@ impl StorageEngine for FileSystemStorage {
             tokio::fs::remove_dir_all(upload_path).await?;
         }
         Ok(())
+    }
+
+    async fn cleanup_staged(&self, idle: std::time::Duration) -> Result<usize> {
+        let mut removed = 0;
+        let mut entries = tokio::fs::read_dir(&self.temp).await?;
+        while let Some(entry) = entries.next_entry().await? {
+            // Everything else in here belongs to a multipart upload.
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if !name.starts_with("put-") && !name.starts_with("copy-") {
+                continue;
+            }
+            // An upload may well finish while this runs, and its file be gone.
+            let Ok(meta) = entry.metadata().await else {
+                continue;
+            };
+            let unused = meta.modified()?.elapsed().unwrap_or_default();
+            if meta.is_file()
+                && unused >= idle
+                && tokio::fs::remove_file(entry.path()).await.is_ok()
+            {
+                removed += 1;
+            }
+        }
+        Ok(removed)
     }
 }
 
@@ -1067,6 +1097,27 @@ mod tests {
         let body = storage.get("bkt", "assembled").await.unwrap();
         let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
         assert_eq!(&bytes[..], b"part1part2part3");
+    }
+
+    #[tokio::test]
+    async fn only_abandoned_staged_files_are_cleaned_up() {
+        let (storage, dir) = make_storage();
+        let temp = dir.path().join(".temp");
+        let day = std::time::Duration::from_secs(86_400);
+        for (name, age) in [
+            ("put-old", day * 2),
+            ("copy-old", day * 2),
+            ("put-new", day / 2),
+        ] {
+            let file = std::fs::File::create(temp.join(name)).unwrap();
+            file.set_modified(std::time::SystemTime::now() - age)
+                .unwrap();
+        }
+        std::fs::create_dir(temp.join("some-upload")).unwrap();
+
+        assert_eq!(storage.cleanup_staged(day).await.unwrap(), 2);
+        assert!(temp.join("put-new").exists());
+        assert!(temp.join("some-upload").exists());
     }
 
     #[tokio::test]

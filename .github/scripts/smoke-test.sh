@@ -517,6 +517,14 @@ fi
 ok "ListParts requires a signature"
 
 s3 s3api abort-multipart-upload --bucket "$MP_BUCKET" --key a.bin --upload-id "$UPLOAD_ID"
+
+# The prefix went into a LIKE pattern, where _ stands for any character.
+for k in p_1 pa1 P_1; do s3 s3api create-multipart-upload --bucket "$MP_BUCKET" --key "$k" >/dev/null; done
+got="$(s3 s3api list-multipart-uploads --bucket "$MP_BUCKET" --prefix p_ --query 'Uploads[].Key' --output text)"
+[ "$got" = "p_1" ] || fail "uploads with the prefix p_ should be p_1, got: $got"
+ok "uploads are listed by their exact prefix"
+s3 s3api list-multipart-uploads --bucket "$MP_BUCKET" --query 'Uploads[].[Key,UploadId]' --output text |
+	while read -r k id; do s3 s3api abort-multipart-upload --bucket "$MP_BUCKET" --key "$k" --upload-id "$id"; done
 s3 s3 rb "s3://$MP_BUCKET" >/dev/null
 
 step "UploadPartCopy honours the range and the source's policy"

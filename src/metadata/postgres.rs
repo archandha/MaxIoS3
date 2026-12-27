@@ -545,10 +545,10 @@ impl MultipartMetadataEngine for PostgresMetadata {
     ) -> Result<Vec<crate::metadata::multipart::MultipartUploadSummary>> {
         let rows = sqlx::query(
             "SELECT upload_id, bucket, key, storage_class, created_at
-             FROM multipart_uploads WHERE bucket = $1 AND key LIKE $2",
+             FROM multipart_uploads WHERE bucket = $1 AND starts_with(key, $2)",
         )
         .bind(bucket)
-        .bind(format!("{}%", prefix))
+        .bind(prefix)
         .fetch_all(&self.pool)
         .await?;
 
