@@ -151,25 +151,7 @@ pub async fn get_object(
                     if let Some(parts_str) = mmap.get("_s3_parts") {
                         if let Ok(parts) = serde_json::from_str::<Vec<serde_json::Value>>(parts_str)
                         {
-                            let part_entries: String = parts
-                                .iter()
-                                .map(|p| {
-                                    let num =
-                                        p.get("part_number").and_then(|v| v.as_u64()).unwrap_or(0);
-                                    let sz = p.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
-                                    let sums: crate::checksum::Checksums = p
-                                        .get("checksums")
-                                        .and_then(|v| serde_json::from_value(v.clone()).ok())
-                                        .unwrap_or_default();
-                                    format!(
-                                        "<Part><PartNumber>{}</PartNumber><Size>{}</Size>{}</Part>",
-                                        num,
-                                        sz,
-                                        crate::checksum::to_xml(&sums)
-                                    )
-                                })
-                                .collect();
-                            format!("<ObjectParts><TotalPartsCount>{}</TotalPartsCount>{}</ObjectParts>", parts.len(), part_entries)
+                            object_parts_xml(&parts, &headers)?
                         } else {
                             String::new()
                         }
@@ -790,8 +772,99 @@ pub async fn delete_object(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Renders the ObjectParts element of GetObjectAttributes: the page of parts
+/// that x-amz-max-parts and x-amz-part-number-marker ask for.
+fn object_parts_xml(parts: &[serde_json::Value], headers: &HeaderMap) -> Result<String, S3Error> {
+    /// The most S3 returns at once, and what it returns by default.
+    const MAX_PARTS: u64 = 1000;
+    let number = |name: &str| match headers.get(name) {
+        None => Ok(None),
+        Some(v) => v
+            .to_str()
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(Some)
+            .ok_or_else(|| {
+                S3Error::new(
+                    S3ErrorCode::InvalidArgument,
+                    format!("{name} must be a non-negative integer"),
+                    StatusCode::BAD_REQUEST,
+                )
+            }),
+    };
+    let max_parts = number("x-amz-max-parts")?
+        .unwrap_or(MAX_PARTS)
+        .min(MAX_PARTS);
+    let marker = number("x-amz-part-number-marker")?.unwrap_or(0);
+
+    let field = |part: &serde_json::Value, name: &str| part[name].as_u64().unwrap_or(0);
+    let mut rest: Vec<_> = parts
+        .iter()
+        .filter(|p| field(p, "part_number") > marker)
+        .collect();
+    rest.sort_by_key(|p| field(p, "part_number"));
+    let truncated = rest.len() as u64 > max_parts;
+    rest.truncate(max_parts as usize);
+    let next_marker = rest.last().map_or(marker, |p| field(p, "part_number"));
+
+    // The SDKs call the count TotalPartsCount, but on the wire it is this.
+    let mut xml = format!(
+        "<ObjectParts><PartsCount>{}</PartsCount><PartNumberMarker>{}</PartNumberMarker>\
+         <NextPartNumberMarker>{}</NextPartNumberMarker><MaxParts>{}</MaxParts>\
+         <IsTruncated>{}</IsTruncated>",
+        parts.len(),
+        marker,
+        next_marker,
+        max_parts,
+        truncated
+    );
+    for part in rest {
+        let sums: crate::checksum::Checksums =
+            serde_json::from_value(part["checksums"].clone()).unwrap_or_default();
+        xml.push_str(&format!(
+            "<Part><PartNumber>{}</PartNumber><Size>{}</Size>{}</Part>",
+            field(part, "part_number"),
+            field(part, "size"),
+            crate::checksum::to_xml(&sums)
+        ));
+    }
+    xml.push_str("</ObjectParts>");
+    Ok(xml)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn object_parts_are_paged() {
+        let parts: Vec<serde_json::Value> =
+            serde_json::from_str(r#"[{"part_number":1,"size":10},{"part_number":3,"size":5},{"part_number":4,"size":2}]"#)
+                .unwrap();
+        let page = |pairs: &[(&'static str, &'static str)]| {
+            let headers = pairs
+                .iter()
+                .map(|(k, v)| (k.parse().unwrap(), v.parse().unwrap()))
+                .collect();
+            object_parts_xml(&parts, &headers)
+        };
+        let all = page(&[]).unwrap();
+        assert!(all.starts_with("<ObjectParts><PartsCount>3</PartsCount>"));
+        assert!(all.contains("<IsTruncated>false</IsTruncated>"));
+        assert_eq!(all.matches("<Part>").count(), 3);
+
+        let first = page(&[("x-amz-max-parts", "2")]).unwrap();
+        assert!(first.contains("<NextPartNumberMarker>3</NextPartNumberMarker>"));
+        assert!(first.contains("<IsTruncated>true</IsTruncated>"));
+        assert_eq!(first.matches("<Part>").count(), 2);
+
+        let last = page(&[("x-amz-max-parts", "2"), ("x-amz-part-number-marker", "3")]).unwrap();
+        assert!(last.contains("<PartsCount>3</PartsCount>"));
+        assert!(last.contains("<IsTruncated>false</IsTruncated>"));
+        assert!(last.contains("<Part><PartNumber>4</PartNumber><Size>2</Size></Part>"));
+        assert_eq!(last.matches("<Part>").count(), 1);
+
+        assert!(page(&[("x-amz-max-parts", "many")]).is_err());
+    }
+
     use super::*;
 
     fn metadata(parts: &str) -> String {
