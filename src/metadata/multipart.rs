@@ -41,6 +41,7 @@ pub struct MultipartUploadSummary {
     pub upload_id: String,
     pub bucket: String,
     pub key: String,
+    pub storage_class: Option<String>,
     pub initiated: chrono::DateTime<chrono::Utc>,
 }
 

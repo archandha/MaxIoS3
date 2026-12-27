@@ -488,7 +488,7 @@ impl MultipartMetadataEngine for SqliteMetadata {
         prefix: &str,
     ) -> Result<Vec<crate::metadata::multipart::MultipartUploadSummary>> {
         let rows = sqlx::query(
-            "SELECT upload_id, bucket, key, created_at FROM multipart_uploads WHERE bucket = ? AND key LIKE ?"
+            "SELECT upload_id, bucket, key, storage_class, created_at FROM multipart_uploads WHERE bucket = ? AND key LIKE ?"
         )
         .bind(bucket)
         .bind(format!("{}%", prefix))
@@ -501,6 +501,7 @@ impl MultipartMetadataEngine for SqliteMetadata {
                 upload_id: r.get("upload_id"),
                 bucket: r.get("bucket"),
                 key: r.get("key"),
+                storage_class: r.get("storage_class"),
                 initiated: r.get("created_at"),
             })
             .collect())
