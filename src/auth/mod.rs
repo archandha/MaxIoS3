@@ -370,6 +370,39 @@ impl SignatureValidator {
         Ok(hmac.finalize().into_bytes().to_vec())
     }
 
+    /// Validates the signature of a form upload: an HMAC over the policy
+    /// document in its base64 form, exactly as it was sent.
+    pub fn validate_post_policy(
+        &self,
+        policy: &str,
+        credential_scope: &str,
+        signature: &str,
+        secret_key: &str,
+    ) -> bool {
+        // Only a signature made for S3 counts, whatever else shares the key.
+        let scope: Vec<&str> = credential_scope.split('/').collect();
+        if !matches!(scope[..], [_, _, "s3", "aws4_request"]) {
+            return false;
+        }
+        self.get_signing_key(credential_scope, secret_key)
+            .and_then(|key| self.hmac_sign(&key, policy.as_bytes()))
+            .is_ok_and(|mac| signatures_match(hex::encode(mac).as_bytes(), signature.as_bytes()))
+    }
+
+    /// The same for the legacy AWS Signature Version 2.
+    pub fn validate_post_policy_sigv2(
+        &self,
+        policy: &str,
+        signature: &str,
+        secret_key: &str,
+    ) -> bool {
+        Hmac::<sha1::Sha1>::new_from_slice(secret_key.as_bytes()).is_ok_and(|mut mac| {
+            mac.update(policy.as_bytes());
+            let calculated = BASE64_STANDARD.encode(mac.finalize().into_bytes());
+            signatures_match(calculated.as_bytes(), signature.as_bytes())
+        })
+    }
+
     /// Validates a SigV2 presigned URL (legacy AWS Signature Version 2)
     /// String-to-sign: METHOD\n\n\nExpires\n/path
     pub fn validate_sigv2_presigned(

@@ -48,7 +48,7 @@ integration test suite:
 ### Presigned requests
 
 - Presigned GET and PUT (query-string authentication)
-- Presigned POST (form-based upload with policy document)
+- Presigned POST: form uploads authorised by a signed policy document (SigV4 and SigV2), including `${filename}`, `content-length-range`, `success_action_status` and `success_action_redirect`. The `tagging` field is not supported
 
 ### Authentication & authorization
 
