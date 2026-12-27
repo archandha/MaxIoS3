@@ -42,41 +42,38 @@ Mint ships with the following test suites, each exercising the server through a 
 | `versioning` | S3 bucket versioning API |
 | `s3select` | S3 Select (SQL queries on objects) |
 
-### Current Results (as of 2026-04-04)
+### Current Results (as of 2026-12-27)
 
-11 out of 13 runnable suites pass completely. The two remaining failures are not caused by server bugs — see the notes below.
+A full run (`MINT_MODE=full`): 572 passed, 9 failed, 68 skipped. Only compare
+runs of the same mode, `core` contains far fewer tests.
 
-| Suite | Status | Notes |
-|-------|--------|-------|
-| `healthcheck` | PASS | |
-| `awscli` | PASS | |
-| `aws-sdk-go-v2` | PASS | |
-| `aws-sdk-java-v2` | PASS | |
-| `aws-sdk-php` | PASS | |
-| `aws-sdk-ruby` | PASS | |
-| `minio-go` | PASS | |
-| `minio-js` | PASS | |
-| `minio-py` | PASS | |
-| `s3cmd` | PASS | |
-| `versioning` | PASS | All versioning tests skipped (`NA`) — server returns `NotImplemented`; the SDK sets `isVersioningSupported=false` and skips all versioning tests gracefully |
-| `mc` | FAIL (1 test) | `test_admin_users` fails — see note below |
-| `minio-java` | FAIL (1 test) | `getBucketCors` fails — see note below |
-| `s3select` | not run | Requires a full SQL engine (aggregates, JSON input, date functions). Too complex for the current scope. |
+| Suite | Passed | Failed | Skipped | Notes |
+|-------|-------:|-------:|--------:|-------|
+| `aws-sdk-go-v2` | 24 | 0 | 0 | |
+| `aws-sdk-java-v2` | – | – | – | The suite ends without recording a single result, so it says nothing |
+| `aws-sdk-php` | 13 | 0 | 0 | |
+| `aws-sdk-ruby` | 13 | 0 | 0 | |
+| `awscli` | 18 | 0 | 0 | |
+| `healthcheck` | 6 | 0 | 0 | |
+| `mc` | 28 | 1 | 0 | |
+| `minio-go` | 115 | 3 | 27 | |
+| `minio-java` | 86 | 3 | 23 | |
+| `minio-js` | 247 | 0 | 0 | |
+| `minio-py` | 14 | 1 | 0 | |
+| `s3cmd` | 8 | 0 | 0 | |
+| `s3select` | 0 | 1 | 0 | Stops at its first failure |
+| `versioning` | 0 | 0 | 18 | Bucket versioning is not implemented |
 
-### Known Unfixable Failures
+### The remaining failures
 
-#### `minio-java` — `getBucketCors`
+| Test | Reason |
+|------|--------|
+| `mc` `test_admin_users` | Needs MinIO's own admin API, which is not part of S3 and a non-goal |
+| `minio-go` `CopyObjectWithChecksums` (2) | The checksum the test expects does not belong to the random data in the image |
+| `minio-go` `SetBucketCors` | CORS rules are stored but not applied, so a preflight `OPTIONS` request gets 405 |
+| `minio-java` `listenBucketNotification` | Signs repeated query parameters against the specification, see [s3-compatibility.md](s3-compatibility.md) |
+| `minio-java` `putObject` | Uses the storage class `INVALID`, which is refused with `InvalidArgument` |
+| `minio-java` `putObjectFanOut` | MinIO extension, not implemented |
+| `minio-py` `test_negative_put_object_with_path_segment` | Expects another error than `InvalidKey` for a key with a leading `/` |
+| `s3select` | Serialization options and most of the SQL dialect are missing, see the [road map](roadmap.md) |
 
-**Root cause: MinIO Java SDK bug, not a server bug.**
-
-The test calls `setBucketCors()` (which passes) and then `getBucketCors()`, expecting to round-trip the configuration. The SDK's `CORSConfiguration` class has no `equals()` implementation, so `assertEquals(expected, actual)` always throws `AssertionFailedError` — regardless of what the server returns. This error extends `Error` (not `Exception`), so it bypasses the SDK's normal error-handling path and surfaces as an unrecoverable failure.
-
-Returning the correct CORS XML from the server makes no difference: the test cannot pass until the MinIO Java SDK adds an `equals()` method to `CORSConfiguration`. This is confirmed by the fact that `setBucketCors()` passes consistently and the server correctly stores and retrieves the CORS config (verified via `awscli` and `aws-sdk-go-v2` tests, both of which test CORS and pass).
-
-#### `mc` — `test_admin_users`
-
-**Root cause: MinIO proprietary admin API, not part of the S3 standard.**
-
-The `test_admin_users` test uses the MinIO-specific admin API (`/minio/v1/admin/user/add`, `/minio/v1/admin/user/list`, etc.) to create a user named `foo` and then verify it appears in the user list. This API is a MinIO extension with no S3 equivalent and no public specification. Implementing it would require adding a separate admin authentication layer and user management subsystem outside the core S3 protocol scope.
-
-All other `mc` tests pass, covering object operations, pre-signed URLs, mirroring, directory copies, and more.

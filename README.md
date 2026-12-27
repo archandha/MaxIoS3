@@ -71,12 +71,12 @@ When both variables are set the server switches to HTTPS automatically.
 
 ## S3 Compatibility
 
-MaxIOs3 passes **11 of 13** MinIO Mint integration test suites (see
-[doc/Other_testing.md](doc/Other_testing.md) for the full breakdown). The two
-remaining failures are not fixable server-side:
-
-- **minio-java `getBucketCors`** — Java SDK bug: `CORSConfiguration` has no `equals()` method
-- **mc `test_admin_users`** — requires the MinIO proprietary admin API, not part of S3
+MaxIOs3 is tested against [MinIO Mint](https://github.com/minio/mint), which
+drives the server with the AWS and MinIO clients. The full run passes 572 tests
+and fails 9; none of the AWS SDK or CLI suites reports a failure. See
+[doc/Other_testing.md](doc/Other_testing.md) for the results of each suite and
+the reason for every failure, and
+[doc/s3-compatibility.md](doc/s3-compatibility.md) for deliberate deviations.
 
 ## License & Disclaimer
 This project is licensed under the GNU Affero General Public License v3.0 (AGPLv3). See the 
