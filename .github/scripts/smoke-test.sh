@@ -354,6 +354,9 @@ expect "HeadObject" "$COMPOSITE-2/COMPOSITE" "$(mpu head-object --checksum-mode 
 expect "GetObjectAttributes" "$COMPOSITE/$SUM2" "$(mpu get-object-attributes \
 	--object-attributes Checksum ObjectParts \
 	--query "join('/',[Checksum.ChecksumSHA256,ObjectParts.Parts[1].ChecksumSHA256])" --output text)"
+# The count was sent under a name no client looks for, and paging was ignored.
+expect "GetObjectAttributes, first page" "2/1/true" "$(mpu get-object-attributes \
+	--object-attributes ObjectParts --max-parts 1 --query "join('/',[to_string(ObjectParts.TotalPartsCount),to_string(length(ObjectParts.Parts)),to_string(ObjectParts.IsTruncated)])" --output text)"
 mpu get-object --checksum-mode ENABLED "$WORK/mpu.out" >/dev/null
 cmp -s "$WORK/p12" "$WORK/mpu.out" || fail "the object is not made of exactly the listed parts"
 expect "GetObject of part 2" "$SUM2" "$(mpu get-object --part-number 2 --checksum-mode ENABLED \
