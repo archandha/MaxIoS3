@@ -67,6 +67,7 @@ async fn main() -> anyhow::Result<()> {
         multipart_meta,
         user_meta,
         auth,
+        key_locks: Default::default(),
     });
 
     // Spawn background Garbage Collection task

@@ -1241,6 +1241,7 @@ async fn presigned_post(
     use sha2::Digest;
     let sha256 = hex::encode(sha2::Sha256::digest(&data));
 
+    let _guard = state.key_locks.lock(&bucket, &key).await;
     let (size, md5) = state
         .storage
         .put_bytes(&bucket, &key, data, &sha256)
@@ -1303,6 +1304,7 @@ async fn delete_objects(
 
     let mut deleted = Vec::new();
     for obj in req.objects {
+        let _guard = state.key_locks.lock(&bucket, &obj.key).await;
         state.storage.delete(&bucket, &obj.key).await?;
         state.bucket_meta.delete_object(&bucket, &obj.key).await?;
         deleted.push(DeletedEntry { key: obj.key });

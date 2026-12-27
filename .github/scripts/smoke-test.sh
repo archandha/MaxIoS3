@@ -209,10 +209,11 @@ ok "a checksum that does not match the body is rejected"
 
 # Older AWS CLIs do not know the XXHASH family, so these go through curl. The
 # expected values come from the Go implementations.
+PAYLOAD_HASH=UNSIGNED-PAYLOAD
 ck_curl() {
 	curl -s --aws-sigv4 "aws:amz:${AWS_DEFAULT_REGION:-us-east-1}:s3" \
 		--user "$AWS_ACCESS_KEY_ID:$AWS_SECRET_ACCESS_KEY" \
-		-H "x-amz-content-sha256: UNSIGNED-PAYLOAD" "$@"
+		-H "x-amz-content-sha256: $PAYLOAD_HASH" "$@"
 }
 for sum in xxhash64=mNplTh6zfZw= xxhash3=uSgPcgDSzQs= xxhash128=EB8RKZLxBX68KcWIA0S5Bw==; do
 	algo="${sum%%=*}"
@@ -228,6 +229,29 @@ for sum in xxhash64=mNplTh6zfZw= xxhash3=uSgPcgDSzQs= xxhash128=EB8RKZLxBX68KcWI
 	{ [ "$code" = 400 ] && grep -q BadDigest "$WORK/bad.txt"; } || fail "a wrong $algo checksum gave $code"
 done
 ok "XXHASH64, XXHASH3 and XXHASH128 are verified and returned"
+
+step "Conditional writes, and refused uploads leave the object alone"
+# If-Match and If-None-Match were ignored on writes. And PutObject wrote over
+# the object before it had checked anything, so a refused upload destroyed it.
+url="$ENDPOINT/$CK_BUCKET/cond.txt"
+put_status() { ck_curl -o "$WORK/put.txt" -w '%{http_code}' -T "$1" "${@:2}" "$url"; }
+printf 'original' > "$WORK/orig.txt"
+printf 'replacement' > "$WORK/repl.txt"
+want_status() { [ "$2" = "$3" ] || fail "$1: expected $2, got $3 $(cat "$WORK/put.txt")"; }
+want_status "If-Match on a missing object" 404 "$(put_status "$WORK/orig.txt" -H 'If-Match: "abc"')"
+want_status "If-None-Match on a missing object" 200 "$(put_status "$WORK/orig.txt" -H 'If-None-Match: *')"
+want_status "If-None-Match on an existing object" 412 "$(put_status "$WORK/repl.txt" -H 'If-None-Match: *')"
+want_status "If-Match with a stale ETag" 412 "$(put_status "$WORK/repl.txt" -H 'If-Match: "abc"')"
+want_status "wrong Content-MD5" 400 "$(put_status "$WORK/repl.txt" -H 'Content-MD5: AAAAAAAAAAAAAAAAAAAAAA==')"
+want_status "invalid storage class" 400 "$(put_status "$WORK/repl.txt" -H 'x-amz-storage-class: NOPE')"
+PAYLOAD_HASH="$(printf '0%.0s' $(seq 64))"
+want_status "wrong SHA256" 400 "$(put_status "$WORK/repl.txt")"
+PAYLOAD_HASH=UNSIGNED-PAYLOAD
+[ "$(ck_curl "$url")" = "original" ] || fail "a refused upload changed the object"
+etag="$(openssl dgst -md5 "$WORK/orig.txt" | sed 's/.* //')"
+want_status "If-Match with the current ETag" 200 "$(put_status "$WORK/repl.txt" -H "If-Match: \"$etag\"")"
+[ "$(ck_curl "$url")" = "replacement" ] || fail "a permitted conditional upload was not stored"
+ok "conditions are honoured and refused uploads change nothing"
 
 step "Multipart checksums are verified, composed and returned"
 # UploadPart used to discard every checksum, so a part damaged on the way was

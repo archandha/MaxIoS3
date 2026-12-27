@@ -7,12 +7,14 @@ pub mod checksum;
 pub mod config;
 pub mod error;
 pub mod handlers;
+pub mod key_locks;
 pub mod metadata;
 pub mod storage;
 
 pub use auth::{SigV4Params, SignatureValidator};
 pub use config::Config;
 pub use error::{S3Error, S3ErrorCode};
+pub use key_locks::KeyLocks;
 pub use metadata::{
     BucketMetadataEngine, MultipartMetadataEngine, MultipartPart, MultipartUpload,
     PostgresMetadata, S3BucketMetadata, S3ObjectMetadata, S3User, SqliteMetadata,
@@ -27,4 +29,5 @@ pub struct AppState {
     pub multipart_meta: std::sync::Arc<dyn MultipartMetadataEngine>,
     pub user_meta: std::sync::Arc<dyn UserMetadataEngine>,
     pub auth: SignatureValidator,
+    pub key_locks: KeyLocks,
 }

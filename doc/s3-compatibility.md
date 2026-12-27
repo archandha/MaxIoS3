@@ -127,6 +127,16 @@ so the response carries that part's checksum. An arbitrary `Range` never does,
 even if it happens to match a part. A client that needs the checksum should read
 the whole object or a whole part.
 
+## Conditional writes
+
+`If-Match` and `If-None-Match` are honoured by `PutObject`, `CopyObject` and
+`CompleteMultipartUpload`, and `If-Match` by `DeleteObject`. Check and write are
+one atomic step, so of several concurrent `If-None-Match: *` requests exactly
+one succeeds. That holds within one server process: two servers sharing the
+same storage and database do not see each other's locks.
+
+`If-None-Match` also accepts an ETag, where S3 only allows `*`.
+
 ## Multipart checksums
 
 The algorithm and type named at `CreateMultipartUpload` apply to the whole

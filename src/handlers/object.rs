@@ -610,6 +610,7 @@ pub async fn delete_object(
         .await?;
         super::validate_policy(&state, &params, method.as_str(), &bucket, Some(&key)).await?;
 
+        let _guard = state.key_locks.lock(&bucket, &key).await;
         let mut meta = state
             .bucket_meta
             .get_object(&bucket, &key)
@@ -661,6 +662,7 @@ pub async fn delete_object(
         let objects = state.bucket_meta.list_objects(&bucket).await?;
         for obj in objects {
             if obj.key == prefix || obj.key.starts_with(&format!("{}/", prefix)) {
+                let _guard = state.key_locks.lock(&bucket, &obj.key).await;
                 let _ = state.storage.delete(&bucket, &obj.key).await;
                 let _ = state.bucket_meta.delete_object(&bucket, &obj.key).await;
             }
@@ -717,6 +719,8 @@ pub async fn delete_object(
     .await?;
 
     super::validate_policy(&state, &params, method.as_str(), &bucket, Some(&key)).await?;
+
+    let _guard = state.key_locks.lock(&bucket, &key).await;
 
     // Conditional delete: If-Match header
     if let Some(if_match) = headers
