@@ -340,6 +340,28 @@ ok "composite, per-part and full-object checksums are all correct"
 s3 s3 rm "s3://$CK_BUCKET" --recursive >/dev/null
 s3 s3 rb "s3://$CK_BUCKET" >/dev/null
 
+step "Snowball uploads unpack an archive"
+SB_BUCKET="$BUCKET-sb"
+s3 s3 mb "s3://$SB_BUCKET" >/dev/null
+mkdir -p "$WORK/sb/dir"
+echo one > "$WORK/sb/one.txt"
+echo two > "$WORK/sb/dir/two.txt"
+tar -C "$WORK/sb" -czf "$WORK/sb.tgz" one.txt dir/two.txt
+# The ETag was missing, and a broken archive was an internal error.
+got="$(s3 s3api put-object --bucket "$SB_BUCKET" --key sb.tar --body "$WORK/sb.tgz" \
+	--metadata snowball-auto-extract=true --query ETag --output text)"
+[ "$got" = "\"$(openssl dgst -md5 "$WORK/sb.tgz" | sed 's/.* //')\"" ] || fail "ETag of the archive: $got"
+got="$(s3 s3api list-objects-v2 --bucket "$SB_BUCKET" --query "join(',',Contents[].Key)" --output text)"
+[ "$got" = "dir/two.txt,one.txt" ] || fail "unpacked objects: $got"
+if s3 s3api put-object --bucket "$SB_BUCKET" --key sb.tar --body "$WORK/big.bin" \
+	--metadata snowball-auto-extract=true > "$WORK/sb.txt" 2>&1; then
+	fail "something that is no archive was ACCEPTED"
+fi
+grep -q InvalidRequest "$WORK/sb.txt" || fail "expected InvalidRequest, got: $(cat "$WORK/sb.txt")"
+s3 s3 rm "s3://$SB_BUCKET" --recursive >/dev/null
+s3 s3 rb "s3://$SB_BUCKET" >/dev/null
+ok "the archive becomes individual objects, a broken one is refused"
+
 step "Upload ids are confined to their own upload"
 # The id used to be joined onto the temp directory unchecked: `../x` wrote
 # outside it, and aborting such an id deleted whatever directory it named.
