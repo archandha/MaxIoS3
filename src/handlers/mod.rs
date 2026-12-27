@@ -80,6 +80,84 @@ pub fn reject_sub_resource_strictly(query: &[(String, String)]) -> Result<(), S3
     }
 }
 
+/// Whether an If-Match or If-None-Match value covers this ETag.
+fn names_etag(value: &str, etag: &str) -> bool {
+    value
+        .split(',')
+        .map(str::trim)
+        .any(|v| v == "*" || v.trim_matches('"') == etag.trim_matches('"'))
+}
+
+fn precondition_failed() -> S3Error {
+    S3Error::new(
+        S3ErrorCode::PreconditionFailed,
+        "At least one of the pre-conditions you specified did not hold",
+        StatusCode::PRECONDITION_FAILED,
+    )
+}
+
+/// Reads a date header as whole seconds, which is all an HTTP date has.
+/// Compare with `DateTime::timestamp`: against the stored fraction, an object
+/// would count as modified after its own Last-Modified.
+fn date_header(headers: &axum::http::HeaderMap, name: &str) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc2822(headers.get(name)?.to_str().ok()?)
+        .ok()
+        .map(|d| d.timestamp())
+}
+
+/// What the conditions of a GET or HEAD allow the server to send.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ReadCondition {
+    Serve,
+    /// The client's copy is current: 304, without a body.
+    NotModified,
+}
+
+/// Evaluates the conditions of a GET or HEAD in the order RFC 9110 13.2.2
+/// prescribes. An ETag condition overrides the date condition next to it,
+/// because a date cannot tell two changes within one second apart.
+pub fn check_read_conditions(
+    headers: &axum::http::HeaderMap,
+    object: &crate::S3ObjectMetadata,
+) -> Result<ReadCondition, S3Error> {
+    let header = |name: &str| headers.get(name).map(|v| v.to_str().unwrap_or(""));
+    let modified = object.created_at.timestamp();
+
+    let unchanged = match header("if-match") {
+        Some(value) => names_etag(value, &object.checksum),
+        None => date_header(headers, "if-unmodified-since").is_none_or(|d| modified <= d),
+    };
+    if !unchanged {
+        return Err(precondition_failed());
+    }
+    let client_is_current = match header("if-none-match") {
+        // Proxies that compress mark the ETag as weak. For this header, and
+        // only for this one, a weak match is good enough.
+        Some(value) => names_etag(&value.replace("W/\"", "\""), &object.checksum),
+        None => date_header(headers, "if-modified-since").is_some_and(|d| modified <= d),
+    };
+    Ok(if client_is_current {
+        ReadCondition::NotModified
+    } else {
+        ReadCondition::Serve
+    })
+}
+
+/// Whether If-Range permits answering with a part of the object. If not, the
+/// object has changed since the client got its first part, and it needs all of
+/// it: another range would be joined to data it does not belong to.
+pub fn if_range_holds(headers: &axum::http::HeaderMap, object: &crate::S3ObjectMetadata) -> bool {
+    let Some(value) = headers.get("if-range") else {
+        return true;
+    };
+    match date_header(headers, "if-range") {
+        Some(date) => date == object.created_at.timestamp(),
+        None => value
+            .to_str()
+            .is_ok_and(|v| v.trim().trim_matches('"') == object.checksum.trim_matches('"')),
+    }
+}
+
 /// Evaluates If-Match and If-None-Match of a write against the ETag of the
 /// object it would replace, if there is one.
 fn check_write_conditions(
@@ -87,19 +165,6 @@ fn check_write_conditions(
     current: Option<&str>,
 ) -> Result<(), S3Error> {
     let header = |name: &str| headers.get(name).map(|v| v.to_str().unwrap_or(""));
-    let names = |value: &str, etag: &str| {
-        value
-            .split(',')
-            .map(str::trim)
-            .any(|v| v == "*" || v.trim_matches('"') == etag.trim_matches('"'))
-    };
-    let failed = || {
-        Err(S3Error::new(
-            S3ErrorCode::PreconditionFailed,
-            "At least one of the pre-conditions you specified did not hold",
-            StatusCode::PRECONDITION_FAILED,
-        ))
-    };
 
     if let Some(value) = header("if-match") {
         match current {
@@ -111,13 +176,13 @@ fn check_write_conditions(
                     StatusCode::NOT_FOUND,
                 ))
             }
-            Some(etag) if !names(value, etag) => return failed(),
+            Some(etag) if !names_etag(value, etag) => return Err(precondition_failed()),
             Some(_) => {}
         }
     }
     if let (Some(value), Some(etag)) = (header("if-none-match"), current) {
-        if names(value, etag) {
-            return failed();
+        if names_etag(value, etag) {
+            return Err(precondition_failed());
         }
     }
     Ok(())
@@ -643,6 +708,71 @@ mod tests {
             .map(|p| p.split_once('=').unwrap_or((p, "")))
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect()
+    }
+
+    fn read_headers(pairs: &[(&'static str, &str)]) -> axum::http::HeaderMap {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.parse().unwrap(), v.parse().unwrap()))
+            .collect()
+    }
+
+    fn object_with_etag_abc() -> crate::S3ObjectMetadata {
+        crate::S3ObjectMetadata {
+            bucket: "b".into(),
+            key: "k".into(),
+            size: 1,
+            content_type: "text/plain".into(),
+            checksum: "abc".into(),
+            metadata: None,
+            storage_class: None,
+            // Half a second past what Last-Modified can express.
+            created_at: "2026-12-27T10:00:00.5Z".parse().unwrap(),
+        }
+    }
+    const BEFORE: &str = "Sun, 27 Dec 2026 09:59:59 GMT";
+    const SAME: &str = "Sun, 27 Dec 2026 10:00:00 GMT";
+
+    #[test]
+    fn read_conditions_follow_rfc_9110() {
+        let check = |pairs: &[(&'static str, &str)]| match check_read_conditions(
+            &read_headers(pairs),
+            &object_with_etag_abc(),
+        ) {
+            Ok(ReadCondition::Serve) => 200,
+            Ok(ReadCondition::NotModified) => 304,
+            Err(S3Error::S3(_, _, status)) => status.as_u16(),
+            Err(other) => panic!("{other:?}"),
+        };
+        assert_eq!(check(&[]), 200);
+        assert_eq!(check(&[("if-match", "\"abc\"")]), 200);
+        assert_eq!(check(&[("if-match", "\"abd\"")]), 412);
+        assert_eq!(check(&[("if-match", "W/\"abc\"")]), 412);
+        assert_eq!(check(&[("if-none-match", "\"abc\"")]), 304);
+        assert_eq!(check(&[("if-none-match", "\"x\", W/\"abc\"")]), 304);
+        assert_eq!(check(&[("if-none-match", "\"abd\"")]), 200);
+        assert_eq!(check(&[("if-modified-since", SAME)]), 304);
+        assert_eq!(check(&[("if-modified-since", BEFORE)]), 200);
+        assert_eq!(check(&[("if-modified-since", "nonsense")]), 200);
+        assert_eq!(check(&[("if-unmodified-since", SAME)]), 200);
+        assert_eq!(check(&[("if-unmodified-since", BEFORE)]), 412);
+
+        // The ETag decides, whatever the date next to it says.
+        let both = [("if-match", "\"abc\""), ("if-unmodified-since", BEFORE)];
+        assert_eq!(check(&both), 200);
+        let both = [("if-none-match", "\"abd\""), ("if-modified-since", SAME)];
+        assert_eq!(check(&both), 200);
+    }
+
+    #[test]
+    fn a_range_is_only_served_from_the_version_the_client_has() {
+        let holds = |v| if_range_holds(&read_headers(&[("if-range", v)]), &object_with_etag_abc());
+        assert!(if_range_holds(&read_headers(&[]), &object_with_etag_abc()));
+        assert!(holds("\"abc\""));
+        assert!(!holds("\"abd\""));
+        assert!(!holds("W/\"abc\""));
+        assert!(holds(SAME));
+        assert!(!holds(BEFORE));
     }
 
     #[test]

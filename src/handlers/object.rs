@@ -313,12 +313,42 @@ pub async fn get_object(
         .to_string();
     let total_size = meta.size;
 
+    if super::check_read_conditions(&headers, &meta)? == super::ReadCondition::NotModified {
+        let mut h = HeaderMap::new();
+        h.insert(axum::http::header::ETAG, quoted_etag.parse().unwrap());
+        h.insert(
+            axum::http::header::LAST_MODIFIED,
+            last_modified.parse().unwrap(),
+        );
+        // A cache takes the new lifetime of its copy from the 304.
+        let stored: HashMap<String, String> = meta
+            .metadata
+            .as_deref()
+            .and_then(|json| serde_json::from_str(json).ok())
+            .unwrap_or_default();
+        for name in [
+            axum::http::header::CACHE_CONTROL,
+            axum::http::header::EXPIRES,
+        ] {
+            if let Some(v) = stored.get(name.as_str()).and_then(|v| v.parse().ok()) {
+                h.insert(name, v);
+            }
+        }
+        // A stream rather than an empty body: of the latter the length is known,
+        // and HEAD would report `Content-Length: 0` for the object.
+        let no_body = axum::body::Body::from_stream(futures::stream::empty::<
+            Result<axum::body::Bytes, std::convert::Infallible>,
+        >());
+        return Ok((StatusCode::NOT_MODIFIED, h, no_body).into_response());
+    }
+
     // Parse Range header: "bytes=start-end" or "bytes=start-"
     let range_header = headers
         .get("range")
         .or_else(|| headers.get("Range"))
         .and_then(|h| h.to_str().ok())
-        .and_then(|s| s.strip_prefix("bytes="));
+        .and_then(|s| s.strip_prefix("bytes="))
+        .filter(|_| super::if_range_holds(&headers, &meta));
 
     let requested_part = all_query
         .iter()
