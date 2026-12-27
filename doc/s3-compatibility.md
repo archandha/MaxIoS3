@@ -135,15 +135,13 @@ computes the value itself. A checksum the client does send is always verified.
 
 - `COMPOSITE` is the default, `FULL_OBJECT` is available for the CRCs and is the
   only type for CRC64NVME, as in S3.
-- An algorithm the server cannot compute, currently the XXHASH family, is
-  refused with `InvalidArgument` at `CreateMultipartUpload`.
+- An unknown algorithm is refused with `InvalidArgument` at
+  `CreateMultipartUpload`.
 - `CopyObject` stores a full-object checksum in place of a composite one, since
   the copy has no parts. The ETag is still taken over from the source.
 
-## Checksum algorithms beyond S3's own set
+## Checksum algorithms
 
-S3 defines CRC32, CRC32C, CRC64NVME, SHA1 and SHA256. This server also accepts,
-validates and returns `x-amz-checksum-md5` and `x-amz-checksum-sha512`, because
-minio-go sends them. Against real S3 those two are ordinary metadata and are
-not checked; here they are verified like the rest, so a corrupt body is
-rejected rather than stored.
+All algorithms S3 defines are verified, stored and returned: CRC32, CRC32C,
+CRC64NVME, SHA1, SHA256, SHA512, MD5, XXHASH64, XXHASH3 and XXHASH128. A body
+that does not match its checksum is rejected rather than stored.

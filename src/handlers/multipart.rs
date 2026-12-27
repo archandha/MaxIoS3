@@ -2938,6 +2938,10 @@ mod checksum_tests {
             ("sha512", SHA512),
             ("crc32", CRC32),
             ("crc64nvme", CRC64NVME),
+            // From the Go packages cespare/xxhash and zeebo/xxh3.
+            ("xxhash64", "RatnNLIeaWg="),
+            ("xxhash3", "1Eex6kDmmIs="),
+            ("xxhash128", "340J6T+HSQCpm4d1zBW2xw=="),
         ] {
             validate_amz_checksum(algo, DATA, expected)
                 .unwrap_or_else(|e| panic!("{algo} rejected its own reference value: {e:?}"));
@@ -2968,6 +2972,9 @@ mod checksum_tests {
             "x-amz-checksum-sha256",
             "x-amz-checksum-sha512",
             "x-amz-checksum-md5",
+            "x-amz-checksum-xxhash64",
+            "x-amz-checksum-xxhash3",
+            "x-amz-checksum-xxhash128",
         ] {
             assert!(
                 CHECKSUM_ALGORITHMS.iter().any(|(hdr, _, _)| *hdr == name),
@@ -3191,7 +3198,7 @@ mod completion_tests {
     fn an_algorithm_the_server_cannot_compute_is_refused() {
         let ask = |name| requested_algorithm(&headers(&[("x-amz-checksum-algorithm", name)]));
         assert_eq!(ask("CRC64NVME").unwrap(), Some("crc64nvme"));
-        assert_eq!(code(ask("XXHASH64")), "InvalidArgument");
+        assert_eq!(code(ask("BLAKE3")), "InvalidArgument");
     }
 }
 
