@@ -167,6 +167,33 @@ done
 s3 s3 rm "s3://$PAGE_BUCKET" --recursive >/dev/null
 s3 s3 rb "s3://$PAGE_BUCKET" >/dev/null
 
+step "Listings report real keys and storage classes"
+# Listings always said STANDARD, and the MinIO extension metadata=true sent
+# URL-encoded keys without saying so. The version and upload listings put keys
+# into the XML unescaped, so one "&" made the whole listing unreadable.
+LS_BUCKET="$BUCKET-ls"
+LS_KEY='dir/a&b c.txt'
+s3 s3 mb "s3://$LS_BUCKET" >/dev/null
+s3 s3api put-object --bucket "$LS_BUCKET" --key "$LS_KEY" --body "$WORK/small.txt" \
+	--storage-class REDUCED_REDUNDANCY >/dev/null
+LS_UPLOAD="$(s3 s3api create-multipart-upload --bucket "$LS_BUCKET" --key "$LS_KEY" \
+	--storage-class REDUCED_REDUNDANCY --query UploadId --output text)"
+for list in "list-objects Contents" "list-objects-v2 Contents" "list-object-versions Versions"; do
+	got="$(s3 s3api "${list% *}" --bucket "$LS_BUCKET" --query "${list#* }[0].[Key,StorageClass]" --output text)"
+	[ "$got" = "$LS_KEY	REDUCED_REDUNDANCY" ] || fail "${list% *} reported: $got"
+done
+got="$(s3 s3api list-multipart-uploads --bucket "$LS_BUCKET" --query "Uploads[0].[Key,StorageClass]" --output text)"
+[ "$got" = "$LS_KEY	REDUCED_REDUNDANCY" ] || fail "list-multipart-uploads reported: $got"
+curl -s --aws-sigv4 "aws:amz:${AWS_DEFAULT_REGION:-us-east-1}:s3" --user "$AWS_ACCESS_KEY_ID:$AWS_SECRET_ACCESS_KEY" \
+	-H "x-amz-content-sha256: UNSIGNED-PAYLOAD" \
+	"$ENDPOINT/$LS_BUCKET?encoding-type=url&list-type=2&metadata=true" > "$WORK/ls.xml"
+grep -q '<EncodingType>url</EncodingType>' "$WORK/ls.xml" || fail "encoded keys without EncodingType"
+grep -q '<StorageClass>REDUCED_REDUNDANCY<' "$WORK/ls.xml" || fail "wrong storage class with metadata=true"
+s3 s3api abort-multipart-upload --bucket "$LS_BUCKET" --key "$LS_KEY" --upload-id "$LS_UPLOAD"
+s3 s3 rm "s3://$LS_BUCKET" --recursive >/dev/null
+s3 s3 rb "s3://$LS_BUCKET" >/dev/null
+ok "every listing returns the key and storage class as uploaded"
+
 step "Object checksums are stored and returned"
 # The server used to take an x-amz-checksum-* value, drop it, and answer every
 # later read with nothing -- and a trailing checksum was never even read off
@@ -342,6 +369,28 @@ ok "composite, per-part and full-object checksums are all correct"
 
 s3 s3 rm "s3://$CK_BUCKET" --recursive >/dev/null
 s3 s3 rb "s3://$CK_BUCKET" >/dev/null
+
+step "Snowball uploads unpack an archive"
+SB_BUCKET="$BUCKET-sb"
+s3 s3 mb "s3://$SB_BUCKET" >/dev/null
+mkdir -p "$WORK/sb/dir"
+echo one > "$WORK/sb/one.txt"
+echo two > "$WORK/sb/dir/two.txt"
+tar -C "$WORK/sb" -czf "$WORK/sb.tgz" one.txt dir/two.txt
+# The ETag was missing, and a broken archive was an internal error.
+got="$(s3 s3api put-object --bucket "$SB_BUCKET" --key sb.tar --body "$WORK/sb.tgz" \
+	--metadata snowball-auto-extract=true --query ETag --output text)"
+[ "$got" = "\"$(openssl dgst -md5 "$WORK/sb.tgz" | sed 's/.* //')\"" ] || fail "ETag of the archive: $got"
+got="$(s3 s3api list-objects-v2 --bucket "$SB_BUCKET" --query "join(',',Contents[].Key)" --output text)"
+[ "$got" = "dir/two.txt,one.txt" ] || fail "unpacked objects: $got"
+if s3 s3api put-object --bucket "$SB_BUCKET" --key sb.tar --body "$WORK/big.bin" \
+	--metadata snowball-auto-extract=true > "$WORK/sb.txt" 2>&1; then
+	fail "something that is no archive was ACCEPTED"
+fi
+grep -q InvalidRequest "$WORK/sb.txt" || fail "expected InvalidRequest, got: $(cat "$WORK/sb.txt")"
+s3 s3 rm "s3://$SB_BUCKET" --recursive >/dev/null
+s3 s3 rb "s3://$SB_BUCKET" >/dev/null
+ok "the archive becomes individual objects, a broken one is refused"
 
 step "Upload ids are confined to their own upload"
 # The id used to be joined onto the temp directory unchecked: `../x` wrote

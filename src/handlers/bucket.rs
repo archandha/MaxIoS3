@@ -142,6 +142,11 @@ pub struct ObjectEntry {
     pub owner: Option<Owner>,
 }
 
+/// The storage class to report; none is stored for the default one.
+fn storage_class_of(stored: Option<&str>) -> &str {
+    stored.unwrap_or("STANDARD")
+}
+
 /// Cut one page out of a listing.
 ///
 /// `entries` are the whole listing, each paired with the key it sorts and
@@ -343,11 +348,12 @@ pub async fn list_objects(
                     "<Version><Key>{}</Key><VersionId>null</VersionId>\
                 <IsLatest>true</IsLatest><LastModified>{}</LastModified>\
                 <ETag>&quot;{}&quot;</ETag><Size>{}</Size>\
-                <StorageClass>STANDARD</StorageClass></Version>",
-                    obj.key,
+                <StorageClass>{}</StorageClass></Version>",
+                    xml_escape(&obj.key),
                     obj.created_at.format("%Y-%m-%dT%H:%M:%S.000Z"),
                     obj.checksum,
-                    obj.size
+                    obj.size,
+                    xml_escape(storage_class_of(obj.storage_class.as_deref()))
                 )
             })
             .collect();
@@ -706,7 +712,17 @@ pub async fn list_objects(
             ));
         }
         if let Some(sa) = &start_after {
-            xml.push_str(&format!("<StartAfter>{}</StartAfter>", xml_escape(sa)));
+            xml.push_str(&format!(
+                "<StartAfter>{}</StartAfter>",
+                xml_escape(&maybe_encode(sa.clone(), use_url_encoding))
+            ));
+        }
+        // Without this the client takes the encoded keys for the real ones.
+        if let Some(encoding) = &encoding_type {
+            xml.push_str(&format!(
+                "<EncodingType>{}</EncodingType>",
+                xml_escape(encoding)
+            ));
         }
         // This branch builds its XML by hand, so the continuation token has to
         // be added here too -- leaving it out is what made a truncated listing
@@ -723,8 +739,12 @@ pub async fn list_objects(
             let lm = o.created_at.format("%Y-%m-%dT%H:%M:%S.000Z").to_string();
             let etag = xml_escape(&format!("\"{}\"", o.checksum));
             xml.push_str(&format!(
-                "<Contents><Key>{}</Key><LastModified>{}</LastModified><ETag>{}</ETag><Size>{}</Size><StorageClass>STANDARD</StorageClass>",
-                key_out, lm, etag, o.size
+                "<Contents><Key>{}</Key><LastModified>{}</LastModified><ETag>{}</ETag><Size>{}</Size><StorageClass>{}</StorageClass>",
+                key_out,
+                lm,
+                etag,
+                o.size,
+                xml_escape(storage_class_of(o.storage_class.as_deref()))
             ));
 
             // Parse metadata JSON
@@ -793,7 +813,7 @@ pub async fn list_objects(
             last_modified: o.created_at.format("%Y-%m-%dT%H:%M:%S.000Z").to_string(),
             etag: format!("\"{}\"", o.checksum),
             size: o.size,
-            storage_class: "STANDARD".to_string(),
+            storage_class: storage_class_of(o.storage_class.as_deref()).to_string(),
             owner: if is_v2 {
                 if all_query
                     .iter()
@@ -825,11 +845,8 @@ pub async fn list_objects(
             key_count,
             contents,
             common_prefixes: common_prefixes_encoded,
-            continuation_token: continuation_token_param
-                .clone()
-                .map(|v| maybe_encode(v, use_url_encoding)),
-            // The token is already base64 and carries no character that needs
-            // URL encoding, so it is handed back as it is.
+            // Tokens are opaque and not among the fields encoding-type covers.
+            continuation_token: continuation_token_param.clone(),
             next_continuation_token: next_key.as_deref().map(encode_continuation_token),
             start_after: start_after_param
                 .clone()
@@ -1512,10 +1529,11 @@ async fn list_multipart_uploads(
             "<Upload><Key>{}</Key><UploadId>{}</UploadId>\
              <Initiator><ID>admin</ID><DisplayName>admin</DisplayName></Initiator>\
              <Owner><ID>admin</ID><DisplayName>admin</DisplayName></Owner>\
-             <StorageClass>STANDARD</StorageClass>\
+             <StorageClass>{}</StorageClass>\
              <Initiated>{}</Initiated></Upload>",
-            u.key,
+            super::xml_escape(&u.key),
             u.upload_id,
+            super::xml_escape(storage_class_of(u.storage_class.as_deref())),
             u.initiated.format("%Y-%m-%dT%H:%M:%S.000Z")
         ));
     }

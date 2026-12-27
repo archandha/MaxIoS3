@@ -388,6 +388,39 @@ fn copied_metadata(
     Ok((metadata, content_type))
 }
 
+/// Reads the files of a Snowball upload: a tar archive, plain or compressed
+/// with gzip or framed Snappy. MinIO's clients use the latter.
+fn unpack_snowball(archive: &[u8]) -> std::io::Result<Vec<(String, bytes::Bytes)>> {
+    use std::io::Read;
+    const GZIP: &[u8] = &[0x1f, 0x8b];
+    const FRAMED_SNAPPY: &[u8] = b"\xff\x06\x00\x00sNaPpY";
+
+    let tar: Box<dyn Read + '_> = if archive.starts_with(GZIP) {
+        Box::new(flate2::read::GzDecoder::new(archive))
+    } else if archive.starts_with(FRAMED_SNAPPY) {
+        Box::new(snap::read::FrameDecoder::new(archive))
+    } else {
+        Box::new(archive)
+    };
+
+    let mut files = Vec::new();
+    for entry in tar::Archive::new(tar).entries()? {
+        let mut entry = entry?;
+        if entry.header().entry_type().is_dir() {
+            continue;
+        }
+        let path = entry.path()?.to_string_lossy().into_owned();
+        let key = path.trim_start_matches("./");
+        if key.is_empty() {
+            continue;
+        }
+        let mut data = Vec::new();
+        entry.read_to_end(&mut data)?;
+        files.push((key.to_string(), data.into()));
+    }
+    Ok(files)
+}
+
 /// The object a copy reads from, once the request is known to be allowed to.
 struct CopySource {
     bucket: String,
@@ -1107,49 +1140,55 @@ pub async fn put_handler(
 
         if snowball_auto_extract {
             tracing::info!(bucket = %bucket, key = %key, "PUT Snowball (auto-extract)");
-            // Buffer the entire body
-            let body_bytes = axum::body::to_bytes(body, usize::MAX)
+            let mut archive = axum::body::to_bytes(body, usize::MAX)
                 .await
                 .map_err(S3Error::internal)?;
-
-            // Parse tar in a blocking thread (tar::Archive is not Send)
-            let extracted: Vec<(String, bytes::Bytes)> = tokio::task::spawn_blocking(move || {
-                use std::io::Read;
-
-                // Decompress if gzip (magic bytes 0x1f 0x8b)
-                let tar_data: Vec<u8> = if body_bytes.starts_with(&[0x1f, 0x8b]) {
-                    let mut decoder = flate2::read::GzDecoder::new(&body_bytes[..]);
-                    let mut buf = Vec::new();
-                    decoder.read_to_end(&mut buf)?;
-                    buf
-                } else {
-                    body_bytes.to_vec()
-                };
-
-                let mut archive = tar::Archive::new(std::io::Cursor::new(tar_data));
-                let mut result = Vec::new();
-                for entry in archive.entries()? {
-                    let mut entry = entry?;
-                    if entry.header().entry_type().is_dir() {
-                        continue;
+            let mut checksums = checksums_from_headers(&headers);
+            if is_aws_chunked(&expected_payload_hash, &headers) {
+                let (decoded, trailers) =
+                    decode_aws_chunked_with_trailers(&archive).map_err(S3Error::internal)?;
+                archive = decoded.into();
+                for (_, algo, _) in CHECKSUM_ALGORITHMS {
+                    let hdr = checksum::header_of(algo);
+                    if let Some((_, value)) = trailers.iter().find(|(name, _)| name == hdr) {
+                        checksums.push((*algo, Some(value.clone())));
                     }
-                    let entry_key = entry
-                        .path()?
-                        .to_string_lossy()
-                        .trim_start_matches("./")
-                        .to_string();
-                    if entry_key.is_empty() {
-                        continue;
-                    }
-                    let mut data = Vec::new();
-                    entry.read_to_end(&mut data)?;
-                    result.push((entry_key, bytes::Bytes::from(data)));
                 }
-                Ok::<_, std::io::Error>(result)
-            })
-            .await
-            .map_err(S3Error::internal)?
-            .map_err(S3Error::internal)?;
+            } else if crate::storage::is_real_sha256(&expected_payload_hash) {
+                use sha2::Digest;
+                if hex::encode(sha2::Sha256::digest(&archive)) != expected_payload_hash {
+                    return Err(S3Error::new(
+                        S3ErrorCode::XAmzContentSHA256Mismatch,
+                        "The provided 'x-amz-content-sha256' header does not match what was computed.",
+                        StatusCode::BAD_REQUEST,
+                    ));
+                }
+            }
+            for (algo, expected) in &checksums {
+                validate_amz_checksum(algo, &archive, expected.as_deref().unwrap_or_default())?;
+            }
+            // S3 clients expect an ETag for any PutObject, and some fail
+            // without one. It is that of the archive.
+            let etag = {
+                use md5::Digest;
+                format!("\"{}\"", hex::encode(md5::Md5::digest(&archive)))
+            };
+
+            // tar::Archive is not Send, so it is read on a blocking thread.
+            let extracted = tokio::task::spawn_blocking(move || unpack_snowball(&archive))
+                .await
+                .map_err(S3Error::internal)?
+                .map_err(|e| {
+                    // The error quotes raw bytes of the archive, which would
+                    // make the XML of the response invalid.
+                    tracing::warn!(error = ?e, "Snowball archive could not be unpacked");
+                    invalid_request("The archive could not be unpacked.")
+                })?;
+            // Checked for all of them first: a bad name must not leave half of
+            // the archive behind.
+            for (entry_key, _) in &extracted {
+                super::validate_names(&bucket, Some(entry_key))?;
+            }
 
             for (entry_key, data_bytes) in extracted {
                 let _guard = state.key_locks.lock(&bucket, &entry_key).await;
@@ -1173,7 +1212,7 @@ pub async fn put_handler(
                     .await?;
             }
 
-            Ok(StatusCode::OK.into_response())
+            Ok((StatusCode::OK, [(axum::http::header::ETAG, etag)]).into_response())
         } else {
             // Validate Content-MD5 if provided (before streaming, check format; after, check value)
             let content_md5_header = headers
@@ -3314,5 +3353,47 @@ mod copy_source_tests {
         assert_eq!(stored("aws-chunked, gzip").as_deref(), Some("gzip"));
         assert_eq!(stored("gzip,aws-chunked").as_deref(), Some("gzip"));
         assert_eq!(stored("gzip").as_deref(), Some("gzip"));
+    }
+}
+
+#[cfg(test)]
+mod snowball_tests {
+    use super::*;
+    use std::io::Write;
+
+    fn tar() -> Vec<u8> {
+        let mut builder = tar::Builder::new(Vec::new());
+        for (name, data) in [("./a.txt", "first"), ("dir/b.txt", "second")] {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(data.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, name, data.as_bytes())
+                .unwrap();
+        }
+        builder.into_inner().unwrap()
+    }
+
+    #[test]
+    fn archives_are_unpacked_plain_and_compressed() {
+        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), Default::default());
+        gzip.write_all(&tar()).unwrap();
+        let mut snappy = snap::write::FrameEncoder::new(Vec::new());
+        snappy.write_all(&tar()).unwrap();
+
+        let expected = vec![
+            ("a.txt".to_string(), bytes::Bytes::from("first")),
+            ("dir/b.txt".to_string(), bytes::Bytes::from("second")),
+        ];
+        assert_eq!(unpack_snowball(&tar()).unwrap(), expected);
+        assert_eq!(unpack_snowball(&gzip.finish().unwrap()).unwrap(), expected);
+        let snappy = snappy.into_inner().unwrap();
+        assert_eq!(unpack_snowball(&snappy).unwrap(), expected);
+    }
+
+    #[test]
+    fn something_that_is_no_archive_is_an_error() {
+        assert!(unpack_snowball(&[b'x'; 2048]).is_err());
     }
 }
