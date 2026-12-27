@@ -52,6 +52,9 @@ pub enum S3ErrorCode {
     BucketAlreadyOwnedByYou,
     InvalidTag,
     BadRequest,
+    MalformedPOSTRequest,
+    InvalidPolicyDocument,
+    MaxPostPreDataLengthExceededError,
 }
 
 /// The error a `GET /bucket?<sub-resource>` must return when no configuration of

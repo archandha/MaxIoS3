@@ -264,7 +264,7 @@ url="$ENDPOINT/$CK_BUCKET/cond.txt"
 put_status() { ck_curl -o "$WORK/put.txt" -w '%{http_code}' -T "$1" "${@:2}" "$url"; }
 printf 'original' > "$WORK/orig.txt"
 printf 'replacement' > "$WORK/repl.txt"
-want_status() { [ "$2" = "$3" ] || fail "$1: expected $2, got $3 $(cat "$WORK/put.txt")"; }
+want_status() { [ "$2" = "$3" ] || fail "$1: expected $2, got $3"; }
 want_status "If-Match on a missing object" 404 "$(put_status "$WORK/orig.txt" -H 'If-Match: "abc"')"
 want_status "If-None-Match on a missing object" 200 "$(put_status "$WORK/orig.txt" -H 'If-None-Match: *')"
 want_status "If-None-Match on an existing object" 412 "$(put_status "$WORK/repl.txt" -H 'If-None-Match: *')"
@@ -391,6 +391,52 @@ grep -q InvalidRequest "$WORK/sb.txt" || fail "expected InvalidRequest, got: $(c
 s3 s3 rm "s3://$SB_BUCKET" --recursive >/dev/null
 s3 s3 rb "s3://$SB_BUCKET" >/dev/null
 ok "the archive becomes individual objects, a broken one is refused"
+
+step "Form uploads need a signed policy"
+# PostObject checked nothing at all: anybody could write to any bucket.
+echo secret > "$WORK/form.txt"
+form_post() { curl -s -o "$WORK/form.out" -w '%{http_code}' "$@" "$ENDPOINT/$BUCKET"; }
+want_status "anonymous form upload" 403 \
+	"$(form_post --form-string key=small.txt -F "file=@$WORK/form.txt")"
+# Prints the policy, credential, date and signature for keys below form/.
+sign_policy() {
+	python3 - "$BUCKET" "$1" <<-'PY'
+	import base64, datetime, hashlib, hmac, json, os, sys
+	now = datetime.datetime.now(datetime.timezone.utc)
+	date, region = now.strftime("%Y%m%dT%H%M%SZ"), os.environ.get("AWS_DEFAULT_REGION", "us-east-1")
+	scope = [date[:8], region, "s3", "aws4_request"]
+	credential = "/".join([os.environ["AWS_ACCESS_KEY_ID"]] + scope)
+	expires = (now + datetime.timedelta(seconds=int(sys.argv[2]))).strftime("%Y-%m-%dT%H:%M:%SZ")
+	policy = base64.b64encode(json.dumps({"expiration": expires, "conditions": [
+	    {"bucket": sys.argv[1]}, ["starts-with", "$key", "form/"], ["content-length-range", 1, 100],
+	    {"x-amz-algorithm": "AWS4-HMAC-SHA256"}, {"x-amz-credential": credential}, {"x-amz-date": date},
+	]}).encode())
+	key = ("AWS4" + os.environ["AWS_SECRET_ACCESS_KEY"]).encode()
+	for part in scope + [policy.decode()]:
+	    key = hmac.new(key, part.encode(), hashlib.sha256).digest()
+	print(policy.decode(), credential, date, key.hex())
+	PY
+}
+signed_post() {
+	local policy credential date signature
+	read -r policy credential date signature <<< "$1"
+	form_post --form-string "policy=$policy" --form-string "x-amz-credential=$credential" \
+		--form-string "x-amz-date=$date" --form-string "x-amz-algorithm=AWS4-HMAC-SHA256" \
+		--form-string "x-amz-signature=$signature" "${@:2}"
+}
+signed="$(sign_policy 300)"
+want_status "signed form upload" 204 "$(signed_post "$signed" -F 'key=form/${filename}' -F "file=@$WORK/form.txt")"
+[ "$(s3 s3 cp "s3://$BUCKET/form/form.txt" -)" = "secret" ] || fail "the form upload was not stored"
+want_status "key outside the policy" 403 "$(signed_post "$signed" -F key=small.txt -F "file=@$WORK/form.txt")"
+want_status "field not in the policy" 403 \
+	"$(signed_post "$signed" -F key=form/x -F Content-Type=text/html -F "file=@$WORK/form.txt")"
+want_status "file too large" 400 "$(signed_post "$signed" -F key=form/x -F "file=@$WORK/p2")"
+want_status "changed signature" 403 "$(signed_post "${signed}0" -F key=form/x -F "file=@$WORK/form.txt")"
+want_status "expired policy" 403 "$(signed_post "$(sign_policy -5)" -F key=form/x -F "file=@$WORK/form.txt")"
+s3 s3 cp "s3://$BUCKET/small.txt" "$WORK/small.now" --no-progress >/dev/null
+cmp -s "$WORK/small.txt" "$WORK/small.now" || fail "a refused form upload changed an object"
+s3 s3 rm "s3://$BUCKET/form/form.txt" >/dev/null
+ok "forms are accepted only as far as their signed policy allows"
 
 step "Upload ids are confined to their own upload"
 # The id used to be joined onto the temp directory unchecked: `../x` wrote

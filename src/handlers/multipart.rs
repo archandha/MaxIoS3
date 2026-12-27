@@ -20,7 +20,11 @@ use std::sync::Arc;
 
 /// Validate an x-amz-checksum-* value against the provided data.
 /// Returns BadDigest if the checksum doesn't match.
-fn validate_amz_checksum(algo: &str, data: &[u8], expected_b64: &str) -> Result<(), S3Error> {
+pub(super) fn validate_amz_checksum(
+    algo: &str,
+    data: &[u8],
+    expected_b64: &str,
+) -> Result<(), S3Error> {
     let Some(mut hasher) = Hasher::new(algo) else {
         return Ok(());
     };
@@ -292,7 +296,7 @@ const OBJECT_TAGS: &str = "_s3_tags";
 
 /// The metadata a request sets on an object: its x-amz-meta-* headers and the
 /// standard content headers that GET and HEAD return.
-fn metadata_from_headers(headers: &axum::http::HeaderMap) -> HashMap<String, String> {
+pub(super) fn metadata_from_headers(headers: &axum::http::HeaderMap) -> HashMap<String, String> {
     let mut metadata: HashMap<String, String> = headers
         .iter()
         .filter(|(k, _)| k.as_str().starts_with("x-amz-meta-"))
@@ -324,6 +328,33 @@ fn metadata_from_headers(headers: &axum::http::HeaderMap) -> HashMap<String, Str
         }
     }
     metadata
+}
+
+/// The storage class a request asks for, if any.
+pub(super) fn validate_storage_class(
+    headers: &axum::http::HeaderMap,
+) -> Result<Option<String>, S3Error> {
+    const VALID_STORAGE_CLASSES: &[&str] = &[
+        "STANDARD",
+        "REDUCED_REDUNDANCY",
+        "STANDARD_IA",
+        "ONEZONE_IA",
+        "INTELLIGENT_TIERING",
+        "GLACIER",
+        "DEEP_ARCHIVE",
+        "GLACIER_IR",
+    ];
+    match headers
+        .get("x-amz-storage-class")
+        .and_then(|h| h.to_str().ok())
+    {
+        Some(sc) if !VALID_STORAGE_CLASSES.contains(&sc) => Err(S3Error::new(
+            S3ErrorCode::InvalidArgument,
+            format!("Invalid storage class: {}", sc),
+            StatusCode::BAD_REQUEST,
+        )),
+        sc => Ok(sc.map(str::to_string)),
+    }
 }
 
 /// The x-amz-tagging header, URL-encoded key=value pairs, in stored form.
@@ -1324,31 +1355,7 @@ pub async fn put_handler(
             }
             let metadata_json = serde_json::to_string(&metadata).ok();
 
-            const VALID_STORAGE_CLASSES: &[&str] = &[
-                "STANDARD",
-                "REDUCED_REDUNDANCY",
-                "STANDARD_IA",
-                "ONEZONE_IA",
-                "INTELLIGENT_TIERING",
-                "GLACIER",
-                "DEEP_ARCHIVE",
-                "GLACIER_IR",
-            ];
-            let storage_class = if let Some(sc) = headers
-                .get("x-amz-storage-class")
-                .and_then(|h| h.to_str().ok())
-            {
-                if !VALID_STORAGE_CLASSES.contains(&sc) {
-                    return Err(S3Error::new(
-                        S3ErrorCode::InvalidArgument,
-                        format!("Invalid storage class: {}", sc),
-                        StatusCode::BAD_REQUEST,
-                    ));
-                }
-                Some(sc.to_string())
-            } else {
-                None
-            };
+            let storage_class = validate_storage_class(&headers)?;
 
             // Everything that can refuse the request has to come before this:
             // from here on the existing object is replaced.

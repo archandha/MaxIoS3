@@ -1179,7 +1179,7 @@ pub async fn bucket_post_handler(
             .unwrap_or("")
             .contains("multipart/form-data")
         {
-            return presigned_post(bucket, state, headers, body).await;
+            return super::post_object::post_object(bucket, &state, &headers, body).await;
         }
     }
 
@@ -1188,97 +1188,6 @@ pub async fn bucket_post_handler(
         "The specified method is not allowed against this resource.",
         StatusCode::METHOD_NOT_ALLOWED,
     ))
-}
-
-async fn presigned_post(
-    bucket: String,
-    state: Arc<AppState>,
-    headers: axum::http::HeaderMap,
-    body: axum::body::Body,
-) -> Result<axum::response::Response, S3Error> {
-    tracing::info!(bucket = %bucket, "Presigned POST");
-
-    let content_type = headers
-        .get(axum::http::header::CONTENT_TYPE)
-        .and_then(|h| h.to_str().ok())
-        .ok_or_else(|| {
-            S3Error::new(
-                S3ErrorCode::InvalidArgument,
-                "Missing Content-Type",
-                StatusCode::BAD_REQUEST,
-            )
-        })?;
-
-    let boundary = content_type
-        .split(';')
-        .find(|s| s.trim().starts_with("boundary="))
-        .and_then(|s| s.trim().split('=').nth(1))
-        .map(|s| s.trim().trim_matches('"'))
-        .ok_or_else(|| {
-            S3Error::new(
-                S3ErrorCode::InvalidArgument,
-                "Missing boundary in Content-Type",
-                StatusCode::BAD_REQUEST,
-            )
-        })?;
-
-    let mut multipart = multer::Multipart::new(body.into_data_stream(), boundary);
-
-    let mut key = None;
-    let mut file_data = None;
-    let mut content_type_val = "application/octet-stream".to_string();
-
-    while let Some(field) = multipart.next_field().await.map_err(S3Error::internal)? {
-        let name = field.name().unwrap_or("").to_string();
-        if name == "key" {
-            key = Some(field.text().await.map_err(S3Error::internal)?);
-        } else if name == "file" {
-            if let Some(ct) = field.content_type() {
-                content_type_val = ct.to_string();
-            }
-            file_data = Some(field.bytes().await.map_err(S3Error::internal)?);
-        }
-    }
-
-    let key = key.ok_or_else(|| {
-        S3Error::new(
-            S3ErrorCode::InvalidArgument,
-            "Missing key in form",
-            StatusCode::BAD_REQUEST,
-        )
-    })?;
-    let data = file_data.ok_or_else(|| {
-        S3Error::new(
-            S3ErrorCode::InvalidArgument,
-            "Missing file in form",
-            StatusCode::BAD_REQUEST,
-        )
-    })?;
-
-    use sha2::Digest;
-    let sha256 = hex::encode(sha2::Sha256::digest(&data));
-
-    let _guard = state.key_locks.lock(&bucket, &key).await;
-    let (size, md5) = state
-        .storage
-        .put_bytes(&bucket, &key, data, &sha256)
-        .await?;
-
-    state
-        .bucket_meta
-        .save_object(S3ObjectMetadata {
-            bucket: bucket.clone(),
-            key: key.clone(),
-            size,
-            content_type: content_type_val,
-            checksum: md5,
-            metadata: None,
-            storage_class: None,
-            created_at: chrono::Utc::now(),
-        })
-        .await?;
-
-    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 async fn delete_objects(

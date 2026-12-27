@@ -280,6 +280,7 @@ pub mod admin;
 pub mod bucket;
 pub mod multipart;
 pub mod object;
+pub mod post_object;
 
 pub async fn validate_auth(
     state: &AppState,
