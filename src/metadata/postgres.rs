@@ -30,11 +30,19 @@ impl PostgresMetadata {
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS buckets (
                 name TEXT PRIMARY KEY,
+                owner TEXT,
                 created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
             )",
         )
         .execute(&pool)
         .await?;
+
+        // Databases created before ownership was recorded have no owner column.
+        // CREATE TABLE IF NOT EXISTS leaves an existing table untouched, so the
+        // column has to be added separately or every read of it would fail.
+        sqlx::query("ALTER TABLE buckets ADD COLUMN IF NOT EXISTS owner TEXT")
+            .execute(&pool)
+            .await?;
 
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS objects (
@@ -72,11 +80,16 @@ impl PostgresMetadata {
                 part_number INTEGER NOT NULL,
                 size BIGINT NOT NULL,
                 checksum TEXT NOT NULL,
+                checksums TEXT,
                 PRIMARY KEY (upload_id, part_number)
             )",
         )
         .execute(&pool)
         .await?;
+
+        sqlx::query("ALTER TABLE multipart_parts ADD COLUMN IF NOT EXISTS checksums TEXT")
+            .execute(&pool)
+            .await?;
 
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS users (
@@ -147,9 +160,10 @@ impl PostgresMetadata {
 
 #[async_trait]
 impl BucketMetadataEngine for PostgresMetadata {
-    async fn create_bucket(&self, name: &str) -> Result<()> {
-        sqlx::query("INSERT INTO buckets (name) VALUES ($1) ON CONFLICT DO NOTHING")
+    async fn create_bucket(&self, name: &str, owner: &str) -> Result<()> {
+        sqlx::query("INSERT INTO buckets (name, owner) VALUES ($1, $2) ON CONFLICT DO NOTHING")
             .bind(name)
+            .bind(owner)
             .execute(&self.pool)
             .await?;
         Ok(())
@@ -172,18 +186,27 @@ impl BucketMetadataEngine for PostgresMetadata {
     }
 
     async fn list_buckets(&self) -> Result<Vec<S3BucketMetadata>> {
-        let rows = sqlx::query("SELECT name, created_at FROM buckets")
+        let rows = sqlx::query("SELECT name, owner, created_at FROM buckets")
             .fetch_all(&self.pool)
             .await?;
         rows.into_iter()
             .map(|r| {
                 Ok(S3BucketMetadata {
                     name: r.try_get("name")?,
+                    owner: r.try_get("owner")?,
                     created_at: r.try_get("created_at")?,
                 })
             })
             .collect::<Result<Vec<_>, sqlx::Error>>()
             .map_err(Into::into)
+    }
+
+    async fn get_bucket_owner(&self, bucket: &str) -> Result<Option<String>> {
+        let row = sqlx::query("SELECT owner FROM buckets WHERE name = $1")
+            .bind(bucket)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row.and_then(|r| r.get::<Option<String>, _>("owner")))
     }
 
     async fn bucket_exists(&self, name: &str) -> Result<bool> {
@@ -446,16 +469,18 @@ impl MultipartMetadataEngine for PostgresMetadata {
 
     async fn save_part(&self, upload_id: &str, part: MultipartPart) -> Result<()> {
         sqlx::query(
-            "INSERT INTO multipart_parts (upload_id, part_number, size, checksum)
-             VALUES ($1, $2, $3, $4)
+            "INSERT INTO multipart_parts (upload_id, part_number, size, checksum, checksums)
+             VALUES ($1, $2, $3, $4, $5)
              ON CONFLICT (upload_id, part_number) DO UPDATE SET
                 size = EXCLUDED.size,
-                checksum = EXCLUDED.checksum",
+                checksum = EXCLUDED.checksum,
+                checksums = EXCLUDED.checksums",
         )
         .bind(upload_id)
         .bind(part.part_number as i32)
         .bind(part.size as i64)
         .bind(&part.checksum)
+        .bind(&part.checksums)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -472,7 +497,7 @@ impl MultipartMetadataEngine for PostgresMetadata {
 
         if let Some(row) = upload_row {
             let part_rows = sqlx::query(
-                "SELECT part_number, checksum, size FROM multipart_parts WHERE upload_id = $1",
+                "SELECT part_number, checksum, size, checksums FROM multipart_parts WHERE upload_id = $1",
             )
             .bind(upload_id)
             .fetch_all(&self.pool)
@@ -483,6 +508,7 @@ impl MultipartMetadataEngine for PostgresMetadata {
                     part_number: r.get::<i32, _>("part_number") as u32,
                     checksum: r.get("checksum"),
                     size: r.get::<i64, _>("size") as u64,
+                    checksums: r.get("checksums"),
                 })
                 .collect();
 

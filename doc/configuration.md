@@ -72,7 +72,7 @@ Both backends share the same logical schema:
 | `buckets` | Bucket names, creation timestamps |
 | `objects` | Object keys, sizes, content types, checksums, storage class, and arbitrary metadata JSON |
 | `multipart_uploads` | Active upload sessions (bucket, key, upload ID, metadata) |
-| `multipart_parts` | Individual parts for each upload session (part number, size, MD5 checksum) |
+| `multipart_parts` | Individual parts for each upload session (part number, size, MD5 checksum, `x-amz-checksum-*` values) |
 | `users` | Access key, secret key, and role for each user |
 | `bucket_policies` | Per-bucket JSON access control policies |
 | `bucket_lifecycle` | Per-bucket lifecycle XML |

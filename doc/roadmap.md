@@ -27,10 +27,10 @@ integration test suite:
 ### Object operations
 
 - `GetObject` / `HeadObject` — including byte-range requests (both `bytes=start-end` and suffix `bytes=-N`)
-- `PutObject` — including `x-amz-copy-source` (CopyObject), streaming SigV4, chunked encoding, and additional checksum verification (CRC32, CRC32C, SHA-1, SHA-256)
+- `PutObject` — including `x-amz-copy-source` (CopyObject), streaming SigV4, chunked encoding, and additional checksum verification (CRC32, CRC32C, CRC64NVME, SHA-1, SHA-256, SHA-512, MD5, XXHASH64/3/128)
 - `DeleteObject` — including conditional delete via `If-Match`
 - `DeleteObjects` (multi-delete)
-- `GetObjectTagging` / `PutObjectTagging` — with validation (max 10 tags, no duplicates, key/value length limits)
+- `GetObjectTagging` / `PutObjectTagging` / `DeleteObjectTagging` — with validation (max 10 tags, no duplicates, key/value length limits)
 - `GetObjectAttributes` — returns ETag, ObjectSize, StorageClass, Checksum, ObjectParts
 - `SelectObjectContent` — basic CSV input with `SELECT *` / `SELECT col1, col2` and `WHERE col = 'val'`; supports `FileHeaderInfo` USE / IGNORE / NONE
 
@@ -38,8 +38,8 @@ integration test suite:
 
 - `CreateMultipartUpload`
 - `UploadPart` — including streaming SigV4 and chunked encoding
-- `UploadPartCopy` — copies an existing object into a multipart part
-- `CompleteMultipartUpload` — enforces 5 MB minimum part size (except last), computes multipart ETag
+- `UploadPartCopy` — copies an existing object, or a byte range of it, into a multipart part
+- `CompleteMultipartUpload` — enforces 5 MB minimum part size (except last), computes multipart ETag, verifies the part list and composes or computes the object checksum
 - `AbortMultipartUpload`
 - `ListParts`
 
@@ -265,6 +265,101 @@ HTTP 400 `InvalidKey`:
 Real S3 treats keys as opaque strings and accepts all of these. In practice no
 common client produces them. The restriction disappears once the storage layout
 is hash-based, as described above.
+
+### Bucket ownership is coarse
+
+The bucket owner is recorded as the access key that issued `CreateBucket`, and
+is what exempts the owner from a bucket policy that does not mention them. Two
+consequences:
+
+- Ownership cannot be transferred, and there is no API to read or change it.
+  Correcting it means an `UPDATE` against the metadata database.
+- A bucket created before ownership was recorded has no owner. The migration
+  deliberately does not invent one: guessing would hand someone an exemption
+  they were never granted. Until such a bucket is given an owner by hand, a
+  policy on it must allow every access explicitly, including the creator's.
+
+The `Owner` element in `ListBuckets` and `ListObjects` responses is still the
+hardcoded `admin` and does not reflect the recorded owner. Objects have no owner
+of their own at all; the bucket's owner is the only ownership the server tracks.
+
+## Bucket sub-resource GET returns 404 where S3 returns a default
+
+`GET /bucket?<sub-resource>` answers 404 with a sub-resource-specific error code
+when nothing has been stored. That is correct for `cors`, `tagging`, `website`,
+`replication`, `encryption`, `publicAccessBlock`, `ownershipControls` and
+`lifecycle`, and `missing_config_error` in `src/error.rs` holds that table.
+
+For the remaining sub-resources — `acl`, `logging`, `accelerate`,
+`requestPayment`, `intelligent-tiering`, `inventory`, `metrics` — real S3 answers
+200 with a default document instead: an unset ACL still has an owner, an unset
+`requestPayment` is still `BucketOwner`. MaxIOs3 returns the historical
+`NoSuchLifecycleConfiguration` fallback for all of them. Clients that ask for a
+bucket's ACL therefore see an error where S3 gives them an answer. Fixing this
+means writing the default document per sub-resource, not another error code.
+
+## minio-java cannot sign repeated query parameters against this server
+
+MinIO's Mint suite reports one `minio-java` failure that is not a bug here:
+`listenBucketNotification()` sends `events` twice and gets back
+`SignatureDoesNotMatch`.
+
+AWS SigV4 requires the canonical query string to be sorted by parameter name
+and, where names repeat, by value. MaxIOs3 does that. minio-java does not: it
+builds a multimap with sorted keys and insertion-ordered values, and its own
+source explains why --
+
+    // Building a multimap which only order keys, ordering values is not
+    // performed until MinIO server supports it.
+
+So minio-java signs `events=…Created…&events=…Accessed…` in request order while
+every spec-compliant server canonicalises to `Accessed` first. Real AWS S3
+rejects that signature too; MinIO server accepts it because it shares the
+deviation.
+
+Verified by signing the same request both ways against a running server: sorted
+values are accepted (the request then fails on its merits, with
+`NotImplemented`, since bucket notifications are not supported), insertion order
+is rejected. Changing the header set makes no difference.
+
+The decision is to stay spec-compliant. Accepting a second canonicalisation in
+the authentication path to satisfy one client is not worth it, and the choice is
+locked down by `canonical_query_sorts_repeated_values_per_spec` in
+`src/auth/tests/sigv4.rs` so the sort is not quietly dropped later. Count this
+Mint failure as a known, deliberate deviation.
+
+Were bucket notifications ever implemented, this would need revisiting: a
+compatibility fallback restricted to requests that actually repeat a parameter
+is the obvious shape.
+
+## S3 Select ignores most of the serialization options
+
+One behaviour that is deliberate rather than missing -- CSV whitespace is not
+trimmed -- is written up in `s3-compatibility.md`, because it changes what a
+`WHERE` clause matches.
+
+Quoted CSV is now parsed and written correctly, with `"` as the quote character
+and `""` as the escape, which is the default and what every ordinary client
+sends. Everything else in `CSVInputSerialization` and `CSVOutputSerialization`
+is still ignored:
+
+- `QuoteCharacter` and `QuoteEscapeCharacter` are fixed at `"`. A request
+  asking for `'` or a UTF-8 quote character is accepted and then quietly
+  handled as if it had asked for `"`. An invalid quote character, such as a
+  two-character string, should be rejected with an error and is not.
+- `QuoteFields` is always `ASNEEDED`; `ALWAYS` is not implemented.
+- `Comments` and `AllowQuotedRecordDelimiter` are not read. Quoted record
+  delimiters are in fact always honoured, which is the `TRUE` behaviour.
+- `JSONOutputSerialization` is not implemented: output is always CSV, whatever
+  the request asks for.
+
+Mint's `s3select` suite tests exactly these, so it stops at its first case and
+reports a single failure for the whole suite. Closing that gap is a feature,
+not a parser fix: the request XML has to be read for these fields first, since
+`select_object_content` does not currently parse them at all.
+
+The SQL side is narrow too -- `parse_where_conditions` understands only
+equality against a literal -- but that is a separate piece of work.
 
 ---
 

@@ -6,6 +6,105 @@ use crate::{AppState, S3Error, S3ErrorCode, S3User, SigV4Params};
 use axum::http::StatusCode;
 use std::collections::HashMap;
 
+/// Query parameters that turn a request on an object or bucket into one on a
+/// sub-resource of it.
+const SUB_RESOURCES: &[&str] = &[
+    "accelerate",
+    "acl",
+    "analytics",
+    "attributes",
+    "cors",
+    "encryption",
+    "intelligent-tiering",
+    "inventory",
+    "legal-hold",
+    "lifecycle",
+    "logging",
+    "metrics",
+    "notification",
+    "object-lock",
+    "ownershipControls",
+    "policy",
+    "publicAccessBlock",
+    "replication",
+    "requestPayment",
+    "restore",
+    "retention",
+    "select",
+    "tagging",
+    "torrent",
+    "uploads",
+    "versioning",
+    "website",
+];
+
+fn not_implemented(sub_resource: &str) -> S3Error {
+    S3Error::new(
+        S3ErrorCode::NotImplemented,
+        format!("The sub-resource {sub_resource:?} is not implemented for this operation."),
+        StatusCode::NOT_IMPLEMENTED,
+    )
+}
+
+/// Refuses a request for a sub-resource the handler has not dealt with.
+///
+/// Call it once every supported one has been dispatched. Falling through means
+/// acting on the object itself: `PUT ?acl` replaced its content with the ACL
+/// document and `DELETE ?tagging` deleted it, both reported as a success.
+pub fn reject_sub_resource(query: &[(String, String)]) -> Result<(), S3Error> {
+    match query
+        .iter()
+        .find(|(name, _)| SUB_RESOURCES.contains(&name.as_str()))
+    {
+        Some((name, _)) => Err(not_implemented(name)),
+        None => Ok(()),
+    }
+}
+
+/// The same for requests that overwrite or delete something.
+///
+/// Here a parameter without a value is refused even if it is not in the list.
+/// That is what a sub-resource looks like, S3 keeps adding new ones, and a
+/// needless error costs less than lost data. Signature parameters and those
+/// that take a value may legitimately arrive empty.
+pub fn reject_sub_resource_strictly(query: &[(String, String)]) -> Result<(), S3Error> {
+    reject_sub_resource(query)?;
+    match query.iter().find(|(name, value)| {
+        value.is_empty()
+            && !name.is_empty()
+            && !name.to_ascii_lowercase().starts_with("x-amz-")
+            && !["versionId", "uploadId", "partNumber"].contains(&name.as_str())
+    }) {
+        Some((name, _)) => Err(not_implemented(name)),
+        None => Ok(()),
+    }
+}
+
+/// Looks up a multipart upload, answering NoSuchUpload for anything that is not
+/// one belonging to this bucket and key.
+///
+/// The bucket and key matter: access was checked against the ones in the URL,
+/// so an id from elsewhere would reach an upload nobody checked access to.
+pub async fn find_upload(
+    state: &AppState,
+    upload_id: &str,
+    bucket: &str,
+    key: &str,
+) -> Result<crate::MultipartUpload, S3Error> {
+    state
+        .multipart_meta
+        .get_multipart(upload_id)
+        .await?
+        .filter(|u| u.bucket == bucket && u.key == key)
+        .ok_or_else(|| {
+            S3Error::new(
+                S3ErrorCode::NoSuchUpload,
+                "The specified upload does not exist.",
+                StatusCode::NOT_FOUND,
+            )
+        })
+}
+
 /// Rejects a bucket name or object key that the storage engine would refuse.
 ///
 /// The storage engine validates these too and is the authority — this exists so
@@ -29,6 +128,26 @@ pub fn validate_names(bucket: &str, key: Option<&str>) -> Result<(), S3Error> {
         })?;
     }
     Ok(())
+}
+
+/// Escapes text for interpolation into an XML element.
+///
+/// Most responses go through quick_xml, which escapes on its own. A handful are
+/// assembled by hand with format!, and those carry values the client chose:
+/// object tags above all, which are arbitrary user strings. Without escaping, a
+/// tag value containing `<` produces a response that is not well-formed XML, so
+/// the client fails to parse a reply to a request that in fact succeeded — and
+/// a value crafted with closing and opening tags can forge elements the server
+/// never wrote.
+///
+/// `&` has to be replaced first, or it would corrupt the entities introduced by
+/// the replacements after it.
+pub fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
 }
 
 pub mod admin;
@@ -424,16 +543,107 @@ pub async fn validate_policy(
             &resource_arn,
         );
 
-        if result == crate::auth::policy::PolicyResult::Deny {
-            return Err(S3Error::new(
-                S3ErrorCode::AccessDenied,
-                "Access denied by bucket policy",
-                StatusCode::FORBIDDEN,
-            ));
+        match result {
+            // An explicit Deny always wins, for the owner as much as anyone.
+            crate::auth::policy::PolicyResult::Deny => {
+                return Err(S3Error::new(
+                    S3ErrorCode::AccessDenied,
+                    "Access denied by bucket policy",
+                    StatusCode::FORBIDDEN,
+                ));
+            }
+            crate::auth::policy::PolicyResult::Allow => {}
+            // No statement matched. In S3 that is a denial for everyone except
+            // the bucket owner, who keeps access so that setting a policy can
+            // never lock the owner out of their own bucket. A bucket created
+            // before ownership was recorded has no owner, so nobody gets the
+            // exemption there and the policy has to allow the access outright.
+            crate::auth::policy::PolicyResult::Default => {
+                let owner = state.bucket_meta.get_bucket_owner(bucket).await?;
+                if owner.as_deref() != Some(params.access_key.as_str()) {
+                    return Err(S3Error::new(
+                        S3ErrorCode::AccessDenied,
+                        "Access denied: the bucket policy does not allow this action",
+                        StatusCode::FORBIDDEN,
+                    ));
+                }
+            }
         }
-
-        // In S3, if a policy exists, it must explicitly Allow the action if it's not the owner.
-        // For simplicity, we'll just enforce Deny for now if explicitly denied.
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn query(q: &str) -> Vec<(String, String)> {
+        q.split('&')
+            .map(|p| p.split_once('=').unwrap_or((p, "")))
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn unhandled_sub_resources_are_refused() {
+        for q in ["acl", "acl=1", "retention&versionId=x", "tagging="] {
+            assert!(reject_sub_resource(&query(q)).is_err(), "{q}");
+            assert!(reject_sub_resource_strictly(&query(q)).is_err(), "{q}");
+        }
+        // Not known to the server, but plainly not a request for the object.
+        assert!(reject_sub_resource_strictly(&query("metadataTable")).is_err());
+    }
+
+    #[test]
+    fn ordinary_parameters_are_let_through() {
+        for q in [
+            "",
+            "x-id=PutObject",
+            "uploadId=u&partNumber=1",
+            "versionId=",
+            "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Security-Token=&X-Amz-Expires=60",
+            "AWSAccessKeyId=a&Signature=b&Expires=1",
+        ] {
+            assert!(reject_sub_resource_strictly(&query(q)).is_ok(), "{q}");
+        }
+    }
+
+    // ── xml_escape ────────────────────────────────────────────────────────────
+
+    #[test]
+    fn test_xml_escape_handles_each_metacharacter() {
+        assert_eq!(xml_escape("<"), "&lt;");
+        assert_eq!(xml_escape(">"), "&gt;");
+        assert_eq!(xml_escape("&"), "&amp;");
+        assert_eq!(xml_escape("\""), "&quot;");
+        assert_eq!(xml_escape("'"), "&apos;");
+    }
+
+    #[test]
+    fn test_xml_escape_does_not_double_escape_its_own_output() {
+        // `&` must be replaced first. Were it replaced last, the ampersands
+        // introduced by the earlier replacements would be escaped again and
+        // "<" would come out as "&amp;lt;".
+        assert_eq!(xml_escape("<a>"), "&lt;a&gt;");
+        assert_eq!(xml_escape("&amp;"), "&amp;amp;");
+    }
+
+    #[test]
+    fn test_xml_escape_leaves_ordinary_text_alone() {
+        assert_eq!(xml_escape("plain value"), "plain value");
+        assert_eq!(xml_escape("STANDARD"), "STANDARD");
+        assert_eq!(xml_escape("ümlaut"), "ümlaut");
+        assert_eq!(xml_escape(""), "");
+    }
+
+    #[test]
+    fn test_xml_escape_neutralises_a_forged_element() {
+        // The case that matters: a tag value that tries to close its element
+        // and open others must not survive as markup.
+        let hostile = "x</Value></Tag><Tag><Key>injected</Key><Value>y";
+        let escaped = xml_escape(hostile);
+        assert!(!escaped.contains('<'), "escaped output still contains '<'");
+        assert!(!escaped.contains('>'), "escaped output still contains '>'");
+        assert!(escaped.contains("&lt;/Value&gt;"));
+    }
 }

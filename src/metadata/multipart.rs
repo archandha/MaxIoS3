@@ -12,6 +12,17 @@ pub struct MultipartPart {
     pub part_number: u32,
     pub checksum: String,
     pub size: u64,
+    /// The part's x-amz-checksum-* values as a JSON object, by header name.
+    pub checksums: Option<String>,
+}
+
+impl MultipartPart {
+    pub fn checksum_map(&self) -> crate::checksum::Checksums {
+        self.checksums
+            .as_deref()
+            .and_then(|json| serde_json::from_str(json).ok())
+            .unwrap_or_default()
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]

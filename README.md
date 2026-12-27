@@ -19,8 +19,8 @@ file system for object data.
 - **SigV4 authentication** — AWS Signature Version 4 request signing
 - **Bucket policies** — JSON-based access control (Allow/Deny by action,
   resource, and principal)
-- **Additional checksum algorithms** — CRC32, CRC32C, SHA-1, SHA-256 alongside
-  the standard MD5 ETag
+- **Additional checksum algorithms** — CRC32, CRC32C, CRC64NVME, SHA-1,
+  SHA-256, SHA-512, MD5 and XXHASH64/3/128 alongside the standard MD5 ETag
 - **Multipart upload garbage collection** — background task cleans up stale
   uploads after 24 hours
 - **TLS/HTTPS** — optional, via PEM certificate and key
@@ -65,6 +65,8 @@ When both variables are set the server switches to HTTPS automatically.
 - [Configuration](doc/configuration.md) — environment variables, database schema, default user
 - [Unit Testing](doc/TESTING.md) — running `cargo test`, writing new tests
 - [Integration Testing with Mint](doc/Other_testing.md) — S3 compatibility test suite results
+- [Deliberate deviations from S3](doc/s3-compatibility.md) — intentional
+  behaviour that will surprise someone testing against real S3
 - [Road map](doc/roadmap.md) — planned features and known limitations
 
 ## S3 Compatibility

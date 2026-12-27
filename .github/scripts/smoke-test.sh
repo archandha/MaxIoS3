@@ -20,13 +20,20 @@ s3() { aws --endpoint-url "$ENDPOINT" --no-cli-pager "$@"; }
 # --no-progress keeps the per-chunk upload bar out of the CI log.
 cp_quiet() { s3 s3 cp --no-progress "$@"; }
 
+# Listings go to a file before they are searched, never straight into a pipe.
+# Under `set -o pipefail`, `aws ... | grep -q X` fails whenever grep finds its
+# match and exits before aws has finished writing: aws then dies of SIGPIPE
+# (exit 141) and pipefail reports the whole pipeline as failed, even though the
+# match succeeded. That made this script fail at random.
+
 step() { printf '\n\033[1m==> %s\033[0m\n' "$1"; }
 ok()   { printf '    \033[32mok\033[0m  %s\n' "$1"; }
 fail() { printf '    \033[31mFAIL\033[0m %s\n' "$1" >&2; exit 1; }
 
 step "CreateBucket / ListBuckets"
 s3 s3 mb "s3://$BUCKET"
-s3 s3 ls | grep -q "$BUCKET" || fail "new bucket missing from ListBuckets"
+s3 s3 ls > "$WORK/buckets.txt"
+grep -q "$BUCKET" "$WORK/buckets.txt" || fail "new bucket missing from ListBuckets"
 ok "bucket $BUCKET created and listed"
 
 step "PutObject / GetObject round trip"
@@ -58,6 +65,48 @@ cmp -s "$WORK/small.txt" "$WORK/checksummed.out" \
     || fail "object uploaded with a trailing CRC32 differs after round trip"
 ok "trailing-checksum upload round trips intact"
 
+step "Copying an object onto itself keeps its content"
+# The S3 idiom for changing metadata. It used to truncate the object to zero
+# bytes and answer 200, while HEAD went on reporting the old size.
+s3 s3api copy-object --bucket "$BUCKET" --key small.txt \
+    --copy-source "$BUCKET/small.txt" --metadata-directive REPLACE >/dev/null
+s3 s3api get-object --bucket "$BUCKET" --key small.txt "$WORK/selfcopy.out" >/dev/null
+cmp -s "$WORK/small.txt" "$WORK/selfcopy.out" || fail "self-copy changed the object's content"
+ok "self-copy leaves the content intact"
+
+step "CopyObject replaces metadata and tags when told to"
+# Both directives used to be ignored: 200, and the old values stayed.
+s3 s3api copy-object --bucket "$BUCKET" --key small.txt --copy-source "$BUCKET/small.txt" \
+    --metadata-directive REPLACE --metadata colour=blue --content-type text/x-one \
+    --tagging-directive REPLACE --tagging "stage=one" >/dev/null
+s3 s3api copy-object --bucket "$BUCKET" --key small.txt --copy-source "$BUCKET/small.txt" \
+    --metadata-directive REPLACE --metadata shape=round --content-type text/x-two >/dev/null
+got="$(s3 s3api head-object --bucket "$BUCKET" --key small.txt \
+    --query "join('/',[ContentType,to_string(Metadata.shape),to_string(Metadata.colour)])" --output text)"
+[ "$got" = "text/x-two/round/null" ] || fail "metadata after REPLACE: $got"
+got="$(s3 s3api get-object-tagging --bucket "$BUCKET" --key small.txt --query 'TagSet[0].Value' --output text)"
+[ "$got" = "one" ] || fail "tags must survive replacing the metadata, got: $got"
+ok "metadata and tags are replaced independently"
+
+step "Requests for a sub-resource never touch the object itself"
+# Unknown sub-resources used to fall through to the plain operation: deleting
+# the tags deleted the object, setting an ACL overwrote its content.
+s3 s3api put-object-tagging --bucket "$BUCKET" --key small.txt --tagging 'TagSet=[{Key=a,Value=b}]'
+s3 s3api delete-object-tagging --bucket "$BUCKET" --key small.txt
+got="$(s3 s3api get-object-tagging --bucket "$BUCKET" --key small.txt --query 'length(TagSet)' --output text)" \
+    || fail "the object is gone after deleting its tags"
+[ "$got" = "0" ] || fail "$got tags left after deleting them"
+for how in "put-object-acl --acl private" "put-object-retention --retention Mode=GOVERNANCE,RetainUntilDate=2030-01-01"; do
+    # shellcheck disable=SC2086
+    if s3 s3api $how --bucket "$BUCKET" --key small.txt > "$WORK/sub.txt" 2>&1; then
+        fail "${how%% *} is not supported but reported success"
+    fi
+    grep -q NotImplemented "$WORK/sub.txt" || fail "expected NotImplemented, got: $(cat "$WORK/sub.txt")"
+done
+s3 s3api get-object --bucket "$BUCKET" --key small.txt "$WORK/sub.out" >/dev/null
+cmp -s "$WORK/small.txt" "$WORK/sub.out" || fail "a sub-resource request changed the object"
+ok "tags can be deleted, unsupported sub-resources are refused, the object is intact"
+
 step "Multipart upload (16 MiB forces a real MPU)"
 head -c 16777216 /dev/urandom > "$WORK/big.bin"
 cp_quiet "$WORK/big.bin" "s3://$BUCKET/big.bin" --expected-size 16777216
@@ -86,8 +135,248 @@ step "ListObjects"
 # Uses `s3 ls` rather than `s3api list-objects-v2`: some aws-cli builds crash
 # rendering that subcommand's help string, which has nothing to do with the
 # server. Both hit the same ListObjectsV2 endpoint.
-s3 s3 ls "s3://$BUCKET/" | grep -q small.txt || fail "small.txt missing from the object listing"
+s3 s3 ls "s3://$BUCKET/" > "$WORK/objects.txt"
+grep -q small.txt "$WORK/objects.txt" || fail "small.txt missing from the object listing"
 ok "objects are listed"
+
+step "Paginated ListObjects terminates and is complete"
+# A truncated listing has to carry a resume key. Without one the client asks
+# for the same page for ever: this used to hang any listing past MaxKeys.
+# --page-size forces several round trips over a handful of objects, and the
+# timeout turns a loop into a failure instead of a stuck job.
+PAGE_BUCKET="$BUCKET-pages"
+s3 s3 mb "s3://$PAGE_BUCKET" >/dev/null
+for i in 1 2 3 4 5 6 7; do
+	printf 'x' | cp_quiet - "s3://$PAGE_BUCKET/key-$i.txt" >/dev/null
+done
+
+for api in list-objects-v2 list-objects; do
+	if ! timeout 60 aws --endpoint-url "$ENDPOINT" --no-cli-pager s3api "$api" \
+		--bucket "$PAGE_BUCKET" --page-size 2 \
+		--query 'Contents[].Key' --output text > "$WORK/paged.txt" 2>/dev/null; then
+		fail "$api did not finish paging in 60s -- truncated listing with no resume key?"
+	fi
+	tr '\t' '\n' < "$WORK/paged.txt" | grep -c . > "$WORK/paged-count.txt"
+	count=$(cat "$WORK/paged-count.txt")
+	[ "$count" -eq 7 ] || fail "$api returned $count keys over several pages, expected 7"
+	tr '\t' '\n' < "$WORK/paged.txt" | sort -u | grep -c . > "$WORK/paged-uniq.txt"
+	[ "$(cat "$WORK/paged-uniq.txt")" -eq 7 ] || fail "$api repeated a key across pages"
+	ok "$api paged through 7 keys in pages of 2, each exactly once"
+done
+
+s3 s3 rm "s3://$PAGE_BUCKET" --recursive >/dev/null
+s3 s3 rb "s3://$PAGE_BUCKET" >/dev/null
+
+step "Object checksums are stored and returned"
+# The server used to take an x-amz-checksum-* value, drop it, and answer every
+# later read with nothing -- and a trailing checksum was never even read off
+# the wire, so a corrupt upload was accepted with 200. Both are checked here.
+# Its own bucket, so the objects do not outlive the step.
+CK_BUCKET="$BUCKET-ck"
+s3 s3 mb "s3://$CK_BUCKET" >/dev/null
+for algo in CRC32 CRC32C CRC64NVME SHA1 SHA256; do
+	printf 'checksum payload' | cp_quiet - "s3://$CK_BUCKET/ck-$algo.txt" \
+		--checksum-algorithm "$algo" >/dev/null
+	s3 s3api head-object --bucket "$CK_BUCKET" --key "ck-$algo.txt" > "$WORK/ck.json"
+	grep -q "Checksum$algo" "$WORK/ck.json" \
+		|| fail "$algo was accepted on upload but HEAD returned no checksum"
+done
+ok "all five checksum algorithms survive a round trip"
+
+s3 s3api get-object-attributes --bucket "$CK_BUCKET" --key "ck-SHA256.txt" \
+	--object-attributes Checksum > "$WORK/ck-attrs.json"
+grep -q "ChecksumSHA256" "$WORK/ck-attrs.json" \
+	|| fail "GetObjectAttributes returned no checksum"
+ok "GetObjectAttributes reports the checksum"
+
+# A ranged read returns part of the body, so the whole-object checksum must be
+# left off: sent anyway, the client compares it against the bytes it got and
+# rejects a range it read perfectly well.
+s3 s3api get-object --bucket "$CK_BUCKET" --key ck-SHA256.txt \
+	--range "bytes=0-3" "$WORK/ck-range.out" > "$WORK/ck-range.json"
+grep -q "Checksum" "$WORK/ck-range.json" \
+	&& fail "a ranged GET returned a whole-object checksum"
+ok "a ranged GET omits the whole-object checksum"
+
+# A value that does not match the body must be refused, not stored.
+printf 'checksum payload' > "$WORK/ck-body.txt"
+if s3 s3api put-object --bucket "$CK_BUCKET" --key ck-bad.txt \
+	--body "$WORK/ck-body.txt" \
+	--checksum-sha256 "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" >/dev/null 2>&1; then
+	fail "an upload whose checksum did not match the body was ACCEPTED"
+fi
+ok "a checksum that does not match the body is rejected"
+
+# Older AWS CLIs do not know the XXHASH family, so these go through curl. The
+# expected values come from the Go implementations.
+ck_curl() {
+	curl -s --aws-sigv4 "aws:amz:${AWS_DEFAULT_REGION:-us-east-1}:s3" \
+		--user "$AWS_ACCESS_KEY_ID:$AWS_SECRET_ACCESS_KEY" \
+		-H "x-amz-content-sha256: UNSIGNED-PAYLOAD" "$@"
+}
+for sum in xxhash64=mNplTh6zfZw= xxhash3=uSgPcgDSzQs= xxhash128=EB8RKZLxBX68KcWIA0S5Bw==; do
+	algo="${sum%%=*}"
+	url="$ENDPOINT/$CK_BUCKET/ck-$algo.txt"
+	code="$(ck_curl -o /dev/null -w '%{http_code}' -T "$WORK/ck-body.txt" \
+		-H "x-amz-checksum-$algo: ${sum#*=}" "$url")"
+	[ "$code" = 200 ] || fail "a correct $algo checksum was refused: $code"
+	ck_curl -I -H "x-amz-checksum-mode: ENABLED" "$url" > "$WORK/ck-head.txt"
+	grep -qiF "x-amz-checksum-$algo: ${sum#*=}" "$WORK/ck-head.txt" \
+		|| fail "HEAD did not return the $algo checksum"
+	code="$(ck_curl -o "$WORK/bad.txt" -w '%{http_code}' -T "$WORK/ck-body.txt" \
+		-H "x-amz-checksum-$algo: AAAAAAAAAAA=" "$url")"
+	{ [ "$code" = 400 ] && grep -q BadDigest "$WORK/bad.txt"; } || fail "a wrong $algo checksum gave $code"
+done
+ok "XXHASH64, XXHASH3 and XXHASH128 are verified and returned"
+
+step "Multipart checksums are verified, composed and returned"
+# UploadPart used to discard every checksum, so a part damaged on the way was
+# accepted with 200. Expected values are computed here, not taken from the
+# server: a composite is the hash over the raw digests of the parts.
+head -c 5242880 "$WORK/big.bin" > "$WORK/p1"
+tail -c 1000 "$WORK/big.bin" > "$WORK/p2"
+cat "$WORK/p1" "$WORK/p2" > "$WORK/p12"
+sha_b64() { openssl dgst -sha256 -binary "$1" | base64; }
+SUM1="$(sha_b64 "$WORK/p1")"
+SUM2="$(sha_b64 "$WORK/p2")"
+{ openssl dgst -sha256 -binary "$WORK/p1"; openssl dgst -sha256 -binary "$WORK/p2"; } > "$WORK/digests"
+COMPOSITE="$(sha_b64 "$WORK/digests")"
+WHOLE="$(sha_b64 "$WORK/p12")"
+
+mpu() { local op="$1"; shift; s3 s3api "$op" --bucket "$CK_BUCKET" --key mpu.bin "$@"; }
+MPU_ID="$(mpu create-multipart-upload --checksum-algorithm SHA256 --query UploadId --output text)"
+mpu upload-part --upload-id "$MPU_ID" --part-number 1 --body "$WORK/p1" --checksum-sha256 "$SUM1" > "$WORK/up1.json"
+grep -qF "$SUM1" "$WORK/up1.json" || fail "UploadPart did not return the part's checksum"
+
+# Damaged retry of part 1: refused, and the good part has to survive it.
+if mpu upload-part --upload-id "$MPU_ID" --part-number 1 --body "$WORK/p2" \
+	--checksum-sha256 "$SUM1" > "$WORK/bad.txt" 2>&1; then
+	fail "a part whose checksum did not match its body was ACCEPTED"
+fi
+grep -q BadDigest "$WORK/bad.txt" || fail "expected BadDigest, got: $(cat "$WORK/bad.txt")"
+ok "a damaged part is rejected"
+
+ETAG1="$(mpu list-parts --upload-id "$MPU_ID" --query 'Parts[0].ETag' --output text)"
+ETAG2="$(mpu upload-part --upload-id "$MPU_ID" --part-number 2 --body "$WORK/p2" \
+	--checksum-sha256 "$SUM2" --query ETag --output text)"
+# Uploaded, but not listed at completion: must not end up in the object.
+mpu upload-part --upload-id "$MPU_ID" --part-number 3 --body "$WORK/small.txt" --checksum-algorithm SHA256 >/dev/null
+PARTS="Parts=[{PartNumber=1,ETag=$ETAG1,ChecksumSHA256=$SUM1},{PartNumber=2,ETag=$ETAG2,ChecksumSHA256=$SUM2}]"
+
+if mpu complete-multipart-upload --upload-id "$MPU_ID" --multipart-upload "$PARTS" \
+	--checksum-sha256 "$WHOLE" > "$WORK/bad.txt" 2>&1; then
+	fail "completion with a wrong object checksum was ACCEPTED"
+fi
+grep -q BadDigest "$WORK/bad.txt" || fail "expected BadDigest, got: $(cat "$WORK/bad.txt")"
+ok "a wrong object checksum is rejected at completion"
+
+expect() {
+	local what="$1" want="$2" got="$3"
+	[ "$got" = "$want" ] || fail "$what: expected $want, got $got"
+}
+expect "CompleteMultipartUpload" "$COMPOSITE-2" "$(mpu complete-multipart-upload --upload-id "$MPU_ID" \
+	--multipart-upload "$PARTS" --query ChecksumSHA256 --output text)"
+expect "HeadObject" "$COMPOSITE-2/COMPOSITE" "$(mpu head-object --checksum-mode ENABLED \
+	--query "join('/',[ChecksumSHA256,ChecksumType])" --output text)"
+expect "GetObjectAttributes" "$COMPOSITE/$SUM2" "$(mpu get-object-attributes \
+	--object-attributes Checksum ObjectParts \
+	--query "join('/',[Checksum.ChecksumSHA256,ObjectParts.Parts[1].ChecksumSHA256])" --output text)"
+mpu get-object --checksum-mode ENABLED "$WORK/mpu.out" >/dev/null
+cmp -s "$WORK/p12" "$WORK/mpu.out" || fail "the object is not made of exactly the listed parts"
+expect "GetObject of part 2" "$SUM2" "$(mpu get-object --part-number 2 --checksum-mode ENABLED \
+	"$WORK/part2.out" --query ChecksumSHA256 --output text)"
+cmp -s "$WORK/p2" "$WORK/part2.out" || fail "partNumber=2 did not return the second part"
+s3 s3api copy-object --bucket "$CK_BUCKET" --key mpu-copy.bin --copy-source "$CK_BUCKET/mpu.bin" >/dev/null
+expect "HeadObject of a copy" "$WHOLE/FULL_OBJECT" "$(s3 s3api head-object --bucket "$CK_BUCKET" \
+	--key mpu-copy.bin --checksum-mode ENABLED --query "join('/',[ChecksumSHA256,ChecksumType])" --output text)"
+ok "composite, per-part and full-object checksums are all correct"
+
+s3 s3 rm "s3://$CK_BUCKET" --recursive >/dev/null
+s3 s3 rb "s3://$CK_BUCKET" >/dev/null
+
+step "Upload ids are confined to their own upload"
+# The id used to be joined onto the temp directory unchecked: `../x` wrote
+# outside it, and aborting such an id deleted whatever directory it named.
+# ListParts, reached through GET, checked no signature at all.
+MP_BUCKET="$BUCKET-mpid"
+s3 s3 mb "s3://$MP_BUCKET" >/dev/null
+UPLOAD_ID="$(s3 s3api create-multipart-upload --bucket "$MP_BUCKET" --key a.bin \
+	--query UploadId --output text)"
+
+expect_no_such_upload() {
+	local what="$1"
+	shift
+	if s3 s3api "$@" --bucket "$MP_BUCKET" > "$WORK/mpid.txt" 2>&1; then
+		fail "$what was ACCEPTED"
+	fi
+	grep -q NoSuchUpload "$WORK/mpid.txt" \
+		|| fail "$what: expected NoSuchUpload, got: $(cat "$WORK/mpid.txt")"
+}
+expect_no_such_upload "UploadPart with a traversing id" \
+	upload-part --key a.bin --part-number 1 --upload-id "../escape-probe" --body "$WORK/small.txt"
+expect_no_such_upload "UploadPart under another key's id" \
+	upload-part --key b.bin --part-number 1 --upload-id "$UPLOAD_ID" --body "$WORK/small.txt"
+expect_no_such_upload "AbortMultipartUpload under another key's id" \
+	abort-multipart-upload --key b.bin --upload-id "$UPLOAD_ID"
+ok "foreign and traversing upload ids are refused"
+s3 s3api abort-multipart-upload --bucket "$MP_BUCKET" --key a.bin --upload-id "no-such-upload" \
+	|| fail "aborting an unknown upload must succeed, clients repeat the request"
+ok "aborting an unknown upload is a no-op"
+
+s3 s3api list-parts --bucket "$MP_BUCKET" --key a.bin --upload-id "$UPLOAD_ID" >/dev/null \
+	|| fail "a signed ListParts was refused"
+if s3 s3api list-parts --bucket "$MP_BUCKET" --key a.bin --upload-id "$UPLOAD_ID" \
+	--no-sign-request >/dev/null 2>&1; then
+	fail "an unsigned ListParts was ACCEPTED"
+fi
+ok "ListParts requires a signature"
+
+s3 s3api abort-multipart-upload --bucket "$MP_BUCKET" --key a.bin --upload-id "$UPLOAD_ID"
+s3 s3 rb "s3://$MP_BUCKET" >/dev/null
+
+step "UploadPartCopy honours the range and the source's policy"
+# The range used to be ignored: every part became a copy of the whole source,
+# and the assembled object was larger than asked for, with status 200.
+CP_BUCKET="$BUCKET-cp"
+s3 s3 mb "s3://$CP_BUCKET" >/dev/null
+cpart() { s3 s3api upload-part-copy --bucket "$CP_BUCKET" --key joined.bin --upload-id "$CP_ID" \
+	--copy-source "$BUCKET/big.bin" "$@"; }
+CP_ID="$(s3 s3api create-multipart-upload --bucket "$CP_BUCKET" --key joined.bin --query UploadId --output text)"
+CP1="$(cpart --part-number 1 --copy-source-range bytes=1000-5243879 --query CopyPartResult.ETag --output text)"
+CP2="$(cpart --part-number 2 --copy-source-range bytes=16777116-16777215 --query CopyPartResult.ETag --output text)"
+if cpart --part-number 3 --copy-source-range bytes=0-16777216 > "$WORK/cp.txt" 2>&1; then
+	fail "a copy range past the end of the source was ACCEPTED"
+fi
+grep -q InvalidArgument "$WORK/cp.txt" || fail "expected InvalidArgument, got: $(cat "$WORK/cp.txt")"
+if cpart --part-number 3 --copy-source-if-match '"0"' > "$WORK/cp.txt" 2>&1; then
+	fail "UploadPartCopy ignored a condition that does not hold"
+fi
+s3 s3api complete-multipart-upload --bucket "$CP_BUCKET" --key joined.bin --upload-id "$CP_ID" \
+	--multipart-upload "Parts=[{PartNumber=1,ETag=$CP1},{PartNumber=2,ETag=$CP2}]" >/dev/null
+s3 s3api get-object --bucket "$CP_BUCKET" --key joined.bin "$WORK/joined.out" >/dev/null
+{ tail -c +1001 "$WORK/big.bin" | head -c 5242880 || true; tail -c 100 "$WORK/big.bin"; } > "$WORK/joined.want"
+cmp -s "$WORK/joined.want" "$WORK/joined.out" || fail "the object is not made of the requested ranges"
+ok "parts contain exactly the requested ranges"
+
+# Permission on the destination is not permission to read the source.
+s3 s3api put-object --bucket "$CP_BUCKET" --key secret.txt --body "$WORK/small.txt" >/dev/null
+s3 s3api put-bucket-policy --bucket "$CP_BUCKET" --policy "{\"Version\":\"2012-10-17\",\"Statement\":[{
+	\"Effect\":\"Deny\",\"Principal\":\"*\",\"Action\":\"s3:GetObject\",
+	\"Resource\":\"arn:aws:s3:::$CP_BUCKET/secret.txt\"}]}"
+CP_ID="$(s3 s3api create-multipart-upload --bucket "$BUCKET" --key stolen.txt --query UploadId --output text)"
+for how in copy-object "upload-part-copy --part-number 1 --upload-id $CP_ID"; do
+	# shellcheck disable=SC2086
+	if s3 s3api $how --bucket "$BUCKET" --key stolen.txt \
+		--copy-source "$CP_BUCKET/secret.txt" > "$WORK/cp.txt" 2>&1; then
+		fail "${how%% *} copied an object its caller may not read"
+	fi
+	grep -q AccessDenied "$WORK/cp.txt" || fail "expected AccessDenied, got: $(cat "$WORK/cp.txt")"
+done
+ok "copying needs read access to the source"
+s3 s3api abort-multipart-upload --bucket "$BUCKET" --key stolen.txt --upload-id "$CP_ID"
+s3 s3api delete-bucket-policy --bucket "$CP_BUCKET"
+s3 s3 rm "s3://$CP_BUCKET" --recursive >/dev/null
+s3 s3 rb "s3://$CP_BUCKET" >/dev/null
 
 step "A wrong secret key is rejected"
 if AWS_SECRET_ACCESS_KEY="definitely-the-wrong-key" \
@@ -101,7 +390,8 @@ s3 s3 rm "s3://$BUCKET/small.txt"
 s3 s3 rm "s3://$BUCKET/checksummed.txt"
 s3 s3 rm "s3://$BUCKET/big.bin"
 s3 s3 rb "s3://$BUCKET"
-s3 s3 ls | grep -q "$BUCKET" && fail "bucket still listed after DeleteBucket"
+s3 s3 ls > "$WORK/buckets-after.txt"
+grep -q "$BUCKET" "$WORK/buckets-after.txt" && fail "bucket still listed after DeleteBucket"
 ok "bucket and objects removed"
 
 printf '\n\033[32mSmoke test passed.\033[0m\n'

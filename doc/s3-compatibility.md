@@ -1,0 +1,147 @@
+# Deliberate deviations from S3
+
+Behaviour that is intentional but will surprise someone testing MaxIOs3 against
+a real S3 implementation, or against an older build of this server. Each entry
+says what changed, why, and how to tell it apart from a bug.
+
+For gaps that are simply unimplemented, see `roadmap.md`.
+
+---
+
+## S3 Select does not trim whitespace in CSV fields
+
+Whitespace around a CSV value is part of that value. Given
+
+```csv
+name,count
+ alice,1
+alice,2
+```
+
+the first record's `name` is `" alice"`, with the leading space, not `"alice"`.
+It follows that
+
+```sql
+SELECT count FROM S3Object WHERE name = 'alice'
+```
+
+returns `2` only -- one record, not two. Matching the other one means asking for
+the space: `WHERE name = ' alice'`.
+
+The same value is written back out unchanged, so a `SELECT *` over a file whose
+columns are padded for readability returns the padding too.
+
+### Why
+
+Until December 2026 every field was trimmed after splitting. That looked
+convenient and was wrong in a way that lost data: the trim ran on quoted fields
+as well, so `"ac, abs, moon"` came back as `ac,abs,moon` -- the spaces gone and
+the quoting destroyed. The trim could not be kept for unquoted fields alone
+without inventing a rule S3 does not have, so it went entirely.
+
+RFC 4180 and S3 Select both treat whitespace as data. A client that wants it
+gone can `TRIM()` in the query or quote its fields.
+
+### Telling it apart from a bug
+
+A `WHERE` clause that matched before this change and does not now, against a CSV
+with spaces after its delimiters, is this behaviour and not a regression. A
+quick check:
+
+```sql
+SELECT * FROM S3Object WHERE col = ' value'
+```
+
+If adding the leading space makes the row appear, the value really does carry
+it. If neither form matches, something else is wrong.
+
+The behaviour is pinned by `unquoted_whitespace_is_kept` and
+`unquoted_whitespace_counts_in_a_where_clause` in `src/handlers/multipart.rs`.
+
+---
+
+## A missing bucket sub-resource answers 404, not a default document
+
+`GET /bucket?acl`, `?logging`, `?accelerate`, `?requestPayment`,
+`?intelligent-tiering`, `?inventory` and `?metrics` return
+`NoSuchLifecycleConfiguration` when nothing has been stored. Real S3 answers
+200 with a default document instead -- an unset ACL still has an owner, an unset
+`requestPayment` is still `BucketOwner`.
+
+The sub-resources that do have their own code -- `cors`, `tagging`, `website`,
+`replication`, `encryption`, `publicAccessBlock`, `ownershipControls`,
+`lifecycle` -- answer correctly. See `missing_config_error` in `src/error.rs`.
+
+---
+
+## Unsupported sub-resources answer 501 NotImplemented
+
+Object ACLs, retention, legal holds and torrents are not implemented. Requests
+for them, such as `PUT /bucket/key?acl`, get `501 NotImplemented`.
+
+`PUT` and `DELETE` also refuse any query parameter without a value that the
+server does not know, because that is what a sub-resource looks like. Real S3
+ignores unknown parameters. The difference is deliberate: until December 2026
+such requests were carried out on the object itself, so `PUT ?acl` replaced its
+content with the ACL document and `DELETE ?tagging` deleted it, and both
+reported success. See `reject_sub_resource_strictly` in `src/handlers/mod.rs`.
+
+---
+
+## minio-java cannot sign repeated query parameters
+
+MinIO's Mint suite reports `listenBucketNotification()` failing with
+`SignatureDoesNotMatch`. That is minio-java deviating from AWS SigV4, not a bug
+here: it does not sort repeated query parameter values, and says so in its own
+source. Real AWS S3 rejects the same signature. Full reasoning in
+`roadmap.md`.
+
+Count this Mint failure as expected.
+
+---
+
+## S3 Select ignores most serialization options
+
+`QuoteCharacter`, `QuoteEscapeCharacter`, `QuoteFields`, `Comments`,
+`AllowQuotedRecordDelimiter` and `JSONOutputSerialization` are accepted and then
+ignored; the quote character is always `"` and the output is always CSV. Mint's
+`s3select` suite tests exactly these and therefore fails. See `roadmap.md`.
+
+## Checksums are not returned on a ranged GET
+
+A stored `x-amz-checksum-*` value covers the whole object. A ranged `GET`
+returns part of it, so the header is left off that response, exactly as S3
+does.
+
+This matters because a client that receives the header checks the bytes it got
+against it. Sent with a partial body, the whole-object checksum never matches,
+and the client rejects a range it read perfectly well. The AWS CLI fails such a
+read with
+
+```
+Expected checksum 4BkqeRjBx3E= did not match calculated checksum: M3eFcAZSQlc=
+```
+
+A read with `partNumber` is different: it returns exactly the bytes of one part,
+so the response carries that part's checksum. An arbitrary `Range` never does,
+even if it happens to match a part. A client that needs the checksum should read
+the whole object or a whole part.
+
+## Multipart checksums
+
+The algorithm and type named at `CreateMultipartUpload` apply to the whole
+upload. A part sent without that checksum is not refused, as S3 does; the server
+computes the value itself. A checksum the client does send is always verified.
+
+- `COMPOSITE` is the default, `FULL_OBJECT` is available for the CRCs and is the
+  only type for CRC64NVME, as in S3.
+- An unknown algorithm is refused with `InvalidArgument` at
+  `CreateMultipartUpload`.
+- `CopyObject` stores a full-object checksum in place of a composite one, since
+  the copy has no parts. The ETag is still taken over from the source.
+
+## Checksum algorithms
+
+All algorithms S3 defines are verified, stored and returned: CRC32, CRC32C,
+CRC64NVME, SHA1, SHA256, SHA512, MD5, XXHASH64, XXHASH3 and XXHASH128. A body
+that does not match its checksum is rejected rather than stored.
