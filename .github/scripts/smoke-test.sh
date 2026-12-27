@@ -253,6 +253,28 @@ want_status "If-Match with the current ETag" 200 "$(put_status "$WORK/repl.txt" 
 [ "$(ck_curl "$url")" = "replacement" ] || fail "a permitted conditional upload was not stored"
 ok "conditions are honoured and refused uploads change nothing"
 
+# The object now holds "replacement". Reads ignored conditions as well, so
+# every cache fetched everything again.
+etag="$(openssl dgst -md5 "$WORK/repl.txt" | sed 's/.* //')"
+get_status() { ck_curl -o "$WORK/put.txt" -w '%{http_code}' "$@" "$url"; }
+modified="$(ck_curl -I "$url" | tr -d '\r' | sed -n 's/^last-modified: //Ip')"
+for head in "" -I; do
+	# shellcheck disable=SC2086
+	want_status "read $head If-None-Match current" 304 "$(get_status $head -H "If-None-Match: \"$etag\"")"
+	# shellcheck disable=SC2086
+	want_status "read $head If-None-Match stale" 200 "$(get_status $head -H 'If-None-Match: "abc"')"
+	# shellcheck disable=SC2086
+	want_status "read $head If-Match stale" 412 "$(get_status $head -H 'If-Match: "abc"')"
+	# shellcheck disable=SC2086
+	want_status "read $head If-Modified-Since" 304 "$(get_status $head -H "If-Modified-Since: $modified")"
+done
+ck_curl -I -H "If-None-Match: \"$etag\"" "$url" > "$WORK/304.txt"
+if grep -qi '^content-length: 0' "$WORK/304.txt"; then fail "a 304 claims that the object is empty"; fi
+want_status "If-Range current" 206 "$(get_status -H 'Range: bytes=0-3' -H "If-Range: \"$etag\"")"
+want_status "If-Range stale" 200 "$(get_status -H 'Range: bytes=0-3' -H 'If-Range: "abc"')"
+[ "$(cat "$WORK/put.txt")" = "replacement" ] || fail "a stale If-Range must return the whole object"
+ok "conditional GET and HEAD answer 304, 412 and 206 as they should"
+
 step "Multipart checksums are verified, composed and returned"
 # UploadPart used to discard every checksum, so a part damaged on the way was
 # accepted with 200. Expected values are computed here, not taken from the

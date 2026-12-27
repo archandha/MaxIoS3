@@ -28,6 +28,7 @@ integration test suite:
 
 - `GetObject` / `HeadObject` — including byte-range requests (both `bytes=start-end` and suffix `bytes=-N`)
 - `PutObject` — including `x-amz-copy-source` (CopyObject), streaming SigV4, chunked encoding, and additional checksum verification (CRC32, CRC32C, CRC64NVME, SHA-1, SHA-256, SHA-512, MD5, XXHASH64/3/128)
+- `If-Match`, `If-None-Match`, `If-Modified-Since`, `If-Unmodified-Since` and `If-Range` on `GetObject` / `HeadObject`
 - `If-Match` / `If-None-Match` on `PutObject`, `CopyObject` and `CompleteMultipartUpload`
 - `DeleteObject` — including conditional delete via `If-Match`
 - `DeleteObjects` (multi-delete)

@@ -446,14 +446,7 @@ fn check_copy_conditions(
     source: &S3ObjectMetadata,
 ) -> Result<(), S3Error> {
     let header = |name: &str| headers.get(name).and_then(|h| h.to_str().ok());
-    // HTTP dates have whole seconds. Compared with the stored fraction, an
-    // object would count as modified after its own Last-Modified.
-    let date = |name: &str| {
-        let value = header(name)?;
-        chrono::DateTime::parse_from_rfc2822(value)
-            .ok()
-            .map(|d| d.timestamp())
-    };
+    let date = |name: &str| super::date_header(headers, name);
     let etag = source.checksum.trim_matches('"');
     let modified = source.created_at.timestamp();
 
