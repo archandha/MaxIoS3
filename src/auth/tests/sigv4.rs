@@ -1,6 +1,6 @@
 // Tests for SigV4 authorization header and pre-signed URL query-string parsing.
 
-use crate::auth::SigV4Params;
+use crate::auth::{check_age, AgeError, SigV4Params};
 use std::collections::HashMap;
 
 // ── Header parsing ────────────────────────────────────────────────────────────
@@ -261,5 +261,63 @@ fn canonical_query_drops_the_signature_parameter() {
     assert_eq!(
         canonical_query_line(&[("X-Amz-Signature", "deadbeef"), ("acl", "")]),
         "acl="
+    );
+}
+
+// ── Age of a request ─────────────────────────────────────────────────────────
+
+/// Checks a request signed at 2026-12-27 12:00:00 the given seconds later.
+fn age(expires: Option<u64>, seconds_later: i64) -> Result<(), AgeError> {
+    let params = SigV4Params {
+        access_key: "a".into(),
+        credential_scope: "20261227/us-east-1/s3/aws4_request".into(),
+        signed_headers: vec!["host".into()],
+        signature: String::new(),
+        is_presigned: expires.is_some(),
+        expires,
+        amz_date: None,
+    };
+    let signed: chrono::DateTime<chrono::Utc> = "2026-12-27T12:00:00Z".parse().unwrap();
+    let now = signed + chrono::TimeDelta::seconds(seconds_later);
+    check_age(&params, Some("20261227T120000Z"), now)
+}
+
+#[test]
+fn a_signed_request_is_good_for_fifteen_minutes() {
+    assert_eq!(age(None, 0), Ok(()));
+    assert_eq!(age(None, 900), Ok(()));
+    assert_eq!(age(None, -900), Ok(()));
+    assert_eq!(age(None, 901), Err(AgeError::Skewed));
+    assert_eq!(age(None, -901), Err(AgeError::Skewed));
+}
+
+#[test]
+fn a_presigned_url_is_good_until_it_expires() {
+    assert_eq!(age(Some(60), 60), Ok(()));
+    assert_eq!(age(Some(60), 61), Err(AgeError::Expired));
+    // The clock of whoever made the URL is a little ahead.
+    assert_eq!(age(Some(60), -30), Ok(()));
+    assert_eq!(age(Some(60), -901), Err(AgeError::Skewed));
+    assert_eq!(age(Some(604_800), 604_800), Ok(()));
+    assert_eq!(age(Some(604_801), 0), Err(AgeError::ExpiresTooLong));
+    assert_eq!(age(Some(u64::MAX), 0), Err(AgeError::ExpiresTooLong));
+}
+
+#[test]
+fn the_date_must_be_readable_and_match_the_credential() {
+    let mut params = SigV4Params::parse(
+        "AWS4-HMAC-SHA256 Credential=a/20261227/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=s",
+    )
+    .unwrap();
+    let now = "2026-12-27T12:00:00Z".parse().unwrap();
+    assert_eq!(check_age(&params, None, now), Err(AgeError::NoDate));
+    assert_eq!(
+        check_age(&params, Some("today"), now),
+        Err(AgeError::NoDate)
+    );
+    params.credential_scope = "20261226/us-east-1/s3/aws4_request".into();
+    assert_eq!(
+        check_age(&params, Some("20261227T120000Z"), now),
+        Err(AgeError::OtherDay)
     );
 }
