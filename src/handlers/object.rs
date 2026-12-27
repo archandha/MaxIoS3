@@ -499,7 +499,7 @@ pub async fn get_object(
                 }
                 tracing::debug!(key = %key, value = %value, "Setting metadata header");
                 if let Ok(header_name) = HeaderName::from_str(key) {
-                    if let Ok(header_value) = HeaderValue::from_str(value) {
+                    if let Some(header_value) = super::metadata_header_value(key, value) {
                         response_headers.insert(header_name, header_value);
                     } else {
                         tracing::warn!(key = %key, value = %value, "Header value invalid");
