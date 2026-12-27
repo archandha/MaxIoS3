@@ -282,6 +282,34 @@ pub mod multipart;
 pub mod object;
 pub mod post_object;
 
+/// The text of a header, including one that is not plain ASCII.
+///
+/// `HeaderValue::to_str` fails on such a value, and treating the failure as an
+/// empty or missing header breaks signatures and loses data. Clients send
+/// UTF-8, or Latin-1 as HTTP once specified (Node.js still does). Both sign
+/// the text itself in UTF-8.
+pub(crate) fn header_text(value: &axum::http::HeaderValue) -> String {
+    let bytes = value.as_bytes();
+    std::str::from_utf8(bytes).map_or_else(
+        |_| bytes.iter().map(|b| char::from(*b)).collect(),
+        str::to_string,
+    )
+}
+
+/// The header value that returns stored metadata to a client.
+///
+/// As S3 documents it, user metadata outside ASCII is encoded after RFC 2047.
+/// Other headers go out the way they came in.
+pub(crate) fn metadata_header_value(name: &str, value: &str) -> Option<axum::http::HeaderValue> {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    if name.starts_with("x-amz-meta-") && !value.is_ascii() {
+        return format!("=?UTF-8?B?{}?=", STANDARD.encode(value))
+            .parse()
+            .ok();
+    }
+    axum::http::HeaderValue::from_bytes(value.as_bytes()).ok()
+}
+
 pub async fn validate_auth(
     state: &AppState,
     method: &str,
@@ -357,7 +385,7 @@ pub async fn validate_auth(
         let values: Vec<_> = headers
             .get_all(name)
             .iter()
-            .map(|v| v.to_str().unwrap_or("").trim())
+            .map(|v| header_text(v).trim_ascii().to_string())
             .collect();
         header_map.insert(hn, values.join(","));
     }
@@ -438,7 +466,7 @@ async fn validate_auth_sigv2_header(
         let values: Vec<_> = headers
             .get_all(name)
             .iter()
-            .map(|v| v.to_str().unwrap_or("").trim())
+            .map(|v| header_text(v).trim_ascii().to_string())
             .collect();
         header_map.insert(hn, values.join(","));
     }
@@ -709,6 +737,25 @@ mod tests {
             .map(|p| p.split_once('=').unwrap_or((p, "")))
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect()
+    }
+
+    #[test]
+    fn header_text_survives_outside_ascii() {
+        let text = |bytes: &[u8]| header_text(&axum::http::HeaderValue::from_bytes(bytes).unwrap());
+        assert_eq!(text(b"a   b"), "a   b");
+        assert_eq!(text("商品".as_bytes()), "商品");
+        // Latin-1, which is not valid UTF-8.
+        assert_eq!(text(b"Ol\xe1"), "Olá");
+    }
+
+    #[test]
+    fn user_metadata_is_returned_after_rfc_2047() {
+        let value = |name, v| metadata_header_value(name, v).unwrap();
+        assert_eq!(value("x-amz-meta-a", "a   b"), "a   b");
+        assert_eq!(value("x-amz-meta-a", "商品"), "=?UTF-8?B?5ZWG5ZOB?=");
+        let disposition = value("content-disposition", "filename=ü");
+        assert_eq!(disposition.as_bytes(), "filename=ü".as_bytes());
+        assert!(metadata_header_value("x-amz-meta-a", "a\nb").is_none());
     }
 
     fn read_headers(pairs: &[(&'static str, &str)]) -> axum::http::HeaderMap {

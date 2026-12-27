@@ -300,7 +300,7 @@ pub(super) fn metadata_from_headers(headers: &axum::http::HeaderMap) -> HashMap<
     let mut metadata: HashMap<String, String> = headers
         .iter()
         .filter(|(k, _)| k.as_str().starts_with("x-amz-meta-"))
-        .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or("").to_string()))
+        .map(|(k, v)| (k.as_str().to_string(), super::header_text(v)))
         .collect();
     for hdr in [
         "content-language",
@@ -308,8 +308,8 @@ pub(super) fn metadata_from_headers(headers: &axum::http::HeaderMap) -> HashMap<
         "cache-control",
         "expires",
     ] {
-        if let Some(v) = headers.get(hdr).and_then(|h| h.to_str().ok()) {
-            metadata.insert(hdr.to_string(), v.to_string());
+        if let Some(v) = headers.get(hdr) {
+            metadata.insert(hdr.to_string(), super::header_text(v));
         }
     }
     // aws-chunked describes how the upload was framed. The framing is gone
@@ -974,13 +974,10 @@ pub async fn put_handler(
         let upload = super::find_upload(&state, upload_id, &bucket, &key).await?;
 
         // Check for UploadPartCopy: uploadId + partNumber + x-amz-copy-source
-        if let Some(copy_source) = headers
-            .get("x-amz-copy-source")
-            .and_then(|h| h.to_str().ok())
-        {
+        if let Some(copy_source) = headers.get("x-amz-copy-source").map(super::header_text) {
             tracing::info!(upload_id = %upload_id, part = part_number, source = %copy_source, "Upload Part Copy");
 
-            let source = resolve_copy_source(&state, &params, copy_source, &headers).await?;
+            let source = resolve_copy_source(&state, &params, &copy_source, &headers).await?;
             let range = match headers.get("x-amz-copy-source-range") {
                 Some(value) => {
                     let size = state
@@ -1093,15 +1090,12 @@ pub async fn put_handler(
         );
         insert_checksum_headers(&mut resp_headers, &checksums);
         Ok((StatusCode::OK, resp_headers).into_response())
-    } else if let Some(copy_source) = headers
-        .get("x-amz-copy-source")
-        .and_then(|h| h.to_str().ok())
-    {
+    } else if let Some(copy_source) = headers.get("x-amz-copy-source").map(super::header_text) {
         tracing::info!(bucket = %bucket, key = %key, source = %copy_source, "Copy Object");
 
         // Taken before the source is read, which may be this very object.
         let _guard = super::lock_for_write(&state, &headers, &bucket, &key).await?;
-        let source = resolve_copy_source(&state, &params, copy_source, &headers).await?;
+        let source = resolve_copy_source(&state, &params, &copy_source, &headers).await?;
         let src_meta = source.meta;
 
         let (mut metadata, content_type) = copied_metadata(&headers, &src_meta)?;

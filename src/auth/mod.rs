@@ -275,8 +275,9 @@ impl SignatureValidator {
         for header_name in &params.signed_headers {
             let hn = header_name.to_lowercase();
             if let Some(v) = headers.get(&hn) {
-                // S3 requires converting sequential spaces to a single space in header values
-                let normalized_v = v.split_whitespace().collect::<Vec<_>>().join(" ");
+                // S3 requires converting sequential spaces to a single space in header
+                // values. Only ASCII ones: an ideographic space is part of the text.
+                let normalized_v = v.split_ascii_whitespace().collect::<Vec<_>>().join(" ");
                 header_list.push((hn, normalized_v));
             }
         }
@@ -484,7 +485,7 @@ impl SignatureValidator {
         let mut amz_headers: Vec<(String, String)> = headers
             .iter()
             .filter(|(k, _)| k.starts_with("x-amz-"))
-            .map(|(k, v)| (k.clone(), v.trim().to_string()))
+            .map(|(k, v)| (k.clone(), v.trim_ascii().to_string()))
             .collect();
         amz_headers.sort_by(|a, b| a.0.cmp(&b.0));
         // Each amz header contributes "key:value\n" — note trailing newline

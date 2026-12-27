@@ -88,6 +88,47 @@ got="$(s3 s3api get-object-tagging --bucket "$BUCKET" --key small.txt --query 'T
 [ "$got" = "one" ] || fail "tags must survive replacing the metadata, got: $got"
 ok "metadata and tags are replaced independently"
 
+step "Headers outside ASCII are signed, stored and returned"
+# They counted as empty: the signature failed, or the value was lost. A copy
+# source counted as missing, and the request emptied the target instead.
+# The aws-cli refuses to send such values, hence the hand-made signature.
+python3 - "$ENDPOINT" "$BUCKET" <<'PY' || fail "headers outside ASCII"
+import datetime, hashlib, hmac, http.client, os, sys, urllib.parse
+host = urllib.parse.urlsplit(sys.argv[1]).netloc
+region = os.environ.get("AWS_DEFAULT_REGION", "us-east-1")
+def call(method, path, headers={}, body=b"", charset="utf-8"):
+    date = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    headers = {"host": host, "x-amz-content-sha256": "UNSIGNED-PAYLOAD", "x-amz-date": date, **headers}
+    names = sorted(headers)
+    canonical = "\n".join([method, path, ""] + [n + ":" + headers[n] for n in names]
+                          + ["", ";".join(names), "UNSIGNED-PAYLOAD"])
+    scope = [date[:8], region, "s3", "aws4_request"]
+    text = "\n".join(["AWS4-HMAC-SHA256", date, "/".join(scope), hashlib.sha256(canonical.encode()).hexdigest()])
+    key = ("AWS4" + os.environ["AWS_SECRET_ACCESS_KEY"]).encode()
+    for part in scope + [text]:
+        key = hmac.new(key, part.encode(), hashlib.sha256).digest()
+    headers["authorization"] = "AWS4-HMAC-SHA256 Credential=%s/%s, SignedHeaders=%s, Signature=%s" % (
+        os.environ["AWS_ACCESS_KEY_ID"], "/".join(scope), ";".join(names), key.hex())
+    c = http.client.HTTPConnection(host, timeout=30)
+    c.request(method, path, body, {k: v.encode(charset) for k, v in headers.items()})
+    r = c.getresponse()
+    return r.status, r, r.read()
+def check(what, got, want):
+    if got != want:
+        sys.exit("    %s: expected %r, got %r" % (what, want, got))
+b = "/" + sys.argv[2]
+check("UTF-8 metadata", call("PUT", b + "/enc/%C3%BC", {"x-amz-meta-a": "商品　x", "content-disposition": "inline; filename=ü"}, b"text")[0], 200)
+r = call("HEAD", b + "/enc/%C3%BC")[1]
+check("returned metadata", r.getheader("x-amz-meta-a"), "=?UTF-8?B?5ZWG5ZOB44CAeA==?=")
+check("returned disposition", r.getheader("content-disposition").encode("latin-1").decode(), "inline; filename=ü")
+check("Latin-1 metadata", call("PUT", b + "/enc/l", {"x-amz-meta-a": "Olá"}, b"old", "latin-1")[0], 200)
+check("returned Latin-1", call("HEAD", b + "/enc/l")[1].getheader("x-amz-meta-a"), "=?UTF-8?B?T2zDoQ==?=")
+check("copy", call("PUT", b + "/enc/l", {"x-amz-copy-source": b + "/enc/ü"})[0], 200)
+check("copied content", call("GET", b + "/enc/l")[2], b"text")
+PY
+s3 s3 rm "s3://$BUCKET/enc/" --recursive >/dev/null
+ok "metadata and copy sources keep every character"
+
 step "Requests for a sub-resource never touch the object itself"
 # Unknown sub-resources used to fall through to the plain operation: deleting
 # the tags deleted the object, setting an ACL overwrote its content.
