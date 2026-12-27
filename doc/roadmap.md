@@ -72,7 +72,7 @@ and managed over HTTP without direct database access. See
 - Prometheus metrics stubs: `/minio/v2/metrics/{cluster,node,bucket,resource}`
 - Force-delete header: `x-minio-force-delete: true` on `DELETE /{bucket}` or `DELETE /{bucket}/{prefix}`
   deletes all matching objects recursively
-- Snowball auto-extract: `x-amz-meta-snowball-auto-extract: true` on `PUT` unpacks a tar archive into individual objects
+- Snowball auto-extract: `x-amz-meta-snowball-auto-extract: true` on `PUT` unpacks a tar archive (plain, gzip or Snappy) into individual objects
 
 ### Metadata backends
 
