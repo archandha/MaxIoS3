@@ -80,6 +80,67 @@ pub fn reject_sub_resource_strictly(query: &[(String, String)]) -> Result<(), S3
     }
 }
 
+/// Evaluates If-Match and If-None-Match of a write against the ETag of the
+/// object it would replace, if there is one.
+fn check_write_conditions(
+    headers: &axum::http::HeaderMap,
+    current: Option<&str>,
+) -> Result<(), S3Error> {
+    let header = |name: &str| headers.get(name).map(|v| v.to_str().unwrap_or(""));
+    let names = |value: &str, etag: &str| {
+        value
+            .split(',')
+            .map(str::trim)
+            .any(|v| v == "*" || v.trim_matches('"') == etag.trim_matches('"'))
+    };
+    let failed = || {
+        Err(S3Error::new(
+            S3ErrorCode::PreconditionFailed,
+            "At least one of the pre-conditions you specified did not hold",
+            StatusCode::PRECONDITION_FAILED,
+        ))
+    };
+
+    if let Some(value) = header("if-match") {
+        match current {
+            // S3 answers 404 here, not 412.
+            None => {
+                return Err(S3Error::new(
+                    S3ErrorCode::NoSuchKey,
+                    "The specified key does not exist.",
+                    StatusCode::NOT_FOUND,
+                ))
+            }
+            Some(etag) if !names(value, etag) => return failed(),
+            Some(_) => {}
+        }
+    }
+    if let (Some(value), Some(etag)) = (header("if-none-match"), current) {
+        if names(value, etag) {
+            return failed();
+        }
+    }
+    Ok(())
+}
+
+/// Locks an object for writing, provided the request's conditions hold.
+///
+/// The conditions stay true for as long as the returned guard is kept, so keep
+/// it until both the data and the metadata are written.
+pub async fn lock_for_write<'a>(
+    state: &'a crate::AppState,
+    headers: &axum::http::HeaderMap,
+    bucket: &str,
+    key: &str,
+) -> Result<tokio::sync::MutexGuard<'a, ()>, S3Error> {
+    let guard = state.key_locks.lock(bucket, key).await;
+    if headers.contains_key("if-match") || headers.contains_key("if-none-match") {
+        let current = state.bucket_meta.get_object(bucket, key).await?;
+        check_write_conditions(headers, current.as_ref().map(|o| o.checksum.as_str()))?;
+    }
+    Ok(guard)
+}
+
 /// Looks up a multipart upload, answering NoSuchUpload for anything that is not
 /// one belonging to this bucket and key.
 ///
@@ -582,6 +643,36 @@ mod tests {
             .map(|p| p.split_once('=').unwrap_or((p, "")))
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect()
+    }
+
+    #[test]
+    fn write_conditions_follow_s3() {
+        let check = |name: &'static str, value: &str, current| {
+            let headers = axum::http::HeaderMap::from_iter([(
+                axum::http::HeaderName::from_static(name),
+                value.parse().unwrap(),
+            )]);
+            match check_write_conditions(&headers, current) {
+                Ok(()) => "ok".to_string(),
+                Err(S3Error::S3(code, _, _)) => format!("{code:?}"),
+                Err(other) => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(check("if-match", "\"abc\"", Some("abc")), "ok");
+        assert_eq!(check("if-match", "abc", Some("abc")), "ok");
+        assert_eq!(check("if-match", "*", Some("abc")), "ok");
+        let failed = "PreconditionFailed";
+        assert_eq!(check("if-match", "\"abd\"", Some("abc")), failed);
+        assert_eq!(check("if-match", "\"abc\"", None), "NoSuchKey");
+        assert_eq!(check("if-match", "*", None), "NoSuchKey");
+
+        assert_eq!(check("if-none-match", "*", None), "ok");
+        assert_eq!(check("if-none-match", "*", Some("abc")), failed);
+        assert_eq!(
+            check("if-none-match", "\"x\", \"abc\"", Some("abc")),
+            failed
+        );
+        assert_eq!(check("if-none-match", "\"abd\"", Some("abc")), "ok");
     }
 
     #[test]

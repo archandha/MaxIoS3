@@ -821,6 +821,7 @@ async fn put_object_tagging(
     let tags: HashMap<String, String> = tag_pairs.into_iter().collect();
 
     // Get existing metadata and update _s3_tags
+    let _guard = state.key_locks.lock(&bucket, &key).await;
     let mut meta = state
         .bucket_meta
         .get_object(&bucket, &key)
@@ -1041,6 +1042,8 @@ pub async fn put_handler(
     {
         tracing::info!(bucket = %bucket, key = %key, source = %copy_source, "Copy Object");
 
+        // Taken before the source is read, which may be this very object.
+        let _guard = super::lock_for_write(&state, &headers, &bucket, &key).await?;
         let source = resolve_copy_source(&state, &params, copy_source, &headers).await?;
         let src_meta = source.meta;
 
@@ -1156,6 +1159,7 @@ pub async fn put_handler(
             .map_err(S3Error::internal)?;
 
             for (entry_key, data_bytes) in extracted {
+                let _guard = state.key_locks.lock(&bucket, &entry_key).await;
                 let (size, md5) = state
                     .storage
                     .put_bytes(&bucket, &entry_key, data_bytes, "UNSIGNED-PAYLOAD")
@@ -1198,7 +1202,7 @@ pub async fn put_handler(
                 })
                 .collect();
 
-            let (size, md5) = if is_aws_chunked(&expected_payload_hash, &headers) {
+            let staged = if is_aws_chunked(&expected_payload_hash, &headers) {
                 let raw = axum::body::to_bytes(body, usize::MAX)
                     .await
                     .map_err(S3Error::internal)?;
@@ -1224,14 +1228,8 @@ pub async fn put_handler(
                 }
                 state
                     .storage
-                    .put_bytes(
-                        &bucket,
-                        &key,
-                        bytes::Bytes::from(decoded),
-                        "UNSIGNED-PAYLOAD",
-                    )
+                    .stage(decoded.into(), "UNSIGNED-PAYLOAD")
                     .await
-                    .map_err(S3Error::internal)?
             } else if !provided_checksums.is_empty() {
                 // Buffer to validate checksum
                 let data = axum::body::to_bytes(body, usize::MAX)
@@ -1242,26 +1240,13 @@ pub async fn put_handler(
                 }
                 state
                     .storage
-                    .put_bytes(&bucket, &key, data, &expected_payload_hash)
+                    .stage(data.into(), &expected_payload_hash)
                     .await
-                    .map_err(S3Error::internal)?
             } else {
-                state
-                    .storage
-                    .put(&bucket, &key, body, &expected_payload_hash)
-                    .await
-                    .map_err(|e| {
-                        if e.to_string().contains("Checksum mismatch") {
-                            S3Error::new(
-                                S3ErrorCode::XAmzContentSHA256Mismatch,
-                                e.to_string(),
-                                StatusCode::BAD_REQUEST,
-                            )
-                        } else {
-                            S3Error::internal(e)
-                        }
-                    })?
-            };
+                state.storage.stage(body, &expected_payload_hash).await
+            }
+            .map_err(storage_error)?;
+            let md5 = staged.md5.clone();
 
             // If Content-MD5 was provided, validate it against the computed MD5
             if let Some(ref provided_md5_b64) = content_md5_header {
@@ -1333,6 +1318,15 @@ pub async fn put_handler(
                 None
             };
 
+            // Everything that can refuse the request has to come before this:
+            // from here on the existing object is replaced.
+            let size = staged.size;
+            let _guard = super::lock_for_write(&state, &headers, &bucket, &key).await?;
+            state
+                .storage
+                .commit(staged, &bucket, &key)
+                .await
+                .map_err(S3Error::internal)?;
             state
                 .bucket_meta
                 .save_object(S3ObjectMetadata {
@@ -2155,6 +2149,7 @@ pub async fn post_handler(
             }
         }
 
+        let _guard = super::lock_for_write(&state, &headers, &bucket, &key).await?;
         let part_numbers: Vec<u32> = parts.iter().map(|p| p.part_number).collect();
         tracing::info!(upload_id = %upload_id, parts = ?part_numbers, "Assembling parts");
         let (total_size, computed) = state

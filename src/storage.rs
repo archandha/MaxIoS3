@@ -81,6 +81,25 @@ pub fn validate_object_key(key: &str) -> Result<()> {
     Ok(())
 }
 
+/// Data received for an object that is not visible under any key yet.
+///
+/// Nothing at the destination changes until it is committed. Dropped before
+/// that, because a check failed or the client went away, it removes its file.
+#[derive(Debug)]
+pub struct StagedObject {
+    path: std::path::PathBuf,
+    pub size: u64,
+    /// Used as the S3 ETag.
+    pub md5: String,
+}
+
+impl Drop for StagedObject {
+    fn drop(&mut self) {
+        // After a commit there is nothing left under this name.
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
 /// The StorageEngine trait defines how data is physically stored.
 #[async_trait]
 pub trait StorageEngine: Send + Sync {
@@ -90,15 +109,26 @@ pub trait StorageEngine: Send + Sync {
     /// Deletes a bucket and all its contents.
     async fn delete_bucket(&self, name: &str) -> Result<()>;
 
-    /// Streams data into a new object, verifying SHA256 checksum on the fly.
-    /// Returns (size, md5_hex) — md5_hex is used as the S3 ETag.
+    /// Receives an object's data, verifying the SHA256 checksum on the fly.
+    async fn stage(&self, body: Body, expected_checksum: &str) -> Result<StagedObject>;
+
+    /// Makes staged data the content of an object, replacing any existing one
+    /// in a single step.
+    async fn commit(&self, staged: StagedObject, bucket: &str, key: &str) -> Result<()>;
+
+    /// Stages and commits in one go. Returns (size, md5_hex).
     async fn put(
         &self,
         bucket: &str,
         key: &str,
         body: Body,
         expected_checksum: &str,
-    ) -> Result<(u64, String)>;
+    ) -> Result<(u64, String)> {
+        let staged = self.stage(body, expected_checksum).await?;
+        let written = (staged.size, staged.md5.clone());
+        self.commit(staged, bucket, key).await?;
+        Ok(written)
+    }
 
     /// Returns a stream to read the object efficiently (Streaming).
     async fn get(&self, bucket: &str, key: &str) -> Result<Body>;
@@ -171,7 +201,10 @@ pub trait StorageEngine: Send + Sync {
         key: &str,
         data: bytes::Bytes,
         expected_checksum: &str,
-    ) -> Result<(u64, String)>;
+    ) -> Result<(u64, String)> {
+        self.put(bucket, key, Body::from(data), expected_checksum)
+            .await
+    }
 
     /// Copies an existing object, or the inclusive byte range of it, into a
     /// multipart upload part. Fails if the source ends before the range does.
@@ -264,22 +297,16 @@ impl StorageEngine for FileSystemStorage {
         Ok(())
     }
 
-    async fn put(
-        &self,
-        bucket: &str,
-        key: &str,
-        body: Body,
-        expected_checksum: &str,
-    ) -> Result<(u64, String)> {
-        let file_path = self.get_path(bucket, key)?;
-
-        if let Some(parent) = file_path.parent() {
-            tokio::fs::create_dir_all(parent).await?;
-        }
-
-        let mut file = tokio::fs::File::create(&file_path).await?;
+    async fn stage(&self, body: Body, expected_checksum: &str) -> Result<StagedObject> {
+        // Owns the file from here on: every early return below removes it, and
+        // so does the caller's request being cancelled.
+        let mut staged = StagedObject {
+            path: self.temp.join(format!("put-{}", uuid::Uuid::new_v4())),
+            size: 0,
+            md5: String::new(),
+        };
+        let mut file = tokio::fs::File::create(&staged.path).await?;
         let mut stream = body.into_data_stream();
-        let mut total_size = 0u64;
         let mut sha256 = Sha256::new();
         let mut md5 = Md5::new();
 
@@ -288,23 +315,29 @@ impl StorageEngine for FileSystemStorage {
             file.write_all(&chunk).await?;
             sha256.update(&chunk);
             md5.update(&chunk);
-            total_size += chunk.len() as u64;
+            staged.size += chunk.len() as u64;
         }
+        file.flush().await?;
 
         let calculated_sha256 = hex::encode(sha256.finalize());
-        let md5_hex = hex::encode(md5.finalize());
-
         if is_real_sha256(expected_checksum) && calculated_sha256 != expected_checksum {
-            drop(file);
-            tokio::fs::remove_file(&file_path).await?;
             return Err(anyhow!(
                 "Checksum mismatch: expected {}, got {}",
                 expected_checksum,
                 calculated_sha256
             ));
         }
+        staged.md5 = hex::encode(md5.finalize());
+        Ok(staged)
+    }
 
-        Ok((total_size, md5_hex))
+    async fn commit(&self, staged: StagedObject, bucket: &str, key: &str) -> Result<()> {
+        let file_path = self.get_path(bucket, key)?;
+        if let Some(parent) = file_path.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        tokio::fs::rename(&staged.path, &file_path).await?;
+        Ok(())
     }
 
     async fn get(&self, bucket: &str, key: &str) -> Result<Body> {
@@ -515,32 +548,6 @@ impl StorageEngine for FileSystemStorage {
         result
     }
 
-    async fn put_bytes(
-        &self,
-        bucket: &str,
-        key: &str,
-        data: bytes::Bytes,
-        expected_checksum: &str,
-    ) -> Result<(u64, String)> {
-        let file_path = self.get_path(bucket, key)?;
-        if let Some(parent) = file_path.parent() {
-            tokio::fs::create_dir_all(parent).await?;
-        }
-
-        let sha256 = hex::encode(Sha256::digest(&data));
-        if is_real_sha256(expected_checksum) && sha256 != expected_checksum {
-            return Err(anyhow!(
-                "Checksum mismatch: expected {}, got {}",
-                expected_checksum,
-                sha256
-            ));
-        }
-
-        let md5_hex = hex::encode(Md5::digest(&data));
-        tokio::fs::write(file_path, &data).await?;
-        Ok((data.len() as u64, md5_hex))
-    }
-
     async fn copy_to_part(
         &self,
         src_bucket: &str,
@@ -622,6 +629,42 @@ mod tests {
         let mut hash = "a".repeat(63);
         hash.push('g'); // 'g' is not a hex digit
         assert!(!is_real_sha256(&hash));
+    }
+
+    // ── Staged writes ─────────────────────────────────────────────────────────
+
+    fn staged_files(storage: &FileSystemStorage) -> usize {
+        std::fs::read_dir(&storage.temp).unwrap().count()
+    }
+
+    #[tokio::test]
+    async fn a_failed_upload_leaves_the_object_alone_and_nothing_behind() {
+        let (storage, _dir) = make_storage();
+        seeded(&storage, "original").await;
+
+        let broken = futures::stream::iter([
+            Ok(bytes::Bytes::from("half")),
+            Err(std::io::Error::other("client went away")),
+        ]);
+        assert!(storage
+            .stage(Body::from_stream(broken), "UNSIGNED-PAYLOAD")
+            .await
+            .is_err());
+        assert!(storage
+            .stage(Body::from("replacement"), &"0".repeat(64))
+            .await
+            .is_err());
+        // Received in full, then refused by the caller.
+        let staged = storage
+            .stage(Body::from("replacement"), "UNSIGNED-PAYLOAD")
+            .await
+            .unwrap();
+        assert_eq!(staged_files(&storage), 1);
+        drop(staged);
+
+        let body = storage.get("bkt", "obj").await.unwrap();
+        assert_eq!(read_body(body).await, b"original");
+        assert_eq!(staged_files(&storage), 0);
     }
 
     // ── Range reads ───────────────────────────────────────────────────────────
