@@ -3,6 +3,7 @@
 //! This file also contains the `AppState` struct, which is shared across all request handlers.
 
 pub mod auth;
+pub mod bootstrap;
 pub mod checksum;
 pub mod config;
 pub mod error;
@@ -12,7 +13,7 @@ pub mod metadata;
 pub mod storage;
 
 pub use auth::{SigV4Params, SignatureValidator};
-pub use config::Config;
+pub use config::{Config, Credentials};
 pub use error::{S3Error, S3ErrorCode};
 pub use key_locks::KeyLocks;
 pub use metadata::{
