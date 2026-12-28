@@ -867,8 +867,130 @@ pub async fn validate_policy(
     Ok(())
 }
 
+/// The action that reads or changes a setting of a bucket. S3 has no separate
+/// action for removing most of them.
+fn settings_action(method: &str, setting: &str) -> String {
+    let name = match setting {
+        "policy" => "BucketPolicy",
+        "tagging" => "BucketTagging",
+        "acl" => "BucketAcl",
+        "cors" => "BucketCORS",
+        "website" => "BucketWebsite",
+        "logging" => "BucketLogging",
+        "notification" => "BucketNotification",
+        "requestPayment" => "BucketRequestPayment",
+        "versioning" => "BucketVersioning",
+        "ownershipControls" => "BucketOwnershipControls",
+        "publicAccessBlock" => "BucketPublicAccessBlock",
+        "object-lock" => "BucketObjectLockConfiguration",
+        "lifecycle" => "LifecycleConfiguration",
+        "replication" => "ReplicationConfiguration",
+        "accelerate" => "AccelerateConfiguration",
+        "encryption" => "EncryptionConfiguration",
+        "intelligent-tiering" => "IntelligentTieringConfiguration",
+        "inventory" => "InventoryConfiguration",
+        "metrics" => "MetricsConfiguration",
+        _ => "Unknown",
+    };
+    let verb = match method {
+        "GET" | "HEAD" => "Get",
+        "DELETE" if matches!(setting, "policy" | "website") => "Delete",
+        _ => "Put",
+    };
+    format!("s3:{verb}{name}")
+}
+
+/// Whether somebody may access a setting, given what the policy says about it.
+fn may_access_settings(
+    setting: &str,
+    policy: crate::auth::policy::PolicyResult,
+    is_owner: bool,
+) -> bool {
+    use crate::auth::policy::PolicyResult::*;
+    // As in S3, the owner can always get at the policy itself. A mistake in it
+    // would otherwise lock everybody out for good.
+    if is_owner && setting == "policy" {
+        return true;
+    }
+    match policy {
+        Deny => false,
+        Allow => true,
+        Default => is_owner,
+    }
+}
+
+/// Checks access to a setting of a bucket, such as its CORS rules or the
+/// policy. Unlike objects, these are for the owner alone unless the policy
+/// expressly allows somebody else.
+pub async fn validate_settings(
+    state: &AppState,
+    params: &SigV4Params,
+    method: &str,
+    bucket: &str,
+    setting: &str,
+) -> Result<(), S3Error> {
+    if !state.bucket_meta.bucket_exists(bucket).await? {
+        return Err(S3Error::new(
+            S3ErrorCode::NoSuchBucket,
+            "The specified bucket does not exist",
+            StatusCode::NOT_FOUND,
+        ));
+    }
+    let is_owner = match state.bucket_meta.get_bucket_owner(bucket).await? {
+        Some(owner) => owner == params.access_key,
+        // Created before owners were recorded. Somebody has to be able to
+        // manage it, and an admin controls every account anyway.
+        None => state
+            .user_meta
+            .get_user(&params.access_key)
+            .await?
+            .is_some_and(|user| user.user_id == "admin"),
+    };
+    let result = match state.bucket_meta.get_bucket_policy(bucket).await? {
+        Some(policy) => crate::auth::policy::PolicyEvaluator::evaluate(
+            &policy,
+            &format!("arn:aws:iam:::user/{}", params.access_key),
+            &settings_action(method, setting),
+            &format!("arn:aws:s3:::{bucket}"),
+        ),
+        None => crate::auth::policy::PolicyResult::Default,
+    };
+    if may_access_settings(setting, result, is_owner) {
+        return Ok(());
+    }
+    Err(S3Error::new(
+        S3ErrorCode::AccessDenied,
+        "Access denied: only the owner may access the settings of this bucket, \
+         or whoever its policy allows to",
+        StatusCode::FORBIDDEN,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn settings_belong_to_the_owner_unless_the_policy_says_otherwise() {
+        use crate::auth::policy::PolicyResult::*;
+        let owner = |setting, result| may_access_settings(setting, result, true);
+        let other = |setting, result| may_access_settings(setting, result, false);
+        assert!(owner("cors", Default) && owner("cors", Allow) && !owner("cors", Deny));
+        assert!(!other("cors", Default) && other("cors", Allow) && !other("cors", Deny));
+        // The owner cannot lock themselves out of the policy.
+        assert!(owner("policy", Deny));
+        assert!(!other("policy", Default) && !other("policy", Deny));
+    }
+
+    #[test]
+    fn settings_have_the_action_names_of_s3() {
+        assert_eq!(settings_action("GET", "cors"), "s3:GetBucketCORS");
+        assert_eq!(settings_action("DELETE", "cors"), "s3:PutBucketCORS");
+        assert_eq!(settings_action("DELETE", "policy"), "s3:DeleteBucketPolicy");
+        assert_eq!(
+            settings_action("PUT", "encryption"),
+            "s3:PutEncryptionConfiguration"
+        );
+    }
+
     use super::*;
 
     fn query(q: &str) -> Vec<(String, String)> {

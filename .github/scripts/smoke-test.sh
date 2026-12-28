@@ -604,6 +604,45 @@ if AWS_SECRET_ACCESS_KEY="definitely-the-wrong-key" \
 fi
 ok "bad signature is refused"
 
+step "Bucket settings belong to the owner"
+# Any user could read and change them, a Deny in the policy made no difference,
+# and any user could put a policy on somebody else's bucket.
+OTHER="smoke-other-$$"
+admin() {
+	curl -s -o /dev/null -w '%{http_code}' --aws-sigv4 "aws:amz:${AWS_DEFAULT_REGION:-us-east-1}:s3" \
+		--user "$AWS_ACCESS_KEY_ID:$AWS_SECRET_ACCESS_KEY" -H "x-amz-content-sha256: UNSIGNED-PAYLOAD" \
+		-X "$1" "${@:3}" "$ENDPOINT/minio/v1/admin/$2?accessKey=$OTHER"
+}
+want_status "adding a second user" 200 "$(admin PUT adduser -d '{"secretKey":"smoke-other-secret","userId":"other"}')"
+other() { AWS_ACCESS_KEY_ID="$OTHER" AWS_SECRET_ACCESS_KEY=smoke-other-secret s3 s3api "$@" --bucket "$BUCKET"; }
+refused() {
+	if "$@" > "$WORK/settings.txt" 2>&1; then fail "accepted: $*"; fi
+	grep -q AccessDenied "$WORK/settings.txt" || fail "expected AccessDenied from $*, got: $(cat "$WORK/settings.txt")"
+}
+cors='{"CORSRules":[{"AllowedMethods":["GET"],"AllowedOrigins":["*"]}]}'
+settings_policy() {
+	s3 s3api put-bucket-policy --bucket "$BUCKET" --policy "{\"Version\":\"2012-10-17\",\"Statement\":[{
+		\"Effect\":\"$1\",\"Principal\":\"*\",\"Action\":\"$2\",\"Resource\":\"arn:aws:s3:::$BUCKET\"}]}"
+}
+s3 s3api put-bucket-cors --bucket "$BUCKET" --cors-configuration "$cors"
+refused other get-bucket-cors
+refused other put-bucket-cors --cors-configuration "$cors"
+refused other delete-bucket-cors
+refused other get-bucket-policy
+refused other put-bucket-policy --policy '{"Version":"2012-10-17","Statement":[]}'
+other get-bucket-location >/dev/null || fail "GetBucketLocation is not a setting, clients need it"
+settings_policy Allow s3:GetBucketCORS
+other get-bucket-cors >/dev/null || fail "the policy allows reading the CORS rules"
+refused other delete-bucket-cors
+ok "others get what the policy allows, and nothing else"
+settings_policy Deny 's3:*'
+refused s3 s3api delete-bucket-cors --bucket "$BUCKET"
+refused s3 s3api list-object-versions --bucket "$BUCKET"
+s3 s3api delete-bucket-policy --bucket "$BUCKET" || fail "the owner is locked out of the policy"
+s3 s3api delete-bucket-cors --bucket "$BUCKET"
+ok "a Deny binds the owner too, except for the policy itself"
+want_status "removing the second user" 204 "$(admin DELETE removeuser)"
+
 step "A signature covers the time and the headers of a request"
 url="$(python3 - "$ENDPOINT" "$BUCKET" <<'PY'
 import datetime, hashlib, hmac, os, sys, urllib.parse
@@ -638,9 +677,14 @@ step "DeleteObject / DeleteBucket"
 s3 s3 rm "s3://$BUCKET/small.txt"
 s3 s3 rm "s3://$BUCKET/checksummed.txt"
 s3 s3 rm "s3://$BUCKET/big.bin"
+s3 s3api put-bucket-cors --bucket "$BUCKET" --cors-configuration "$cors"
 s3 s3 rb "s3://$BUCKET"
 s3 s3 ls > "$WORK/buckets-after.txt"
 grep -q "$BUCKET" "$WORK/buckets-after.txt" && fail "bucket still listed after DeleteBucket"
 ok "bucket and objects removed"
+s3 s3 mb "s3://$BUCKET" >/dev/null
+s3 s3api get-bucket-cors --bucket "$BUCKET" >/dev/null 2>&1 && fail "a new bucket inherited the settings of a deleted one"
+s3 s3 rb "s3://$BUCKET" >/dev/null
+ok "its settings are gone as well"
 
 printf '\n\033[32mSmoke test passed.\033[0m\n'

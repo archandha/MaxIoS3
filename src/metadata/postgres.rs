@@ -170,18 +170,21 @@ impl BucketMetadataEngine for PostgresMetadata {
     }
 
     async fn delete_bucket(&self, name: &str) -> Result<()> {
-        sqlx::query("DELETE FROM buckets WHERE name = $1")
-            .bind(name)
-            .execute(&self.pool)
-            .await?;
-        sqlx::query("DELETE FROM objects WHERE bucket = $1")
-            .bind(name)
-            .execute(&self.pool)
-            .await?;
-        sqlx::query("DELETE FROM bucket_policies WHERE bucket = $1")
-            .bind(name)
-            .execute(&self.pool)
-            .await?;
+        // The settings as well: whoever creates a bucket of that name next must
+        // not inherit them.
+        let mut tx = self.pool.begin().await?;
+        for query in [
+            "DELETE FROM buckets WHERE name = $1",
+            "DELETE FROM objects WHERE bucket = $1",
+            "DELETE FROM bucket_policies WHERE bucket = $1",
+            "DELETE FROM bucket_lifecycle WHERE bucket = $1",
+            "DELETE FROM bucket_versioning WHERE bucket = $1",
+            "DELETE FROM bucket_object_lock WHERE bucket = $1",
+            "DELETE FROM bucket_configs WHERE bucket = $1",
+        ] {
+            sqlx::query(query).bind(name).execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
         Ok(())
     }
 
