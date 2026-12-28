@@ -97,6 +97,9 @@ jobs:
           DATABASE_URL: ${{ matrix.database_url }}
           PORT: "3000"
           LOG_LEVEL: info
+          # The example keys of the AWS documentation, which the smoke test uses.
+          ADMIN_ACCESS_KEY: AKIAIOSFODNN7EXAMPLE
+          ADMIN_SECRET_KEY: wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY
         run: |
           mkdir -p ./ci-data
           ./target/debug/maxios3 > server.log 2>&1 &
