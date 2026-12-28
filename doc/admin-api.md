@@ -184,6 +184,9 @@ they work with any HTTP client that supports AWS request signing:
 
 - Only users with `userId == "admin"` can call these endpoints. There is
   currently no fine-grained role model — admin is all-or-nothing.
+- The `userId` is what buckets belong to. Access keys with the same `userId` are
+  the same user and share all buckets, which allows changing keys. Give
+  different people different ids.
 - Secret keys are never returned by the API, but they are stored in plaintext
   in the metadata database, because SigV4 requires the server to recompute the
   HMAC from the secret itself. Protect the database file or the PostgreSQL

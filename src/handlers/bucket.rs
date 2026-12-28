@@ -227,7 +227,7 @@ pub async fn list_buckets(
 ) -> Result<axum::response::Response, S3Error> {
     tracing::info!("List Buckets");
 
-    let (_params, _) = validate_auth(
+    let (params, _) = validate_auth(
         &state,
         method.as_str(),
         uri.path(),
@@ -237,16 +237,15 @@ pub async fn list_buckets(
     )
     .await?;
 
-    // Note: ListBuckets is usually global, but we can check if there's a policy for the root?
-    // S3 usually doesn't have policies for ListBuckets on individual buckets.
-    // Let's skip policy check for ListBuckets for now.
-
-    let buckets: Vec<S3BucketMetadata> = state.bucket_meta.list_buckets().await?;
+    // As in S3, this lists what the caller owns, not what a policy lets them use.
+    let caller = super::Caller::load(&state, &params).await?;
+    let mut buckets: Vec<S3BucketMetadata> = state.bucket_meta.list_buckets().await?;
+    buckets.retain(|b| caller.owns(b.owner.as_deref()));
 
     let response = ListBucketsResponse {
         owner: Owner {
-            id: "admin".to_string(),
-            display_name: "admin".to_string(),
+            id: caller.user_id.clone(),
+            display_name: caller.user_id,
         },
         buckets: BucketsList {
             bucket: buckets
@@ -1036,7 +1035,16 @@ pub async fn create_bucket(
         ));
     }
 
+    let caller = super::Caller::load(&state, &params).await?;
     if state.bucket_meta.bucket_exists(&bucket).await? {
+        let owner = state.bucket_meta.get_bucket_owner(&bucket).await?;
+        if !caller.owns(owner.as_deref()) {
+            return Err(S3Error::new(
+                S3ErrorCode::BucketAlreadyExists,
+                "The requested bucket name is not available. Please select a different name.",
+                StatusCode::CONFLICT,
+            ));
+        }
         return Err(S3Error::new(
             S3ErrorCode::BucketAlreadyOwnedByYou,
             "Your previous request to create the named bucket succeeded and you already own it.",
@@ -1046,7 +1054,7 @@ pub async fn create_bucket(
 
     state
         .bucket_meta
-        .create_bucket(&bucket, &params.access_key)
+        .create_bucket(&bucket, &caller.user_id)
         .await?;
     state.storage.create_bucket(&bucket).await?;
 
@@ -1374,7 +1382,7 @@ async fn get_bucket_location(
     )
     .await?;
 
-    super::validate_policy(&state, &params, method.as_str(), &bucket, None).await?;
+    super::validate_location(&state, &params, &bucket).await?;
 
     if !state.bucket_meta.bucket_exists(&bucket).await? {
         return Err(S3Error::new(
