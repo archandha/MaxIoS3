@@ -170,18 +170,21 @@ impl BucketMetadataEngine for PostgresMetadata {
     }
 
     async fn delete_bucket(&self, name: &str) -> Result<()> {
-        sqlx::query("DELETE FROM buckets WHERE name = $1")
-            .bind(name)
-            .execute(&self.pool)
-            .await?;
-        sqlx::query("DELETE FROM objects WHERE bucket = $1")
-            .bind(name)
-            .execute(&self.pool)
-            .await?;
-        sqlx::query("DELETE FROM bucket_policies WHERE bucket = $1")
-            .bind(name)
-            .execute(&self.pool)
-            .await?;
+        // The settings as well: whoever creates a bucket of that name next must
+        // not inherit them.
+        let mut tx = self.pool.begin().await?;
+        for query in [
+            "DELETE FROM buckets WHERE name = $1",
+            "DELETE FROM objects WHERE bucket = $1",
+            "DELETE FROM bucket_policies WHERE bucket = $1",
+            "DELETE FROM bucket_lifecycle WHERE bucket = $1",
+            "DELETE FROM bucket_versioning WHERE bucket = $1",
+            "DELETE FROM bucket_object_lock WHERE bucket = $1",
+            "DELETE FROM bucket_configs WHERE bucket = $1",
+        ] {
+            sqlx::query(query).bind(name).execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
         Ok(())
     }
 
@@ -545,10 +548,10 @@ impl MultipartMetadataEngine for PostgresMetadata {
     ) -> Result<Vec<crate::metadata::multipart::MultipartUploadSummary>> {
         let rows = sqlx::query(
             "SELECT upload_id, bucket, key, storage_class, created_at
-             FROM multipart_uploads WHERE bucket = $1 AND key LIKE $2",
+             FROM multipart_uploads WHERE bucket = $1 AND starts_with(key, $2)",
         )
         .bind(bucket)
-        .bind(format!("{}%", prefix))
+        .bind(prefix)
         .fetch_all(&self.pool)
         .await?;
 

@@ -256,6 +256,32 @@ pub fn validate_names(bucket: &str, key: Option<&str>) -> Result<(), S3Error> {
     Ok(())
 }
 
+/// Whether a DELETE asks to remove everything below its path as well.
+fn is_force_delete(headers: &axum::http::HeaderMap) -> bool {
+    headers
+        .get("x-minio-force-delete")
+        .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"true"))
+}
+
+/// Deletes the given objects, provided the caller may delete every one of them.
+/// If the bucket policy protects a single one, nothing is deleted at all.
+async fn delete_all(
+    state: &AppState,
+    params: &SigV4Params,
+    bucket: &str,
+    objects: &[crate::S3ObjectMetadata],
+) -> Result<(), S3Error> {
+    for object in objects {
+        validate_policy(state, params, "DELETE", bucket, Some(&object.key)).await?;
+    }
+    for object in objects {
+        let _guard = state.key_locks.lock(bucket, &object.key).await;
+        state.storage.delete(bucket, &object.key).await?;
+        state.bucket_meta.delete_object(bucket, &object.key).await?;
+    }
+    Ok(())
+}
+
 /// Escapes text for interpolation into an XML element.
 ///
 /// Most responses go through quick_xml, which escapes on its own. A handful are
@@ -281,6 +307,75 @@ pub mod bucket;
 pub mod multipart;
 pub mod object;
 pub mod post_object;
+
+/// The error for a request whose time does not fit its signature.
+fn age_error(e: crate::auth::AgeError) -> S3Error {
+    use crate::auth::AgeError::*;
+    let (code, message, status) = match e {
+        NoDate => (
+            S3ErrorCode::AccessDenied,
+            "The request needs a valid Date or x-amz-date",
+            StatusCode::FORBIDDEN,
+        ),
+        OtherDay => (
+            S3ErrorCode::SignatureDoesNotMatch,
+            "The date of the credential scope is not the date of the request",
+            StatusCode::FORBIDDEN,
+        ),
+        Skewed => (
+            S3ErrorCode::RequestTimeTooSkewed,
+            "The difference between the request time and the current time is too large.",
+            StatusCode::FORBIDDEN,
+        ),
+        ExpiresTooLong => (
+            S3ErrorCode::AuthorizationQueryParametersError,
+            "X-Amz-Expires must not be more than a week (604800 seconds)",
+            StatusCode::BAD_REQUEST,
+        ),
+        Expired => (
+            S3ErrorCode::AccessDenied,
+            "Request has expired",
+            StatusCode::FORBIDDEN,
+        ),
+    };
+    S3Error::new(code, message, status)
+}
+
+/// Refuses a request with headers that change its meaning but are not covered
+/// by its signature. Otherwise whoever holds a presigned URL decides what it
+/// does. `signed` holds the names in lowercase.
+fn reject_unsigned_headers(
+    headers: &axum::http::HeaderMap,
+    signed: &[String],
+) -> Result<(), S3Error> {
+    // Part of the signature in another way, or without any effect here.
+    // S3 itself insists on x-amz-acl. ACLs are ignored here, and clients that
+    // work with MinIO add the header to presigned uploads.
+    const HARMLESS: &[&str] = &[
+        "x-amz-acl",
+        "x-amz-content-sha256",
+        "x-amz-date",
+        "x-amz-security-token",
+        "x-amz-user-agent",
+    ];
+    let unsigned: Vec<&str> = headers
+        .keys()
+        .map(|name| name.as_str())
+        .filter(|name| name.starts_with("x-amz-") || name.starts_with("x-minio-"))
+        .filter(|name| !HARMLESS.contains(name) && !signed.iter().any(|s| s == name))
+        .collect();
+    if unsigned.is_empty() {
+        return Ok(());
+    }
+    Err(S3Error::new(
+        S3ErrorCode::AccessDenied,
+        format!(
+            "There were headers present in the request which were not signed: {}",
+            unsigned.join(", ")
+        ),
+        StatusCode::FORBIDDEN,
+    ))
+}
 
 /// The text of a header, including one that is not plain ASCII.
 ///
@@ -322,6 +417,8 @@ pub async fn validate_auth(
 
     // SigV2 presigned URL: AWSAccessKeyId + Signature + Expires
     if query_map.contains_key("AWSAccessKeyId") {
+        // This signature covers no headers at all.
+        reject_unsigned_headers(headers, &[])?;
         return validate_auth_sigv2(state, method, uri, &query_map).await;
     }
 
@@ -402,6 +499,25 @@ pub async fn validate_auth(
 
     tracing::debug!(method = %method, uri = %uri, payload_hash = %auth_payload_hash, "Validating Auth");
 
+    let amz_date = params
+        .amz_date
+        .as_deref()
+        .or_else(|| header_map.get("x-amz-date").map(String::as_str));
+    crate::auth::check_age(&params, amz_date, chrono::Utc::now()).map_err(age_error)?;
+    let signed: Vec<String> = params
+        .signed_headers
+        .iter()
+        .map(|name| name.to_ascii_lowercase())
+        .collect();
+    if !signed.iter().any(|name| name == "host") {
+        return Err(S3Error::new(
+            S3ErrorCode::AccessDenied,
+            "The host header must be signed",
+            StatusCode::FORBIDDEN,
+        ));
+    }
+    reject_unsigned_headers(headers, &signed)?;
+
     let is_valid = state
         .auth
         .validate(
@@ -470,6 +586,29 @@ async fn validate_auth_sigv2_header(
             .collect();
         header_map.insert(hn, values.join(","));
     }
+
+    // SigV2 covers every x-amz-* header, but no others.
+    let signed: Vec<String> = header_map
+        .keys()
+        .filter(|name| name.starts_with("x-amz-"))
+        .cloned()
+        .collect();
+    reject_unsigned_headers(headers, &signed)?;
+    let date = header_map
+        .get("x-amz-date")
+        .or_else(|| header_map.get("date"))
+        .and_then(|date| {
+            chrono::DateTime::parse_from_rfc2822(date)
+                .map(|d| d.to_utc())
+                .or_else(|_| {
+                    chrono::NaiveDateTime::parse_from_str(date, "%Y%m%dT%H%M%SZ")
+                        .map(|d| d.and_utc())
+                })
+                .ok()
+        })
+        .ok_or(crate::auth::AgeError::NoDate)
+        .map_err(age_error)?;
+    crate::auth::check_skew(date, chrono::Utc::now()).map_err(age_error)?;
 
     // Build canonical resource: path + relevant sub-resources from query
     // These sub-resources must be included in the SigV2 canonical resource
@@ -728,8 +867,130 @@ pub async fn validate_policy(
     Ok(())
 }
 
+/// The action that reads or changes a setting of a bucket. S3 has no separate
+/// action for removing most of them.
+fn settings_action(method: &str, setting: &str) -> String {
+    let name = match setting {
+        "policy" => "BucketPolicy",
+        "tagging" => "BucketTagging",
+        "acl" => "BucketAcl",
+        "cors" => "BucketCORS",
+        "website" => "BucketWebsite",
+        "logging" => "BucketLogging",
+        "notification" => "BucketNotification",
+        "requestPayment" => "BucketRequestPayment",
+        "versioning" => "BucketVersioning",
+        "ownershipControls" => "BucketOwnershipControls",
+        "publicAccessBlock" => "BucketPublicAccessBlock",
+        "object-lock" => "BucketObjectLockConfiguration",
+        "lifecycle" => "LifecycleConfiguration",
+        "replication" => "ReplicationConfiguration",
+        "accelerate" => "AccelerateConfiguration",
+        "encryption" => "EncryptionConfiguration",
+        "intelligent-tiering" => "IntelligentTieringConfiguration",
+        "inventory" => "InventoryConfiguration",
+        "metrics" => "MetricsConfiguration",
+        _ => "Unknown",
+    };
+    let verb = match method {
+        "GET" | "HEAD" => "Get",
+        "DELETE" if matches!(setting, "policy" | "website") => "Delete",
+        _ => "Put",
+    };
+    format!("s3:{verb}{name}")
+}
+
+/// Whether somebody may access a setting, given what the policy says about it.
+fn may_access_settings(
+    setting: &str,
+    policy: crate::auth::policy::PolicyResult,
+    is_owner: bool,
+) -> bool {
+    use crate::auth::policy::PolicyResult::*;
+    // As in S3, the owner can always get at the policy itself. A mistake in it
+    // would otherwise lock everybody out for good.
+    if is_owner && setting == "policy" {
+        return true;
+    }
+    match policy {
+        Deny => false,
+        Allow => true,
+        Default => is_owner,
+    }
+}
+
+/// Checks access to a setting of a bucket, such as its CORS rules or the
+/// policy. Unlike objects, these are for the owner alone unless the policy
+/// expressly allows somebody else.
+pub async fn validate_settings(
+    state: &AppState,
+    params: &SigV4Params,
+    method: &str,
+    bucket: &str,
+    setting: &str,
+) -> Result<(), S3Error> {
+    if !state.bucket_meta.bucket_exists(bucket).await? {
+        return Err(S3Error::new(
+            S3ErrorCode::NoSuchBucket,
+            "The specified bucket does not exist",
+            StatusCode::NOT_FOUND,
+        ));
+    }
+    let is_owner = match state.bucket_meta.get_bucket_owner(bucket).await? {
+        Some(owner) => owner == params.access_key,
+        // Created before owners were recorded. Somebody has to be able to
+        // manage it, and an admin controls every account anyway.
+        None => state
+            .user_meta
+            .get_user(&params.access_key)
+            .await?
+            .is_some_and(|user| user.user_id == "admin"),
+    };
+    let result = match state.bucket_meta.get_bucket_policy(bucket).await? {
+        Some(policy) => crate::auth::policy::PolicyEvaluator::evaluate(
+            &policy,
+            &format!("arn:aws:iam:::user/{}", params.access_key),
+            &settings_action(method, setting),
+            &format!("arn:aws:s3:::{bucket}"),
+        ),
+        None => crate::auth::policy::PolicyResult::Default,
+    };
+    if may_access_settings(setting, result, is_owner) {
+        return Ok(());
+    }
+    Err(S3Error::new(
+        S3ErrorCode::AccessDenied,
+        "Access denied: only the owner may access the settings of this bucket, \
+         or whoever its policy allows to",
+        StatusCode::FORBIDDEN,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn settings_belong_to_the_owner_unless_the_policy_says_otherwise() {
+        use crate::auth::policy::PolicyResult::*;
+        let owner = |setting, result| may_access_settings(setting, result, true);
+        let other = |setting, result| may_access_settings(setting, result, false);
+        assert!(owner("cors", Default) && owner("cors", Allow) && !owner("cors", Deny));
+        assert!(!other("cors", Default) && other("cors", Allow) && !other("cors", Deny));
+        // The owner cannot lock themselves out of the policy.
+        assert!(owner("policy", Deny));
+        assert!(!other("policy", Default) && !other("policy", Deny));
+    }
+
+    #[test]
+    fn settings_have_the_action_names_of_s3() {
+        assert_eq!(settings_action("GET", "cors"), "s3:GetBucketCORS");
+        assert_eq!(settings_action("DELETE", "cors"), "s3:PutBucketCORS");
+        assert_eq!(settings_action("DELETE", "policy"), "s3:DeleteBucketPolicy");
+        assert_eq!(
+            settings_action("PUT", "encryption"),
+            "s3:PutEncryptionConfiguration"
+        );
+    }
+
     use super::*;
 
     fn query(q: &str) -> Vec<(String, String)> {
@@ -737,6 +998,25 @@ mod tests {
             .map(|p| p.split_once('=').unwrap_or((p, "")))
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect()
+    }
+
+    #[test]
+    fn headers_that_matter_must_be_signed() {
+        let check = |names: &[&'static str], signed: &[&str]| {
+            let pairs: Vec<_> = names.iter().map(|n| (*n, "v")).collect();
+            let signed: Vec<String> = signed.iter().map(|s| s.to_string()).collect();
+            reject_unsigned_headers(&read_headers(&pairs), &signed).is_ok()
+        };
+        assert!(check(
+            &["host", "range", "x-amz-date", "x-amz-acl"],
+            &["host"]
+        ));
+        assert!(!check(&["x-amz-copy-source"], &["host"]));
+        assert!(check(
+            &["x-amz-copy-source"],
+            &["host", "x-amz-copy-source"]
+        ));
+        assert!(!check(&["x-minio-force-delete"], &[]));
     }
 
     #[test]

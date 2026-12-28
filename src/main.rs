@@ -78,6 +78,13 @@ async fn main() -> anyhow::Result<()> {
             interval.tick().await;
             tracing::info!("Running Multipart Garbage Collection...");
 
+            let day = std::time::Duration::from_secs(86400);
+            match gc_state.storage.cleanup_staged(day).await {
+                Ok(0) => {}
+                Ok(n) => tracing::warn!(files = n, "Removed data of interrupted uploads"),
+                Err(e) => tracing::error!("GC Task failed to remove staged data: {:?}", e),
+            }
+
             // Clean up uploads older than 24 hours (86400 seconds)
             match gc_state
                 .multipart_meta

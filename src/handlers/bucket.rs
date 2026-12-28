@@ -58,6 +58,16 @@ pub struct DeleteObjectEntry {
 pub struct DeleteObjectsResponse {
     #[serde(rename = "Deleted")]
     pub deleted: Vec<DeletedEntry>,
+    #[serde(rename = "Error")]
+    pub errors: Vec<DeleteErrorEntry>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct DeleteErrorEntry {
+    pub key: String,
+    pub code: S3ErrorCode,
+    pub message: String,
 }
 
 #[derive(Serialize)]
@@ -313,7 +323,7 @@ pub async fn list_objects(
 
     // GET /bucket?notification — return empty config (200 OK, not 404)
     if all_query.iter().any(|(k, _)| k == "notification") {
-        let (_params, _) = validate_auth(
+        let (params, _) = validate_auth(
             &state,
             method.as_str(),
             uri.path(),
@@ -322,6 +332,7 @@ pub async fn list_objects(
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
         )
         .await?;
+        super::validate_settings(&state, &params, method.as_str(), &bucket, "notification").await?;
         return Ok((
             StatusCode::OK,
             [(axum::http::header::CONTENT_TYPE, "application/xml")],
@@ -331,7 +342,7 @@ pub async fn list_objects(
 
     // GET /bucket?versions — ListObjectVersions (no versioning: return each object as a single version)
     if all_query.iter().any(|(k, _)| k == "versions") {
-        let (_params, _) = validate_auth(
+        let (params, _) = validate_auth(
             &state,
             method.as_str(),
             uri.path(),
@@ -340,6 +351,8 @@ pub async fn list_objects(
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
         )
         .await?;
+        // Without versioning this is the same listing, so the same right.
+        super::validate_policy(&state, &params, method.as_str(), &bucket, None).await?;
         let objects = state.bucket_meta.list_objects(&bucket).await?;
         let versions_xml: String = objects
             .iter()
@@ -375,7 +388,7 @@ pub async fn list_objects(
 
     // GET /bucket?versioning
     if all_query.iter().any(|(k, _)| k == "versioning") {
-        let (_params, _) = validate_auth(
+        let (params, _) = validate_auth(
             &state,
             method.as_str(),
             uri.path(),
@@ -384,6 +397,7 @@ pub async fn list_objects(
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
         )
         .await?;
+        super::validate_settings(&state, &params, method.as_str(), &bucket, "versioning").await?;
         let body = match state.bucket_meta.get_bucket_versioning(&bucket).await? {
             Some(status) => format!(
                 "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
@@ -405,7 +419,7 @@ pub async fn list_objects(
 
     // GET /bucket?object-lock
     if all_query.iter().any(|(k, _)| k == "object-lock") {
-        let (_params, _) = validate_auth(
+        let (params, _) = validate_auth(
             &state,
             method.as_str(),
             uri.path(),
@@ -414,6 +428,7 @@ pub async fn list_objects(
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
         )
         .await?;
+        super::validate_settings(&state, &params, method.as_str(), &bucket, "object-lock").await?;
         let body = match state.bucket_meta.get_object_lock_config(&bucket).await? {
             Some(xml) => {
                 // Strip xmlns to avoid SimpleXML namespace matching issues in minio-java
@@ -455,7 +470,7 @@ pub async fn list_objects(
         .find(|(k, _)| CONFIG_GET_SUB.contains(&k.as_str()))
     {
         let config_type = config_type.clone();
-        let (_params, _) = validate_auth(
+        let (params, _) = validate_auth(
             &state,
             method.as_str(),
             uri.path(),
@@ -464,6 +479,7 @@ pub async fn list_objects(
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
         )
         .await?;
+        super::validate_settings(&state, &params, method.as_str(), &bucket, &config_type).await?;
         let stored = state
             .bucket_meta
             .get_bucket_config(&bucket, &config_type)
@@ -927,7 +943,7 @@ pub async fn create_bucket(
 
     // PUT /bucket?object-lock
     if all_query.iter().any(|(k, _)| k == "object-lock") {
-        let (_params, _) = validate_auth(
+        let (params, _) = validate_auth(
             &state,
             method.as_str(),
             uri.path(),
@@ -936,6 +952,7 @@ pub async fn create_bucket(
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
         )
         .await?;
+        super::validate_settings(&state, &params, method.as_str(), &bucket, "object-lock").await?;
         let body_bytes = axum::body::to_bytes(body, 1024 * 1024)
             .await
             .map_err(S3Error::internal)?;
@@ -971,7 +988,7 @@ pub async fn create_bucket(
         .find(|(k, _)| CONFIG_PUT_SUB.contains(&k.as_str()))
     {
         let config_type = config_type.clone();
-        let (_params, _) = validate_auth(
+        let (params, _) = validate_auth(
             &state,
             method.as_str(),
             uri.path(),
@@ -980,6 +997,7 @@ pub async fn create_bucket(
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
         )
         .await?;
+        super::validate_settings(&state, &params, method.as_str(), &bucket, &config_type).await?;
         let body_bytes = axum::body::to_bytes(body, 1024 * 1024)
             .await
             .map_err(S3Error::internal)?;
@@ -1051,7 +1069,7 @@ pub async fn delete_bucket(
 
     // DELETE /bucket?lifecycle
     if all_query.iter().any(|(k, _)| k == "lifecycle") {
-        let (_params, _) = validate_auth(
+        let (params, _) = validate_auth(
             &state,
             method.as_str(),
             uri.path(),
@@ -1060,6 +1078,7 @@ pub async fn delete_bucket(
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
         )
         .await?;
+        super::validate_settings(&state, &params, method.as_str(), &bucket, "lifecycle").await?;
         state.bucket_meta.delete_bucket_lifecycle(&bucket).await?;
         tracing::info!(bucket = %bucket, "Delete lifecycle");
         return Ok(StatusCode::NO_CONTENT.into_response());
@@ -1089,7 +1108,7 @@ pub async fn delete_bucket(
         .find(|(k, _)| CONFIG_DEL_SUB.contains(&k.as_str()))
     {
         let config_type = config_type.clone();
-        let (_params, _) = validate_auth(
+        let (params, _) = validate_auth(
             &state,
             method.as_str(),
             uri.path(),
@@ -1098,6 +1117,7 @@ pub async fn delete_bucket(
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
         )
         .await?;
+        super::validate_settings(&state, &params, method.as_str(), &bucket, &config_type).await?;
         state
             .bucket_meta
             .delete_bucket_config(&bucket, &config_type)
@@ -1130,25 +1150,16 @@ pub async fn delete_bucket(
         ));
     }
 
-    let force_delete = headers
-        .get("x-minio-force-delete")
-        .and_then(|h| h.to_str().ok())
-        .map(|v| v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false);
-
     let objects = state.bucket_meta.list_objects(&bucket).await?;
     if !objects.is_empty() {
-        if !force_delete {
+        if !super::is_force_delete(&headers) {
             return Err(S3Error::new(
                 S3ErrorCode::BucketNotEmpty,
                 "The bucket you tried to delete is not empty",
                 StatusCode::CONFLICT,
             ));
         }
-        for obj in objects {
-            let _ = state.storage.delete(&bucket, &obj.key).await;
-            let _ = state.bucket_meta.delete_object(&bucket, &obj.key).await;
-        }
+        super::delete_all(&state, &params, &bucket, &objects).await?;
     }
 
     state.bucket_meta.delete_bucket(&bucket).await?;
@@ -1218,8 +1229,6 @@ async fn delete_objects(
     )
     .await?;
 
-    super::validate_policy(&state, &params, method.as_str(), &bucket, None).await?;
-
     let req: DeleteObjectsRequest = quick_xml::de::from_reader(&body_bytes[..]).map_err(|e| {
         S3Error::new(
             S3ErrorCode::MalformedXML,
@@ -1229,11 +1238,26 @@ async fn delete_objects(
     })?;
 
     let mut deleted = Vec::new();
-    for obj in req.objects {
-        let _guard = state.key_locks.lock(&bucket, &obj.key).await;
-        state.storage.delete(&bucket, &obj.key).await?;
-        state.bucket_meta.delete_object(&bucket, &obj.key).await?;
-        deleted.push(DeletedEntry { key: obj.key });
+    let mut errors = Vec::new();
+    for DeleteObjectEntry { key } in req.objects {
+        // Each key is a request of its own: what the policy says about it
+        // decides, and a refusal does not keep the others from being deleted.
+        let result = async {
+            super::validate_names(&bucket, Some(&key))?;
+            super::validate_policy(&state, &params, "DELETE", &bucket, Some(&key)).await?;
+            let _guard = state.key_locks.lock(&bucket, &key).await;
+            state.storage.delete(&bucket, &key).await?;
+            state.bucket_meta.delete_object(&bucket, &key).await?;
+            Ok::<_, S3Error>(())
+        }
+        .await;
+        match result {
+            Ok(()) => deleted.push(DeletedEntry { key }),
+            Err(S3Error::S3(code, message, _)) => {
+                errors.push(DeleteErrorEntry { key, code, message })
+            }
+            Err(e) => return Err(e),
+        }
     }
 
     // quiet=true omits successfully deleted entries but still requires a 200 + XML body
@@ -1244,6 +1268,7 @@ async fn delete_objects(
     };
     let response = DeleteObjectsResponse {
         deleted: response_deleted,
+        errors,
     };
     let xml = to_string(&response).map_err(S3Error::internal)?;
     Ok((
@@ -1272,7 +1297,7 @@ async fn get_bucket_policy(
     )
     .await?;
 
-    super::validate_policy(&state, &params, method.as_str(), &bucket, None).await?;
+    super::validate_settings(&state, &params, method.as_str(), &bucket, "policy").await?;
 
     let policy = state.bucket_meta.get_bucket_policy(&bucket).await?;
     if let Some(policy) = policy {
@@ -1315,7 +1340,7 @@ async fn put_bucket_policy(
     )
     .await?;
 
-    super::validate_policy(&state, &params, method.as_str(), &bucket, None).await?;
+    super::validate_settings(&state, &params, method.as_str(), &bucket, "policy").await?;
 
     let policy: crate::metadata::bucket::BucketPolicy = serde_json::from_slice(&body_bytes)
         .map_err(|e| {
@@ -1390,7 +1415,7 @@ async fn delete_bucket_policy(
     )
     .await?;
 
-    super::validate_policy(&state, &params, method.as_str(), &bucket, None).await?;
+    super::validate_settings(&state, &params, method.as_str(), &bucket, "policy").await?;
 
     state.bucket_meta.delete_bucket_policy(&bucket).await?;
 
@@ -1464,7 +1489,7 @@ async fn get_bucket_lifecycle(
     state: Arc<AppState>,
     headers: axum::http::HeaderMap,
 ) -> Result<axum::response::Response, S3Error> {
-    let (_params, _) = validate_auth(
+    let (params, _) = validate_auth(
         &state,
         method.as_str(),
         uri.path(),
@@ -1473,6 +1498,7 @@ async fn get_bucket_lifecycle(
         "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
     )
     .await?;
+    super::validate_settings(&state, &params, method.as_str(), &bucket, "lifecycle").await?;
 
     match state.bucket_meta.get_bucket_lifecycle(&bucket).await? {
         Some(xml) => Ok((
@@ -1501,7 +1527,7 @@ async fn put_bucket_lifecycle(
     use sha2::Digest;
     let payload_hash = hex::encode(sha2::Sha256::new().chain_update(&body_bytes).finalize());
 
-    let (_params, _) = validate_auth(
+    let (params, _) = validate_auth(
         &state,
         method.as_str(),
         uri.path(),
@@ -1510,6 +1536,7 @@ async fn put_bucket_lifecycle(
         &payload_hash,
     )
     .await?;
+    super::validate_settings(&state, &params, method.as_str(), &bucket, "lifecycle").await?;
 
     let xml = String::from_utf8(body_bytes.to_vec()).map_err(S3Error::internal)?;
     state.bucket_meta.set_bucket_lifecycle(&bucket, xml).await?;

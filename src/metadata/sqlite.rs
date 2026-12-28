@@ -180,18 +180,21 @@ impl BucketMetadataEngine for SqliteMetadata {
     }
 
     async fn delete_bucket(&self, name: &str) -> Result<()> {
-        sqlx::query("DELETE FROM buckets WHERE name = ?")
-            .bind(name)
-            .execute(&self.pool)
-            .await?;
-        sqlx::query("DELETE FROM objects WHERE bucket = ?")
-            .bind(name)
-            .execute(&self.pool)
-            .await?;
-        sqlx::query("DELETE FROM bucket_policies WHERE bucket = ?")
-            .bind(name)
-            .execute(&self.pool)
-            .await?;
+        // The settings as well: whoever creates a bucket of that name next must
+        // not inherit them.
+        let mut tx = self.pool.begin().await?;
+        for query in [
+            "DELETE FROM buckets WHERE name = ?",
+            "DELETE FROM objects WHERE bucket = ?",
+            "DELETE FROM bucket_policies WHERE bucket = ?",
+            "DELETE FROM bucket_lifecycle WHERE bucket = ?",
+            "DELETE FROM bucket_versioning WHERE bucket = ?",
+            "DELETE FROM bucket_object_lock WHERE bucket = ?",
+            "DELETE FROM bucket_configs WHERE bucket = ?",
+        ] {
+            sqlx::query(query).bind(name).execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
         Ok(())
     }
 
@@ -487,11 +490,14 @@ impl MultipartMetadataEngine for SqliteMetadata {
         bucket: &str,
         prefix: &str,
     ) -> Result<Vec<crate::metadata::multipart::MultipartUploadSummary>> {
+        // Not LIKE, which ignores case and takes _ and % in the prefix for
+        // wildcards.
         let rows = sqlx::query(
-            "SELECT upload_id, bucket, key, storage_class, created_at FROM multipart_uploads WHERE bucket = ? AND key LIKE ?"
+            "SELECT upload_id, bucket, key, storage_class, created_at FROM multipart_uploads
+             WHERE bucket = ?1 AND substr(key, 1, length(?2)) = ?2",
         )
         .bind(bucket)
-        .bind(format!("{}%", prefix))
+        .bind(prefix)
         .fetch_all(&self.pool)
         .await?;
 
@@ -578,6 +584,47 @@ mod tests {
 
     async fn in_memory_db() -> SqliteMetadata {
         SqliteMetadata::new("sqlite::memory:").await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn uploads_are_listed_by_their_exact_prefix() {
+        use crate::metadata::multipart::MultipartMetadataEngine;
+        let db = in_memory_db().await;
+        for key in ["a_b/1", "axb/1", "A_b/1", "ü/1", "100%/1", "1000/1"] {
+            sqlx::query(
+                "INSERT INTO multipart_uploads (upload_id, bucket, key) VALUES (?1, 'bkt', ?1)",
+            )
+            .bind(key)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        }
+        for (prefix, expected) in [("a_b", "a_b/1"), ("100%", "100%/1"), ("ü", "ü/1")] {
+            let found = db.list_multipart_uploads("bkt", prefix).await.unwrap();
+            let keys: Vec<_> = found.iter().map(|u| u.key.as_str()).collect();
+            assert_eq!(keys, [expected]);
+        }
+        assert_eq!(db.list_multipart_uploads("bkt", "").await.unwrap().len(), 6);
+    }
+
+    #[tokio::test]
+    async fn a_deleted_bucket_leaves_no_settings_behind() {
+        let db = in_memory_db().await;
+        for bucket in ["gone", "kept"] {
+            db.create_bucket(bucket, "a").await.unwrap();
+            db.set_bucket_config(bucket, "cors", "x".into())
+                .await
+                .unwrap();
+            db.set_bucket_lifecycle(bucket, "x".into()).await.unwrap();
+        }
+        db.delete_bucket("gone").await.unwrap();
+        db.create_bucket("gone", "b").await.unwrap();
+        for (bucket, expected) in [("gone", None), ("kept", Some("x"))] {
+            let cors = db.get_bucket_config(bucket, "cors").await.unwrap();
+            assert_eq!(cors.as_deref(), expected);
+            let lifecycle = db.get_bucket_lifecycle(bucket).await.unwrap();
+            assert_eq!(lifecycle.as_deref(), expected);
+        }
     }
 
     // ── bucket ownership ──────────────────────────────────────────────────────
