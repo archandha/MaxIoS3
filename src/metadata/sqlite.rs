@@ -487,11 +487,14 @@ impl MultipartMetadataEngine for SqliteMetadata {
         bucket: &str,
         prefix: &str,
     ) -> Result<Vec<crate::metadata::multipart::MultipartUploadSummary>> {
+        // Not LIKE, which ignores case and takes _ and % in the prefix for
+        // wildcards.
         let rows = sqlx::query(
-            "SELECT upload_id, bucket, key, storage_class, created_at FROM multipart_uploads WHERE bucket = ? AND key LIKE ?"
+            "SELECT upload_id, bucket, key, storage_class, created_at FROM multipart_uploads
+             WHERE bucket = ?1 AND substr(key, 1, length(?2)) = ?2",
         )
         .bind(bucket)
-        .bind(format!("{}%", prefix))
+        .bind(prefix)
         .fetch_all(&self.pool)
         .await?;
 
@@ -578,6 +581,27 @@ mod tests {
 
     async fn in_memory_db() -> SqliteMetadata {
         SqliteMetadata::new("sqlite::memory:").await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn uploads_are_listed_by_their_exact_prefix() {
+        use crate::metadata::multipart::MultipartMetadataEngine;
+        let db = in_memory_db().await;
+        for key in ["a_b/1", "axb/1", "A_b/1", "ü/1", "100%/1", "1000/1"] {
+            sqlx::query(
+                "INSERT INTO multipart_uploads (upload_id, bucket, key) VALUES (?1, 'bkt', ?1)",
+            )
+            .bind(key)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        }
+        for (prefix, expected) in [("a_b", "a_b/1"), ("100%", "100%/1"), ("ü", "ü/1")] {
+            let found = db.list_multipart_uploads("bkt", prefix).await.unwrap();
+            let keys: Vec<_> = found.iter().map(|u| u.key.as_str()).collect();
+            assert_eq!(keys, [expected]);
+        }
+        assert_eq!(db.list_multipart_uploads("bkt", "").await.unwrap().len(), 6);
     }
 
     // ── bucket ownership ──────────────────────────────────────────────────────
