@@ -671,6 +671,30 @@ want_status "removing the second user" 204 "$(admin DELETE removeuser)"
 s3 s3 rb "s3://$OWN" >/dev/null || fail "nobody can remove the bucket of a deleted user"
 ok "a new key keeps the buckets, those of a deleted user fall to the administrator"
 
+step "CORS rules are applied"
+printf cors > "$WORK/cors.txt"
+s3 s3 cp --quiet "$WORK/cors.txt" "s3://$BUCKET/cors.txt"
+preflight() { # origin method [curl options]
+	curl -s -o /dev/null -D "$WORK/cors.head" -w '%{http_code}' -X OPTIONS -H "Origin: $1" \
+		-H "Access-Control-Request-Method: $2" "${@:3}" "$ENDPOINT/$BUCKET/cors.txt"
+}
+want_status "preflight without rules" 403 "$(preflight https://app.example.com GET)"
+s3 s3api put-bucket-cors --bucket "$BUCKET" --cors-configuration '{"CORSRules":[{"AllowedMethods":["GET"],
+	"AllowedOrigins":["https://*.example.com"],"AllowedHeaders":["x-amz-*"],"ExposeHeaders":["ETag"]}]}'
+want_status "preflight" 200 "$(preflight https://app.example.com GET -H 'Access-Control-Request-Headers: x-amz-date')"
+grep -qi '^access-control-allow-origin: https://app.example.com' "$WORK/cors.head" || fail "origin not allowed: $(cat "$WORK/cors.head")"
+want_status "preflight for another method" 403 "$(preflight https://app.example.com DELETE)"
+want_status "preflight for another origin" 403 "$(preflight https://example.org GET)"
+get() { curl -s -o /dev/null -D "$WORK/cors.head" -w '%{http_code}' -H "Origin: $1" "$2"; }
+want_status "GET from an allowed origin" 200 "$(get https://app.example.com "$(s3 s3 presign "s3://$BUCKET/cors.txt")")"
+grep -qi '^access-control-expose-headers: ETag' "$WORK/cors.head" || fail "the page may not read the answer"
+want_status "GET from another origin" 200 "$(get https://example.org "$(s3 s3 presign "s3://$BUCKET/cors.txt")")"
+if grep -qi '^access-control-allow-origin' "$WORK/cors.head"; then fail "another origin may read the answer"; fi
+want_status "CORS does not replace the signature" 403 "$(get https://app.example.com "$ENDPOINT/$BUCKET/cors.txt")"
+s3 s3api delete-bucket-cors --bucket "$BUCKET"
+s3 s3 rm --quiet "s3://$BUCKET/cors.txt"
+ok "only the allowed origins, methods and headers"
+
 step "A signature covers the body of a request"
 # The announced hash was signed, but not compared with what arrived.
 printf bodies > "$WORK/bodies.txt"

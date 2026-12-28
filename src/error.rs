@@ -24,6 +24,7 @@ pub enum S3ErrorCode {
     BadDigest,
     InternalError,
     AccessDenied,
+    AccessForbidden,
     IncompleteBody,
     EntityTooSmall,
     EntityTooLarge,

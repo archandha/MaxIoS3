@@ -147,6 +147,7 @@ async fn main() -> anyhow::Result<()> {
             tracing::info!(method = %method, uri = %uri, query = ?query, "Route hit (DELETE): /{{bucket}}/{{*key}}");
             handlers::object::delete_object(method, axum::extract::OriginalUri(uri), path, query, state, headers).await
         }))
+        .layer(axum::middleware::from_fn_with_state(state.clone(), handlers::cors::apply))
         .layer(tower_http::trace::TraceLayer::new_for_http())
         .with_state(state);
 

@@ -15,7 +15,7 @@ integration test suite:
 - `HeadBucket`
 - `GetBucketLocation`
 - `GetBucketPolicy` / `PutBucketPolicy` / `DeleteBucketPolicy`
-- `GetBucketCors` / `PutBucketCors` / `DeleteBucketCors`
+- `GetBucketCors` / `PutBucketCors` / `DeleteBucketCors` — the rules are applied to preflight and all other requests
 - `GetBucketEncryption` / `PutBucketEncryption` / `DeleteBucketEncryption`
 - `GetBucketLifecycleConfiguration` / `PutBucketLifecycleConfiguration` / `DeleteBucketLifecycleConfiguration`
 - `ListMultipartUploads`

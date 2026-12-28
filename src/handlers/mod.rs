@@ -305,6 +305,7 @@ pub fn xml_escape(s: &str) -> String {
 
 pub mod admin;
 pub mod bucket;
+pub mod cors;
 pub mod multipart;
 pub mod object;
 pub mod post_object;
