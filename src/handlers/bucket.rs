@@ -58,6 +58,16 @@ pub struct DeleteObjectEntry {
 pub struct DeleteObjectsResponse {
     #[serde(rename = "Deleted")]
     pub deleted: Vec<DeletedEntry>,
+    #[serde(rename = "Error")]
+    pub errors: Vec<DeleteErrorEntry>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct DeleteErrorEntry {
+    pub key: String,
+    pub code: S3ErrorCode,
+    pub message: String,
 }
 
 #[derive(Serialize)]
@@ -1130,25 +1140,16 @@ pub async fn delete_bucket(
         ));
     }
 
-    let force_delete = headers
-        .get("x-minio-force-delete")
-        .and_then(|h| h.to_str().ok())
-        .map(|v| v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false);
-
     let objects = state.bucket_meta.list_objects(&bucket).await?;
     if !objects.is_empty() {
-        if !force_delete {
+        if !super::is_force_delete(&headers) {
             return Err(S3Error::new(
                 S3ErrorCode::BucketNotEmpty,
                 "The bucket you tried to delete is not empty",
                 StatusCode::CONFLICT,
             ));
         }
-        for obj in objects {
-            let _ = state.storage.delete(&bucket, &obj.key).await;
-            let _ = state.bucket_meta.delete_object(&bucket, &obj.key).await;
-        }
+        super::delete_all(&state, &params, &bucket, &objects).await?;
     }
 
     state.bucket_meta.delete_bucket(&bucket).await?;
@@ -1218,8 +1219,6 @@ async fn delete_objects(
     )
     .await?;
 
-    super::validate_policy(&state, &params, method.as_str(), &bucket, None).await?;
-
     let req: DeleteObjectsRequest = quick_xml::de::from_reader(&body_bytes[..]).map_err(|e| {
         S3Error::new(
             S3ErrorCode::MalformedXML,
@@ -1229,11 +1228,26 @@ async fn delete_objects(
     })?;
 
     let mut deleted = Vec::new();
-    for obj in req.objects {
-        let _guard = state.key_locks.lock(&bucket, &obj.key).await;
-        state.storage.delete(&bucket, &obj.key).await?;
-        state.bucket_meta.delete_object(&bucket, &obj.key).await?;
-        deleted.push(DeletedEntry { key: obj.key });
+    let mut errors = Vec::new();
+    for DeleteObjectEntry { key } in req.objects {
+        // Each key is a request of its own: what the policy says about it
+        // decides, and a refusal does not keep the others from being deleted.
+        let result = async {
+            super::validate_names(&bucket, Some(&key))?;
+            super::validate_policy(&state, &params, "DELETE", &bucket, Some(&key)).await?;
+            let _guard = state.key_locks.lock(&bucket, &key).await;
+            state.storage.delete(&bucket, &key).await?;
+            state.bucket_meta.delete_object(&bucket, &key).await?;
+            Ok::<_, S3Error>(())
+        }
+        .await;
+        match result {
+            Ok(()) => deleted.push(DeletedEntry { key }),
+            Err(S3Error::S3(code, message, _)) => {
+                errors.push(DeleteErrorEntry { key, code, message })
+            }
+            Err(e) => return Err(e),
+        }
     }
 
     // quiet=true omits successfully deleted entries but still requires a 200 + XML body
@@ -1244,6 +1258,7 @@ async fn delete_objects(
     };
     let response = DeleteObjectsResponse {
         deleted: response_deleted,
+        errors,
     };
     let xml = to_string(&response).map_err(S3Error::internal)?;
     Ok((

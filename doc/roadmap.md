@@ -31,7 +31,7 @@ integration test suite:
 - `If-Match`, `If-None-Match`, `If-Modified-Since`, `If-Unmodified-Since` and `If-Range` on `GetObject` / `HeadObject`
 - `If-Match` / `If-None-Match` on `PutObject`, `CopyObject` and `CompleteMultipartUpload`
 - `DeleteObject` — including conditional delete via `If-Match`
-- `DeleteObjects` (multi-delete)
+- `DeleteObjects` (multi-delete) — the bucket policy is checked for each key, refusals are reported per key
 - `GetObjectTagging` / `PutObjectTagging` / `DeleteObjectTagging` — with validation (max 10 tags, no duplicates, key/value length limits)
 - `GetObjectAttributes` — returns ETag, ObjectSize, StorageClass, Checksum, ObjectParts
 - `SelectObjectContent` — basic CSV input with `SELECT *` / `SELECT col1, col2` and `WHERE col = 'val'`; supports `FileHeaderInfo` USE / IGNORE / NONE
@@ -53,6 +53,7 @@ integration test suite:
 ### Authentication & authorization
 
 - AWS Signature Version 4 (SigV4) — header and query-string variants
+- Signed requests are accepted for 15 minutes, presigned URLs until they expire (at most seven days); `x-amz-*` headers must be part of the signature
 - Bucket policies — Allow/Deny by action, resource ARN pattern, and principal
 
 ### Admin API — user management
@@ -71,7 +72,7 @@ and managed over HTTP without direct database access. See
 - Health endpoints: `GET /minio/health/live`, `GET /minio/health/ready`
 - Prometheus metrics stubs: `/minio/v2/metrics/{cluster,node,bucket,resource}`
 - Force-delete header: `x-minio-force-delete: true` on `DELETE /{bucket}` or `DELETE /{bucket}/{prefix}`
-  deletes all matching objects recursively
+  deletes all matching objects recursively, or none if the bucket policy protects one of them
 - Snowball auto-extract: `x-amz-meta-snowball-auto-extract: true` on `PUT` unpacks a tar archive (plain, gzip or Snappy) into individual objects
 
 ### Metadata backends
@@ -115,12 +116,6 @@ correct `x-amz-version-id` headers.
 `PutObjectLockConfiguration` is accepted and stored but has no enforcement.
 Implementing it requires checking retention dates and legal holds before
 allowing deletes or overwrites.
-
-### Presigned URL expiry enforcement
-
-Presigned URLs are currently validated for signature correctness but
-`X-Amz-Expires` is not checked against the current time. Expired URLs are
-accepted.
 
 ### User management API
 
