@@ -31,7 +31,7 @@ integration test suite:
 - `If-Match`, `If-None-Match`, `If-Modified-Since`, `If-Unmodified-Since` and `If-Range` on `GetObject` / `HeadObject`
 - `If-Match` / `If-None-Match` on `PutObject`, `CopyObject` and `CompleteMultipartUpload`
 - `DeleteObject` — including conditional delete via `If-Match`
-- `DeleteObjects` (multi-delete)
+- `DeleteObjects` (multi-delete) — the bucket policy is checked for each key, refusals are reported per key
 - `GetObjectTagging` / `PutObjectTagging` / `DeleteObjectTagging` — with validation (max 10 tags, no duplicates, key/value length limits)
 - `GetObjectAttributes` — returns ETag, ObjectSize, StorageClass, Checksum, ObjectParts
 - `SelectObjectContent` — basic CSV input with `SELECT *` / `SELECT col1, col2` and `WHERE col = 'val'`; supports `FileHeaderInfo` USE / IGNORE / NONE
@@ -71,7 +71,7 @@ and managed over HTTP without direct database access. See
 - Health endpoints: `GET /minio/health/live`, `GET /minio/health/ready`
 - Prometheus metrics stubs: `/minio/v2/metrics/{cluster,node,bucket,resource}`
 - Force-delete header: `x-minio-force-delete: true` on `DELETE /{bucket}` or `DELETE /{bucket}/{prefix}`
-  deletes all matching objects recursively
+  deletes all matching objects recursively, or none if the bucket policy protects one of them
 - Snowball auto-extract: `x-amz-meta-snowball-auto-extract: true` on `PUT` unpacks a tar archive (plain, gzip or Snappy) into individual objects
 
 ### Metadata backends

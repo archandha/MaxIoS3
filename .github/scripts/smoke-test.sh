@@ -563,6 +563,32 @@ s3 s3api delete-bucket-policy --bucket "$CP_BUCKET"
 s3 s3 rm "s3://$CP_BUCKET" --recursive >/dev/null
 s3 s3 rb "s3://$CP_BUCKET" >/dev/null
 
+step "Deleting many objects respects the policy of each"
+# Both ways of doing it looked at the bucket or the prefix only, and removed
+# objects that the policy protects.
+for k in a keep/b; do s3 s3api put-object --bucket "$BUCKET" --key "tree/$k" --body "$WORK/small.txt" >/dev/null; done
+s3 s3api put-object --bucket "$BUCKET" --key tree-2 --body "$WORK/small.txt" >/dev/null
+s3 s3api put-bucket-policy --bucket "$BUCKET" --policy "{\"Version\":\"2012-10-17\",\"Statement\":[{
+	\"Effect\":\"Deny\",\"Principal\":\"*\",\"Action\":\"s3:DeleteObject\",
+	\"Resource\":\"arn:aws:s3:::$BUCKET/tree/keep/*\"}]}"
+force_delete() {
+	curl -s -o /dev/null -w '%{http_code}' -X DELETE \
+		--aws-sigv4 "aws:amz:${AWS_DEFAULT_REGION:-us-east-1}:s3" --user "$AWS_ACCESS_KEY_ID:$AWS_SECRET_ACCESS_KEY" \
+		-H "x-amz-content-sha256: UNSIGNED-PAYLOAD" -H "x-minio-force-delete: true" "$ENDPOINT/$BUCKET/$1"
+}
+tree() { s3 s3api list-objects-v2 --bucket "$BUCKET" --prefix tree --query 'Contents[].Key' --output text | tr '\t' ' '; }
+want_status "force delete of a protected object" 403 "$(force_delete tree)"
+[ "$(tree)" = "tree-2 tree/a tree/keep/b" ] || fail "a refused force delete removed something: $(tree)"
+[ "$(s3 s3api delete-objects --bucket "$BUCKET" --delete 'Objects=[{Key=tree/a},{Key=tree/keep/b}]' \
+	--query '[Deleted[].Key, Errors[].[Key,Code]]' --output text | tr '\n\t' '  ')" = "tree/a tree/keep/b AccessDenied " ] ||
+	fail "DeleteObjects did not report the protected object"
+[ "$(tree)" = "tree-2 tree/keep/b" ] || fail "DeleteObjects left the wrong objects: $(tree)"
+s3 s3api delete-bucket-policy --bucket "$BUCKET"
+want_status "force delete" 204 "$(force_delete /tree)"
+[ "$(tree)" = "tree-2" ] || fail "force delete left the wrong objects: $(tree)"
+s3 s3api delete-object --bucket "$BUCKET" --key tree-2
+ok "protected objects stay, and the caller is told"
+
 step "A wrong secret key is rejected"
 if AWS_SECRET_ACCESS_KEY="definitely-the-wrong-key" \
    aws --endpoint-url "$ENDPOINT" s3 ls "s3://$BUCKET/" >/dev/null 2>&1; then
