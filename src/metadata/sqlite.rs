@@ -539,7 +539,10 @@ impl UserMetadataEngine for SqliteMetadata {
 
     async fn create_user(&self, access_key: &str, secret_key: &str, user_id: &str) -> Result<()> {
         sqlx::query(
-            "INSERT OR REPLACE INTO users (access_key, secret_key, user_id) VALUES (?, ?, ?)",
+            "INSERT INTO users (access_key, secret_key, user_id) VALUES (?, ?, ?)
+             ON CONFLICT (access_key) DO UPDATE SET
+                secret_key = excluded.secret_key,
+                user_id = excluded.user_id",
         )
         .bind(access_key)
         .bind(secret_key)

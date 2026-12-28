@@ -18,7 +18,7 @@ use maxios3::{
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let config = Config::from_env();
+    let config = Config::from_env()?;
 
     // Initialize structured logging with tracing
     tracing_subscriber::fmt()
@@ -47,16 +47,15 @@ async fn main() -> anyhow::Result<()> {
         (meta.clone(), meta.clone(), meta)
     };
 
-    // Create a default user for development if none exists
-    if user_meta.get_user("AKIAIOSFODNN7EXAMPLE").await?.is_none() {
-        tracing::info!("Creating default development user...");
-        user_meta
-            .create_user(
-                "AKIAIOSFODNN7EXAMPLE",
-                "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
-                "admin",
-            )
-            .await?;
+    let generated =
+        maxios3::bootstrap::ensure_admin(user_meta.as_ref(), config.admin.as_ref()).await?;
+    if let Some(admin) = generated {
+        // Not a log message: it must show up whatever the log level is.
+        println!(
+            "\nCreated an administrator. The secret key is not shown again:\n\n    \
+             Access key: {}\n    Secret key: {}\n",
+            admin.access_key, admin.secret_key
+        );
     }
 
     let auth = SignatureValidator::new();

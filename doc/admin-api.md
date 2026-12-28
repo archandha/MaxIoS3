@@ -11,8 +11,8 @@ Every request must be signed with **AWS Signature Version 4** using the
 credentials of a user whose `userId` is `"admin"`. Any other valid user receives
 a `403 AccessDenied` response.
 
-The default development user (`AKIAIOSFODNN7EXAMPLE`) has `userId = "admin"` and
-can call all admin endpoints out of the box.
+The first administrator comes from the configuration, or is generated on the
+first start, see [Administrator](configuration.md#administrator).
 
 ---
 
@@ -141,8 +141,8 @@ CLI's `--endpoint-url` flag and `s3api` (which handles signing automatically)
 or via a tool such as [`awscurl`](https://github.com/okigan/awscurl).
 
 ```bash
-export AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE
-export AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY
+export AWS_ACCESS_KEY_ID=<access key of an administrator>
+export AWS_SECRET_ACCESS_KEY=<its secret key>
 export AWS_DEFAULT_REGION=us-east-1
 BASE=http://localhost:3000
 
@@ -190,5 +190,3 @@ they work with any HTTP client that supports AWS request signing:
   credentials accordingly.
 - `adduser` carries the new secret in the request body. The body is not covered
   by the SigV4 signature on that route, so run the admin API over TLS.
-- Remove or rotate the default development credentials
-  (`AKIAIOSFODNN7EXAMPLE`) before exposing the server to untrusted networks.
