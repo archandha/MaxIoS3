@@ -55,6 +55,7 @@ integration test suite:
 - AWS Signature Version 4 (SigV4) — header and query-string variants
 - Signed requests are accepted for 15 minutes, presigned URLs until they expire (at most seven days); `x-amz-*` headers must be part of the signature
 - Bucket policies — Allow/Deny by action, resource ARN pattern, and principal
+- Bucket settings (policy, CORS, lifecycle, encryption, tags and so on) — for the owner, and for others only if the policy allows the action, such as `s3:PutBucketCORS`. The owner can always read, replace and delete the policy
 
 ### Admin API — user management
 
@@ -275,6 +276,7 @@ consequences:
   deliberately does not invent one: guessing would hand someone an exemption
   they were never granted. Until such a bucket is given an owner by hand, a
   policy on it must allow every access explicitly, including the creator's.
+  Its settings can be managed by any user with the user id `admin`.
 
 The `Owner` element in `ListBuckets` and `ListObjects` responses is still the
 hardcoded `admin` and does not reflect the recorded owner. Objects have no owner

@@ -180,18 +180,21 @@ impl BucketMetadataEngine for SqliteMetadata {
     }
 
     async fn delete_bucket(&self, name: &str) -> Result<()> {
-        sqlx::query("DELETE FROM buckets WHERE name = ?")
-            .bind(name)
-            .execute(&self.pool)
-            .await?;
-        sqlx::query("DELETE FROM objects WHERE bucket = ?")
-            .bind(name)
-            .execute(&self.pool)
-            .await?;
-        sqlx::query("DELETE FROM bucket_policies WHERE bucket = ?")
-            .bind(name)
-            .execute(&self.pool)
-            .await?;
+        // The settings as well: whoever creates a bucket of that name next must
+        // not inherit them.
+        let mut tx = self.pool.begin().await?;
+        for query in [
+            "DELETE FROM buckets WHERE name = ?",
+            "DELETE FROM objects WHERE bucket = ?",
+            "DELETE FROM bucket_policies WHERE bucket = ?",
+            "DELETE FROM bucket_lifecycle WHERE bucket = ?",
+            "DELETE FROM bucket_versioning WHERE bucket = ?",
+            "DELETE FROM bucket_object_lock WHERE bucket = ?",
+            "DELETE FROM bucket_configs WHERE bucket = ?",
+        ] {
+            sqlx::query(query).bind(name).execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
         Ok(())
     }
 
@@ -602,6 +605,26 @@ mod tests {
             assert_eq!(keys, [expected]);
         }
         assert_eq!(db.list_multipart_uploads("bkt", "").await.unwrap().len(), 6);
+    }
+
+    #[tokio::test]
+    async fn a_deleted_bucket_leaves_no_settings_behind() {
+        let db = in_memory_db().await;
+        for bucket in ["gone", "kept"] {
+            db.create_bucket(bucket, "a").await.unwrap();
+            db.set_bucket_config(bucket, "cors", "x".into())
+                .await
+                .unwrap();
+            db.set_bucket_lifecycle(bucket, "x".into()).await.unwrap();
+        }
+        db.delete_bucket("gone").await.unwrap();
+        db.create_bucket("gone", "b").await.unwrap();
+        for (bucket, expected) in [("gone", None), ("kept", Some("x"))] {
+            let cors = db.get_bucket_config(bucket, "cors").await.unwrap();
+            assert_eq!(cors.as_deref(), expected);
+            let lifecycle = db.get_bucket_lifecycle(bucket).await.unwrap();
+            assert_eq!(lifecycle.as_deref(), expected);
+        }
     }
 
     // ── bucket ownership ──────────────────────────────────────────────────────
