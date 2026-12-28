@@ -517,6 +517,14 @@ fi
 ok "ListParts requires a signature"
 
 s3 s3api abort-multipart-upload --bucket "$MP_BUCKET" --key a.bin --upload-id "$UPLOAD_ID"
+
+# The prefix went into a LIKE pattern, where _ stands for any character.
+for k in p_1 pa1 P_1; do s3 s3api create-multipart-upload --bucket "$MP_BUCKET" --key "$k" >/dev/null; done
+got="$(s3 s3api list-multipart-uploads --bucket "$MP_BUCKET" --prefix p_ --query 'Uploads[].Key' --output text)"
+[ "$got" = "p_1" ] || fail "uploads with the prefix p_ should be p_1, got: $got"
+ok "uploads are listed by their exact prefix"
+s3 s3api list-multipart-uploads --bucket "$MP_BUCKET" --query 'Uploads[].[Key,UploadId]' --output text |
+	while read -r k id; do s3 s3api abort-multipart-upload --bucket "$MP_BUCKET" --key "$k" --upload-id "$id"; done
 s3 s3 rb "s3://$MP_BUCKET" >/dev/null
 
 step "UploadPartCopy honours the range and the source's policy"
@@ -563,12 +571,68 @@ s3 s3api delete-bucket-policy --bucket "$CP_BUCKET"
 s3 s3 rm "s3://$CP_BUCKET" --recursive >/dev/null
 s3 s3 rb "s3://$CP_BUCKET" >/dev/null
 
+step "Deleting many objects respects the policy of each"
+# Both ways of doing it looked at the bucket or the prefix only, and removed
+# objects that the policy protects.
+for k in a keep/b; do s3 s3api put-object --bucket "$BUCKET" --key "tree/$k" --body "$WORK/small.txt" >/dev/null; done
+s3 s3api put-object --bucket "$BUCKET" --key tree-2 --body "$WORK/small.txt" >/dev/null
+s3 s3api put-bucket-policy --bucket "$BUCKET" --policy "{\"Version\":\"2012-10-17\",\"Statement\":[{
+	\"Effect\":\"Deny\",\"Principal\":\"*\",\"Action\":\"s3:DeleteObject\",
+	\"Resource\":\"arn:aws:s3:::$BUCKET/tree/keep/*\"}]}"
+force_delete() {
+	curl -s -o /dev/null -w '%{http_code}' -X DELETE \
+		--aws-sigv4 "aws:amz:${AWS_DEFAULT_REGION:-us-east-1}:s3" --user "$AWS_ACCESS_KEY_ID:$AWS_SECRET_ACCESS_KEY" \
+		-H "x-amz-content-sha256: UNSIGNED-PAYLOAD" -H "x-minio-force-delete: true" "$ENDPOINT/$BUCKET/$1"
+}
+tree() { s3 s3api list-objects-v2 --bucket "$BUCKET" --prefix tree --query 'Contents[].Key' --output text | tr '\t' ' '; }
+want_status "force delete of a protected object" 403 "$(force_delete tree)"
+[ "$(tree)" = "tree-2 tree/a tree/keep/b" ] || fail "a refused force delete removed something: $(tree)"
+[ "$(s3 s3api delete-objects --bucket "$BUCKET" --delete 'Objects=[{Key=tree/a},{Key=tree/keep/b}]' \
+	--query '[Deleted[].Key, Errors[].[Key,Code]]' --output text | tr '\n\t' '  ')" = "tree/a tree/keep/b AccessDenied " ] ||
+	fail "DeleteObjects did not report the protected object"
+[ "$(tree)" = "tree-2 tree/keep/b" ] || fail "DeleteObjects left the wrong objects: $(tree)"
+s3 s3api delete-bucket-policy --bucket "$BUCKET"
+want_status "force delete" 204 "$(force_delete /tree)"
+[ "$(tree)" = "tree-2" ] || fail "force delete left the wrong objects: $(tree)"
+s3 s3api delete-object --bucket "$BUCKET" --key tree-2
+ok "protected objects stay, and the caller is told"
+
 step "A wrong secret key is rejected"
 if AWS_SECRET_ACCESS_KEY="definitely-the-wrong-key" \
    aws --endpoint-url "$ENDPOINT" s3 ls "s3://$BUCKET/" >/dev/null 2>&1; then
     fail "request with a wrong secret key was ACCEPTED — signature check is broken"
 fi
 ok "bad signature is refused"
+
+step "A signature covers the time and the headers of a request"
+url="$(python3 - "$ENDPOINT" "$BUCKET" <<'PY'
+import datetime, hashlib, hmac, os, sys, urllib.parse
+host, region = urllib.parse.urlsplit(sys.argv[1]).netloc, os.environ.get("AWS_DEFAULT_REGION", "us-east-1")
+def presign(age, expires):
+    date = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(seconds=age)).strftime("%Y%m%dT%H%M%SZ")
+    scope = [date[:8], region, "s3", "aws4_request"]
+    query = urllib.parse.urlencode(sorted({"X-Amz-Algorithm": "AWS4-HMAC-SHA256", "X-Amz-Date": date,
+        "X-Amz-Credential": "/".join([os.environ["AWS_ACCESS_KEY_ID"]] + scope),
+        "X-Amz-Expires": str(expires), "X-Amz-SignedHeaders": "host"}.items()))
+    path = "/" + sys.argv[2] + "/signed.txt"
+    canonical = "\n".join(["PUT", path, query, "host:" + host, "", "host", "UNSIGNED-PAYLOAD"])
+    text = "\n".join(["AWS4-HMAC-SHA256", date, "/".join(scope), hashlib.sha256(canonical.encode()).hexdigest()])
+    key = ("AWS4" + os.environ["AWS_SECRET_ACCESS_KEY"]).encode()
+    for part in scope + [text]:
+        key = hmac.new(key, part.encode(), hashlib.sha256).digest()
+    return "http://%s%s?%s&X-Amz-Signature=%s" % (host, path, query, key.hex())
+print(presign(0, 300), presign(301, 300), presign(0, 604801))
+PY
+)"
+read -r url_good url_expired url_long <<< "$url"
+presigned_put() { curl -s -o "$WORK/signed.out" -w '%{http_code}' -X PUT -d data "$@"; }
+want_status "presigned PUT" 200 "$(presigned_put "$url_good")"
+want_status "expired URL" 403 "$(presigned_put "$url_expired")"
+want_status "URL valid for more than a week" 400 "$(presigned_put "$url_long")"
+want_status "header that is not signed" 403 "$(presigned_put -H "x-amz-meta-a: b" "$url_good")"
+grep -q "not signed: x-amz-meta-a" "$WORK/signed.out" || fail "the unsigned header is not named: $(cat "$WORK/signed.out")"
+s3 s3 rm "s3://$BUCKET/signed.txt" >/dev/null
+ok "expired URLs and unsigned headers are refused"
 
 step "DeleteObject / DeleteBucket"
 s3 s3 rm "s3://$BUCKET/small.txt"
