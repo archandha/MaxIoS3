@@ -51,14 +51,16 @@ struct AddUserRequest {
 // ── Admin auth guard ──────────────────────────────────────────────────────────
 
 /// Validates that the request is signed by a user with user_id == "admin".
+/// Returns the hash of the body that was signed.
 async fn require_admin(
     state: &AppState,
     method: &str,
     uri: &str,
     query: &[(String, String)],
     headers: &axum::http::HeaderMap,
-) -> Result<(), S3Error> {
-    let (params, _) = validate_auth(state, method, uri, query, headers, "UNSIGNED-PAYLOAD").await?;
+) -> Result<String, S3Error> {
+    let (params, signed_hash) =
+        validate_auth(state, method, uri, query, headers, "UNSIGNED-PAYLOAD").await?;
     let user = state
         .user_meta
         .get_user(&params.access_key)
@@ -78,7 +80,7 @@ async fn require_admin(
             StatusCode::FORBIDDEN,
         ));
     }
-    Ok(())
+    Ok(signed_hash)
 }
 
 // ── Handlers ──────────────────────────────────────────────────────────────────
@@ -124,7 +126,8 @@ pub async fn add_user(
     headers: axum::http::HeaderMap,
     body: axum::body::Body,
 ) -> Result<impl IntoResponse, S3Error> {
-    require_admin(&state, method.as_str(), uri.path(), &all_query, &headers).await?;
+    let signed_hash =
+        require_admin(&state, method.as_str(), uri.path(), &all_query, &headers).await?;
 
     let access_key = all_query
         .iter()
@@ -138,9 +141,7 @@ pub async fn add_user(
             )
         })?;
 
-    let body_bytes = axum::body::to_bytes(body, usize::MAX)
-        .await
-        .map_err(S3Error::internal)?;
+    let body_bytes = super::read_signed_body(body, 1024 * 1024, &signed_hash).await?;
     let req: AddUserRequest = serde_json::from_slice(&body_bytes).map_err(|e| {
         S3Error::new(
             S3ErrorCode::InvalidArgument,

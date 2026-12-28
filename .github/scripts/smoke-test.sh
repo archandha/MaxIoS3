@@ -671,6 +671,27 @@ want_status "removing the second user" 204 "$(admin DELETE removeuser)"
 s3 s3 rb "s3://$OWN" >/dev/null || fail "nobody can remove the bucket of a deleted user"
 ok "a new key keeps the buckets, those of a deleted user fall to the administrator"
 
+step "A signature covers the body of a request"
+# The announced hash was signed, but not compared with what arrived.
+printf bodies > "$WORK/bodies.txt"
+s3 s3 cp --quiet "$WORK/bodies.txt" "s3://$BUCKET/bodies.txt"
+replaced() {
+	curl -s --aws-sigv4 "aws:amz:${AWS_DEFAULT_REGION:-us-east-1}:s3" \
+		--user "$AWS_ACCESS_KEY_ID:$AWS_SECRET_ACCESS_KEY" \
+		-H "x-amz-content-sha256: $(printf original | sha256sum | cut -d' ' -f1)" \
+		-X "$1" --data-binary "$3" "$ENDPOINT/$2" > "$WORK/replaced.txt"
+	grep -q XAmzContentSHA256Mismatch "$WORK/replaced.txt" || fail "$1 $2 took a replaced body: $(cat "$WORK/replaced.txt")"
+}
+replaced POST "$BUCKET?delete=" '<Delete><Object><Key>bodies.txt</Key></Object></Delete>'
+for setting in cors lifecycle object-lock tagging policy; do replaced PUT "$BUCKET?$setting=" '{}'; done
+replaced PUT "$BUCKET/bodies.txt?tagging=" '<Tagging><TagSet></TagSet></Tagging>'
+replaced POST "$BUCKET/bodies.txt?select=&select-type=2" '<SelectObjectContentRequest/>'
+replaced PUT "$BUCKET/bodies.txt" 'other content'
+replaced PUT "minio/v1/admin/adduser?accessKey=nobody" '{"secretKey":"x","userId":"admin"}'
+[ "$(s3 s3 cp "s3://$BUCKET/bodies.txt" -)" = bodies ] || fail "a replaced body changed the object"
+s3 s3 rm --quiet "s3://$BUCKET/bodies.txt"
+ok "a replaced body is refused"
+
 step "A signature covers the time and the headers of a request"
 url="$(python3 - "$ENDPOINT" "$BUCKET" <<'PY'
 import datetime, hashlib, hmac, os, sys, urllib.parse

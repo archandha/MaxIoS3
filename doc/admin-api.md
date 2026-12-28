@@ -191,7 +191,8 @@ they work with any HTTP client that supports AWS request signing:
   in the metadata database, because SigV4 requires the server to recompute the
   HMAC from the secret itself. Protect the database file or the PostgreSQL
   credentials accordingly.
-- `adduser` carries the new secret in the request body. The body is not covered
-  by the SigV4 signature on that route, so run the admin API over TLS.
+- `adduser` carries the new secret in the request body, readable for anybody on
+  the way, so run the admin API over TLS. The body is compared with the signed
+  `x-amz-content-sha256`, unless that is `UNSIGNED-PAYLOAD`.
 - Remove or rotate the default development credentials
   (`AKIAIOSFODNN7EXAMPLE`) before exposing the server to untrusted networks.

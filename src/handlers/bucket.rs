@@ -942,7 +942,7 @@ pub async fn create_bucket(
 
     // PUT /bucket?object-lock
     if all_query.iter().any(|(k, _)| k == "object-lock") {
-        let (params, _) = validate_auth(
+        let (params, signed_hash) = validate_auth(
             &state,
             method.as_str(),
             uri.path(),
@@ -952,9 +952,7 @@ pub async fn create_bucket(
         )
         .await?;
         super::validate_settings(&state, &params, method.as_str(), &bucket, "object-lock").await?;
-        let body_bytes = axum::body::to_bytes(body, 1024 * 1024)
-            .await
-            .map_err(S3Error::internal)?;
+        let body_bytes = super::read_signed_body(body, 1024 * 1024, &signed_hash).await?;
         let xml = String::from_utf8_lossy(&body_bytes).to_string();
         state
             .bucket_meta
@@ -987,7 +985,7 @@ pub async fn create_bucket(
         .find(|(k, _)| CONFIG_PUT_SUB.contains(&k.as_str()))
     {
         let config_type = config_type.clone();
-        let (params, _) = validate_auth(
+        let (params, signed_hash) = validate_auth(
             &state,
             method.as_str(),
             uri.path(),
@@ -997,9 +995,7 @@ pub async fn create_bucket(
         )
         .await?;
         super::validate_settings(&state, &params, method.as_str(), &bucket, &config_type).await?;
-        let body_bytes = axum::body::to_bytes(body, 1024 * 1024)
-            .await
-            .map_err(S3Error::internal)?;
+        let body_bytes = super::read_signed_body(body, 1024 * 1024, &signed_hash).await?;
         let xml = String::from_utf8_lossy(&body_bytes).to_string();
         state
             .bucket_meta
@@ -1227,7 +1223,7 @@ async fn delete_objects(
     hasher.update(&body_bytes);
     let payload_hash = hex::encode(hasher.finalize());
 
-    let (params, _) = validate_auth(
+    let (params, signed_hash) = validate_auth(
         &state,
         method.as_str(),
         uri.path(),
@@ -1236,6 +1232,7 @@ async fn delete_objects(
         &payload_hash,
     )
     .await?;
+    super::check_signed_body(&signed_hash, &body_bytes)?;
 
     let req: DeleteObjectsRequest = quick_xml::de::from_reader(&body_bytes[..]).map_err(|e| {
         S3Error::new(
@@ -1338,7 +1335,7 @@ async fn put_bucket_policy(
     hasher.update(&body_bytes);
     let payload_hash = hex::encode(hasher.finalize());
 
-    let (params, _) = validate_auth(
+    let (params, signed_hash) = validate_auth(
         &state,
         method.as_str(),
         uri.path(),
@@ -1347,6 +1344,7 @@ async fn put_bucket_policy(
         &payload_hash,
     )
     .await?;
+    super::check_signed_body(&signed_hash, &body_bytes)?;
 
     super::validate_settings(&state, &params, method.as_str(), &bucket, "policy").await?;
 
@@ -1535,7 +1533,7 @@ async fn put_bucket_lifecycle(
     use sha2::Digest;
     let payload_hash = hex::encode(sha2::Sha256::new().chain_update(&body_bytes).finalize());
 
-    let (params, _) = validate_auth(
+    let (params, signed_hash) = validate_auth(
         &state,
         method.as_str(),
         uri.path(),
@@ -1544,6 +1542,7 @@ async fn put_bucket_lifecycle(
         &payload_hash,
     )
     .await?;
+    super::check_signed_body(&signed_hash, &body_bytes)?;
     super::validate_settings(&state, &params, method.as_str(), &bucket, "lifecycle").await?;
 
     let xml = String::from_utf8(body_bytes.to_vec()).map_err(S3Error::internal)?;

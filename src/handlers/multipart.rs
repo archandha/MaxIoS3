@@ -763,7 +763,7 @@ async fn put_object_tagging(
     headers: axum::http::HeaderMap,
     body: axum::body::Body,
 ) -> Result<impl IntoResponse, S3Error> {
-    let (params, _) = validate_auth(
+    let (params, signed_hash) = validate_auth(
         &state,
         method.as_str(),
         uri.path(),
@@ -774,9 +774,7 @@ async fn put_object_tagging(
     .await?;
     super::validate_policy(&state, &params, method.as_str(), &bucket, Some(&key)).await?;
 
-    let body_bytes = axum::body::to_bytes(body, usize::MAX)
-        .await
-        .map_err(S3Error::internal)?;
+    let body_bytes = super::read_signed_body(body, 1024 * 1024, &signed_hash).await?;
     let body_str = std::str::from_utf8(&body_bytes).map_err(S3Error::internal)?;
 
     // Parse <Tagging><TagSet><Tag><Key>k</Key><Value>v</Value></Tag>...</TagSet></Tagging>
@@ -1179,15 +1177,8 @@ pub async fn put_handler(
                         checksums.push((*algo, Some(value.clone())));
                     }
                 }
-            } else if crate::storage::is_real_sha256(&expected_payload_hash) {
-                use sha2::Digest;
-                if hex::encode(sha2::Sha256::digest(&archive)) != expected_payload_hash {
-                    return Err(S3Error::new(
-                        S3ErrorCode::XAmzContentSHA256Mismatch,
-                        "The provided 'x-amz-content-sha256' header does not match what was computed.",
-                        StatusCode::BAD_REQUEST,
-                    ));
-                }
+            } else {
+                super::check_signed_body(&expected_payload_hash, &archive)?;
             }
             for (algo, expected) in &checksums {
                 validate_amz_checksum(algo, &archive, expected.as_deref().unwrap_or_default())?;
@@ -1853,11 +1844,10 @@ async fn select_object_content(
     state: Arc<AppState>,
     headers: axum::http::HeaderMap,
     body: axum::body::Body,
+    signed_hash: &str,
 ) -> Result<impl IntoResponse, S3Error> {
     // Parse request XML
-    let body_bytes = axum::body::to_bytes(body, usize::MAX)
-        .await
-        .map_err(S3Error::internal)?;
+    let body_bytes = super::read_signed_body(body, 1024 * 1024, signed_hash).await?;
     let body_str = std::str::from_utf8(&body_bytes).map_err(S3Error::internal)?;
 
     // Extract fields from XML using quick_xml.
@@ -2066,7 +2056,7 @@ pub async fn post_handler(
     }
 
     // 1. Validate Auth
-    let (params, _) = validate_auth(
+    let (params, signed_hash) = validate_auth(
         &state,
         method.as_str(),
         uri.path(),
@@ -2150,9 +2140,7 @@ pub async fn post_handler(
 
         // 10,000 parts, each with an ETag and a checksum, stay well below this.
         const MAX_COMPLETE_BODY: usize = 16 * 1024 * 1024;
-        let request_body = axum::body::to_bytes(body, MAX_COMPLETE_BODY)
-            .await
-            .map_err(|_| invalid_request("The request body could not be read or is too large."))?;
+        let request_body = super::read_signed_body(body, MAX_COMPLETE_BODY, &signed_hash).await?;
         let parts = select_parts(&request_body, &upload.parts)?;
 
         // Check part sizes: all parts except the last must be >= 5MB
@@ -2284,7 +2272,7 @@ pub async fn post_handler(
             .into_response())
     } else if query_map.contains_key("select") || query_map.contains_key("select-type") {
         tracing::info!(bucket = %bucket, key = %key, "Select Object Content");
-        select_object_content(bucket, key, state, headers, body)
+        select_object_content(bucket, key, state, headers, body, &signed_hash)
             .await
             .map(|r| r.into_response())
     } else {
