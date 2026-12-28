@@ -53,6 +53,8 @@ pub enum S3ErrorCode {
     InvalidTag,
     BadRequest,
     MalformedPOSTRequest,
+    RequestTimeTooSkewed,
+    AuthorizationQueryParametersError,
     InvalidPolicyDocument,
     MaxPostPreDataLengthExceededError,
 }

@@ -308,6 +308,75 @@ pub mod multipart;
 pub mod object;
 pub mod post_object;
 
+/// The error for a request whose time does not fit its signature.
+fn age_error(e: crate::auth::AgeError) -> S3Error {
+    use crate::auth::AgeError::*;
+    let (code, message, status) = match e {
+        NoDate => (
+            S3ErrorCode::AccessDenied,
+            "The request needs a valid Date or x-amz-date",
+            StatusCode::FORBIDDEN,
+        ),
+        OtherDay => (
+            S3ErrorCode::SignatureDoesNotMatch,
+            "The date of the credential scope is not the date of the request",
+            StatusCode::FORBIDDEN,
+        ),
+        Skewed => (
+            S3ErrorCode::RequestTimeTooSkewed,
+            "The difference between the request time and the current time is too large.",
+            StatusCode::FORBIDDEN,
+        ),
+        ExpiresTooLong => (
+            S3ErrorCode::AuthorizationQueryParametersError,
+            "X-Amz-Expires must not be more than a week (604800 seconds)",
+            StatusCode::BAD_REQUEST,
+        ),
+        Expired => (
+            S3ErrorCode::AccessDenied,
+            "Request has expired",
+            StatusCode::FORBIDDEN,
+        ),
+    };
+    S3Error::new(code, message, status)
+}
+
+/// Refuses a request with headers that change its meaning but are not covered
+/// by its signature. Otherwise whoever holds a presigned URL decides what it
+/// does. `signed` holds the names in lowercase.
+fn reject_unsigned_headers(
+    headers: &axum::http::HeaderMap,
+    signed: &[String],
+) -> Result<(), S3Error> {
+    // Part of the signature in another way, or without any effect here.
+    // S3 itself insists on x-amz-acl. ACLs are ignored here, and clients that
+    // work with MinIO add the header to presigned uploads.
+    const HARMLESS: &[&str] = &[
+        "x-amz-acl",
+        "x-amz-content-sha256",
+        "x-amz-date",
+        "x-amz-security-token",
+        "x-amz-user-agent",
+    ];
+    let unsigned: Vec<&str> = headers
+        .keys()
+        .map(|name| name.as_str())
+        .filter(|name| name.starts_with("x-amz-") || name.starts_with("x-minio-"))
+        .filter(|name| !HARMLESS.contains(name) && !signed.iter().any(|s| s == name))
+        .collect();
+    if unsigned.is_empty() {
+        return Ok(());
+    }
+    Err(S3Error::new(
+        S3ErrorCode::AccessDenied,
+        format!(
+            "There were headers present in the request which were not signed: {}",
+            unsigned.join(", ")
+        ),
+        StatusCode::FORBIDDEN,
+    ))
+}
+
 /// The text of a header, including one that is not plain ASCII.
 ///
 /// `HeaderValue::to_str` fails on such a value, and treating the failure as an
@@ -348,6 +417,8 @@ pub async fn validate_auth(
 
     // SigV2 presigned URL: AWSAccessKeyId + Signature + Expires
     if query_map.contains_key("AWSAccessKeyId") {
+        // This signature covers no headers at all.
+        reject_unsigned_headers(headers, &[])?;
         return validate_auth_sigv2(state, method, uri, &query_map).await;
     }
 
@@ -428,6 +499,25 @@ pub async fn validate_auth(
 
     tracing::debug!(method = %method, uri = %uri, payload_hash = %auth_payload_hash, "Validating Auth");
 
+    let amz_date = params
+        .amz_date
+        .as_deref()
+        .or_else(|| header_map.get("x-amz-date").map(String::as_str));
+    crate::auth::check_age(&params, amz_date, chrono::Utc::now()).map_err(age_error)?;
+    let signed: Vec<String> = params
+        .signed_headers
+        .iter()
+        .map(|name| name.to_ascii_lowercase())
+        .collect();
+    if !signed.iter().any(|name| name == "host") {
+        return Err(S3Error::new(
+            S3ErrorCode::AccessDenied,
+            "The host header must be signed",
+            StatusCode::FORBIDDEN,
+        ));
+    }
+    reject_unsigned_headers(headers, &signed)?;
+
     let is_valid = state
         .auth
         .validate(
@@ -496,6 +586,29 @@ async fn validate_auth_sigv2_header(
             .collect();
         header_map.insert(hn, values.join(","));
     }
+
+    // SigV2 covers every x-amz-* header, but no others.
+    let signed: Vec<String> = header_map
+        .keys()
+        .filter(|name| name.starts_with("x-amz-"))
+        .cloned()
+        .collect();
+    reject_unsigned_headers(headers, &signed)?;
+    let date = header_map
+        .get("x-amz-date")
+        .or_else(|| header_map.get("date"))
+        .and_then(|date| {
+            chrono::DateTime::parse_from_rfc2822(date)
+                .map(|d| d.to_utc())
+                .or_else(|_| {
+                    chrono::NaiveDateTime::parse_from_str(date, "%Y%m%dT%H%M%SZ")
+                        .map(|d| d.and_utc())
+                })
+                .ok()
+        })
+        .ok_or(crate::auth::AgeError::NoDate)
+        .map_err(age_error)?;
+    crate::auth::check_skew(date, chrono::Utc::now()).map_err(age_error)?;
 
     // Build canonical resource: path + relevant sub-resources from query
     // These sub-resources must be included in the SigV2 canonical resource
@@ -763,6 +876,25 @@ mod tests {
             .map(|p| p.split_once('=').unwrap_or((p, "")))
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect()
+    }
+
+    #[test]
+    fn headers_that_matter_must_be_signed() {
+        let check = |names: &[&'static str], signed: &[&str]| {
+            let pairs: Vec<_> = names.iter().map(|n| (*n, "v")).collect();
+            let signed: Vec<String> = signed.iter().map(|s| s.to_string()).collect();
+            reject_unsigned_headers(&read_headers(&pairs), &signed).is_ok()
+        };
+        assert!(check(
+            &["host", "range", "x-amz-date", "x-amz-acl"],
+            &["host"]
+        ));
+        assert!(!check(&["x-amz-copy-source"], &["host"]));
+        assert!(check(
+            &["x-amz-copy-source"],
+            &["host", "x-amz-copy-source"]
+        ));
+        assert!(!check(&["x-minio-force-delete"], &[]));
     }
 
     #[test]

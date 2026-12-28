@@ -130,6 +130,68 @@ impl SigV4Params {
     }
 }
 
+/// How far a client's clock may be off, and so how long a signed request can be
+/// repeated by somebody who got hold of it. S3 allows the same.
+const MAX_SKEW: chrono::TimeDelta = chrono::TimeDelta::minutes(15);
+/// The longest a presigned URL may be valid: seven days, in seconds.
+const MAX_EXPIRES: u64 = 604_800;
+
+/// Why the time of a request makes its signature worthless.
+#[derive(Debug, PartialEq, Eq)]
+pub enum AgeError {
+    /// There is no date, or none that can be read.
+    NoDate,
+    /// The credential was issued for another day than the request.
+    OtherDay,
+    /// The clocks are too far apart, or the request is a repeated one.
+    Skewed,
+    /// A presigned URL asks to be valid for more than seven days.
+    ExpiresTooLong,
+    /// A presigned URL that is no longer valid.
+    Expired,
+}
+
+/// Checks the time a SigV4 request was signed. `amz_date` is X-Amz-Date, from
+/// the query string or the header.
+pub fn check_age(
+    params: &SigV4Params,
+    amz_date: Option<&str>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<(), AgeError> {
+    let amz_date = amz_date.ok_or(AgeError::NoDate)?;
+    let signed = chrono::NaiveDateTime::parse_from_str(amz_date, "%Y%m%dT%H%M%SZ")
+        .map_err(|_| AgeError::NoDate)?
+        .and_utc();
+    if params.credential_scope.split('/').next() != amz_date.get(..8) {
+        return Err(AgeError::OtherDay);
+    }
+    if !params.is_presigned {
+        return check_skew(signed, now);
+    }
+    let expires = params.expires.unwrap_or(0);
+    if expires > MAX_EXPIRES {
+        return Err(AgeError::ExpiresTooLong);
+    }
+    if signed - now > MAX_SKEW {
+        return Err(AgeError::Skewed);
+    }
+    if now - signed > chrono::TimeDelta::seconds(expires as i64) {
+        return Err(AgeError::Expired);
+    }
+    Ok(())
+}
+
+/// Checks that a request was signed just now.
+pub fn check_skew(
+    signed: chrono::DateTime<chrono::Utc>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<(), AgeError> {
+    if (now - signed).abs() > MAX_SKEW {
+        return Err(AgeError::Skewed);
+    }
+    Ok(())
+}
+
 /// Compares two signatures without leaking where they first differ.
 ///
 /// `==` on a String or a slice short-circuits at the first differing byte, so
@@ -163,7 +225,8 @@ impl SignatureValidator {
         Self
     }
 
-    /// Validates the request signature
+    /// Validates the request signature. Whether the request is recent enough
+    /// is a separate question, see [`check_age`].
     #[allow(clippy::too_many_arguments)] // Axum/SigV4 signature inputs
     pub fn validate(
         &self,
@@ -175,23 +238,6 @@ impl SignatureValidator {
         payload_hash: &str,
         secret_key: &str,
     ) -> Result<bool> {
-        // 1. Check Expiration for Pre-signed URLs
-        if params.is_presigned {
-            if let (Some(amz_date), Some(expires)) = (&params.amz_date, params.expires) {
-                let request_time = chrono::DateTime::parse_from_str(
-                    &format!("{} +0000", amz_date),
-                    "%Y%m%dT%H%M%SZ %z",
-                )
-                .map_err(|_| anyhow!("Invalid X-Amz-Date format"))?;
-                let now = chrono::Utc::now();
-                let duration = now.signed_duration_since(request_time);
-
-                if duration.num_seconds() < 0 || duration.num_seconds() > expires as i64 {
-                    return Ok(false); // Expired
-                }
-            }
-        }
-
         let canonical_request =
             self.create_canonical_request(method, uri, query_params, headers, params, payload_hash);
         let string_to_sign = self.create_string_to_sign(&canonical_request, headers, params)?;

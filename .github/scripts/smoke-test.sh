@@ -596,6 +596,36 @@ if AWS_SECRET_ACCESS_KEY="definitely-the-wrong-key" \
 fi
 ok "bad signature is refused"
 
+step "A signature covers the time and the headers of a request"
+url="$(python3 - "$ENDPOINT" "$BUCKET" <<'PY'
+import datetime, hashlib, hmac, os, sys, urllib.parse
+host, region = urllib.parse.urlsplit(sys.argv[1]).netloc, os.environ.get("AWS_DEFAULT_REGION", "us-east-1")
+def presign(age, expires):
+    date = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(seconds=age)).strftime("%Y%m%dT%H%M%SZ")
+    scope = [date[:8], region, "s3", "aws4_request"]
+    query = urllib.parse.urlencode(sorted({"X-Amz-Algorithm": "AWS4-HMAC-SHA256", "X-Amz-Date": date,
+        "X-Amz-Credential": "/".join([os.environ["AWS_ACCESS_KEY_ID"]] + scope),
+        "X-Amz-Expires": str(expires), "X-Amz-SignedHeaders": "host"}.items()))
+    path = "/" + sys.argv[2] + "/signed.txt"
+    canonical = "\n".join(["PUT", path, query, "host:" + host, "", "host", "UNSIGNED-PAYLOAD"])
+    text = "\n".join(["AWS4-HMAC-SHA256", date, "/".join(scope), hashlib.sha256(canonical.encode()).hexdigest()])
+    key = ("AWS4" + os.environ["AWS_SECRET_ACCESS_KEY"]).encode()
+    for part in scope + [text]:
+        key = hmac.new(key, part.encode(), hashlib.sha256).digest()
+    return "http://%s%s?%s&X-Amz-Signature=%s" % (host, path, query, key.hex())
+print(presign(0, 300), presign(301, 300), presign(0, 604801))
+PY
+)"
+read -r url_good url_expired url_long <<< "$url"
+presigned_put() { curl -s -o "$WORK/signed.out" -w '%{http_code}' -X PUT -d data "$@"; }
+want_status "presigned PUT" 200 "$(presigned_put "$url_good")"
+want_status "expired URL" 403 "$(presigned_put "$url_expired")"
+want_status "URL valid for more than a week" 400 "$(presigned_put "$url_long")"
+want_status "header that is not signed" 403 "$(presigned_put -H "x-amz-meta-a: b" "$url_good")"
+grep -q "not signed: x-amz-meta-a" "$WORK/signed.out" || fail "the unsigned header is not named: $(cat "$WORK/signed.out")"
+s3 s3 rm "s3://$BUCKET/signed.txt" >/dev/null
+ok "expired URLs and unsigned headers are refused"
+
 step "DeleteObject / DeleteBucket"
 s3 s3 rm "s3://$BUCKET/small.txt"
 s3 s3 rm "s3://$BUCKET/checksummed.txt"

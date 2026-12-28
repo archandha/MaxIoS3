@@ -53,6 +53,7 @@ integration test suite:
 ### Authentication & authorization
 
 - AWS Signature Version 4 (SigV4) — header and query-string variants
+- Signed requests are accepted for 15 minutes, presigned URLs until they expire (at most seven days); `x-amz-*` headers must be part of the signature
 - Bucket policies — Allow/Deny by action, resource ARN pattern, and principal
 
 ### Admin API — user management
@@ -115,12 +116,6 @@ correct `x-amz-version-id` headers.
 `PutObjectLockConfiguration` is accepted and stored but has no enforcement.
 Implementing it requires checking retention dates and legal holds before
 allowing deletes or overwrites.
-
-### Presigned URL expiry enforcement
-
-Presigned URLs are currently validated for signature correctness but
-`X-Amz-Expires` is not checked against the current time. Expired URLs are
-accepted.
 
 ### User management API
 
