@@ -607,6 +607,31 @@ pub async fn delete_object(
     State(state): State<Arc<AppState>>,
     headers: axum::http::HeaderMap,
 ) -> Result<impl IntoResponse, S3Error> {
+    // MinIO extension: deletes the object named by the key and everything below
+    // it. This takes a path rather than a key, so MinIO's clients may well put
+    // slashes around it.
+    if super::is_force_delete(&headers) {
+        let prefix = key.trim_matches('/');
+        super::validate_names(&bucket, Some(prefix))?;
+        super::reject_sub_resource_strictly(&all_query)?;
+        let (params, _) = validate_auth(
+            &state,
+            method.as_str(),
+            uri.path(),
+            &all_query,
+            &headers,
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        )
+        .await?;
+        super::validate_policy(&state, &params, method.as_str(), &bucket, Some(prefix)).await?;
+
+        let below = format!("{prefix}/");
+        let mut objects = state.bucket_meta.list_objects(&bucket).await?;
+        objects.retain(|o| o.key == prefix || o.key.starts_with(&below));
+        super::delete_all(&state, &params, &bucket, &objects).await?;
+        return Ok(StatusCode::NO_CONTENT);
+    }
+
     super::validate_names(&bucket, Some(&key))?;
 
     // DELETE /bucket/key?tagging — remove the tags, not the object
@@ -646,41 +671,6 @@ pub async fn delete_object(
         return Ok(StatusCode::NO_CONTENT);
     }
     super::reject_sub_resource_strictly(&all_query)?;
-
-    // x-minio-force-delete: delete all objects matching key as prefix
-    let force_delete = headers
-        .get("x-minio-force-delete")
-        .and_then(|h| h.to_str().ok())
-        .map(|v| v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false);
-
-    if force_delete {
-        let (params, _) = validate_auth(
-            &state,
-            method.as_str(),
-            uri.path(),
-            &all_query,
-            &headers,
-            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-        )
-        .await?;
-        super::validate_policy(&state, &params, method.as_str(), &bucket, Some(&key)).await?;
-
-        // Normalize key: strip leading/trailing slashes to use as prefix
-        let prefix = key
-            .trim_start_matches('/')
-            .trim_end_matches('/')
-            .to_string();
-        let objects = state.bucket_meta.list_objects(&bucket).await?;
-        for obj in objects {
-            if obj.key == prefix || obj.key.starts_with(&format!("{}/", prefix)) {
-                let _guard = state.key_locks.lock(&bucket, &obj.key).await;
-                let _ = state.storage.delete(&bucket, &obj.key).await;
-                let _ = state.bucket_meta.delete_object(&bucket, &obj.key).await;
-            }
-        }
-        return Ok(StatusCode::NO_CONTENT);
-    }
 
     // AbortMultipartUpload: DELETE /bucket/key?uploadId=...
     if let Some(upload_id) = all_query

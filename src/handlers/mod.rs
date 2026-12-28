@@ -256,6 +256,32 @@ pub fn validate_names(bucket: &str, key: Option<&str>) -> Result<(), S3Error> {
     Ok(())
 }
 
+/// Whether a DELETE asks to remove everything below its path as well.
+fn is_force_delete(headers: &axum::http::HeaderMap) -> bool {
+    headers
+        .get("x-minio-force-delete")
+        .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"true"))
+}
+
+/// Deletes the given objects, provided the caller may delete every one of them.
+/// If the bucket policy protects a single one, nothing is deleted at all.
+async fn delete_all(
+    state: &AppState,
+    params: &SigV4Params,
+    bucket: &str,
+    objects: &[crate::S3ObjectMetadata],
+) -> Result<(), S3Error> {
+    for object in objects {
+        validate_policy(state, params, "DELETE", bucket, Some(&object.key)).await?;
+    }
+    for object in objects {
+        let _guard = state.key_locks.lock(bucket, &object.key).await;
+        state.storage.delete(bucket, &object.key).await?;
+        state.bucket_meta.delete_object(bucket, &object.key).await?;
+    }
+    Ok(())
+}
+
 /// Escapes text for interpolation into an XML element.
 ///
 /// Most responses go through quick_xml, which escapes on its own. A handful are
