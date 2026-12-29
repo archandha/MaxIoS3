@@ -14,6 +14,8 @@ the working directory is loaded automatically on startup.
 | `LOG_LEVEL` | Tracing log level (`error`, `warn`, `info`, `debug`, `trace`) | `info` |
 | `TLS_CERT` | Path to PEM-encoded TLS certificate | *(unset — HTTP)* |
 | `TLS_KEY` | Path to PEM-encoded TLS private key | *(unset — HTTP)* |
+| `ADMIN_ACCESS_KEY` | Access key of the administrator (see [Administrator](#administrator)) | *(unset — generated)* |
+| `ADMIN_SECRET_KEY` | Secret key of the administrator | *(unset — generated)* |
 
 ### SQLite (default)
 
@@ -100,17 +102,21 @@ Temporary part files are removed automatically after `CompleteMultipartUpload`
 or `AbortMultipartUpload`. The background garbage collector also cleans up
 uploads that have been open for more than 24 hours.
 
-## Default Development User
+## Administrator
 
-On startup, if no users exist in the database, the server creates one:
+An administrator is a user with the user id `admin`, who may call the
+[admin API](admin-api.md) to manage the others.
 
-| Field | Value |
-|-------|-------|
-| Access Key | `AKIAIOSFODNN7EXAMPLE` |
-| Secret Key | `wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY` |
-| Role | `admin` |
+**With `ADMIN_ACCESS_KEY` and `ADMIN_SECRET_KEY` set**, every start makes sure
+that this account exists, is enabled and has this secret. That is also how to
+change the secret, or how to get back in after losing it. Setting only one of
+the two is an error, and the server does not start.
 
-**Remove this user before exposing the server to untrusted networks.**
+**Without them**, the first start generates an administrator and prints the
+credentials to standard output. They are shown only once. Later starts leave
+the existing administrators alone.
 
-To add production users, use the [admin API](admin-api.md) or insert rows
-directly into the `users` table.
+Earlier versions created an account with the example keys of the AWS
+documentation (`AKIAIOSFODNN7EXAMPLE`). Those are public, so the server disables
+that account at startup, unless it has got another secret or is configured as
+the administrator, which only makes sense for tests.
