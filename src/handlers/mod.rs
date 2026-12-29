@@ -406,6 +406,40 @@ pub(crate) fn metadata_header_value(name: &str, value: &str) -> Option<axum::htt
     axum::http::HeaderValue::from_bytes(value.as_bytes()).ok()
 }
 
+/// Reads a request body of at most `limit` bytes and checks that it is the one
+/// that was signed.
+pub(crate) async fn read_signed_body(
+    body: axum::body::Body,
+    limit: usize,
+    signed_hash: &str,
+) -> Result<axum::body::Bytes, S3Error> {
+    let body = axum::body::to_bytes(body, limit).await.map_err(|_| {
+        S3Error::new(
+            S3ErrorCode::InvalidRequest,
+            "The request body could not be read or is too large.",
+            StatusCode::BAD_REQUEST,
+        )
+    })?;
+    check_signed_body(signed_hash, &body)?;
+    Ok(body)
+}
+
+/// The signature covers the hash the client announced, not the body itself.
+/// Without comparing the two, anybody on the way could replace the body.
+pub(crate) fn check_signed_body(signed_hash: &str, body: &[u8]) -> Result<(), S3Error> {
+    use sha2::Digest;
+    if crate::storage::is_real_sha256(signed_hash)
+        && !hex::encode(sha2::Sha256::digest(body)).eq_ignore_ascii_case(signed_hash)
+    {
+        return Err(S3Error::new(
+            S3ErrorCode::XAmzContentSHA256Mismatch,
+            "The provided 'x-amz-content-sha256' header does not match what was computed.",
+            StatusCode::BAD_REQUEST,
+        ));
+    }
+    Ok(())
+}
+
 pub async fn validate_auth(
     state: &AppState,
     method: &str,
@@ -1023,6 +1057,16 @@ mod tests {
         assert!(admin.owns(Some("admin")) && admin.owns(None));
         assert!(!admin.owns(Some("alice")));
         assert!(admin.owns(Some("deleted")));
+    }
+
+    #[test]
+    fn a_body_must_be_the_one_that_was_signed() {
+        use sha2::Digest;
+        let hash = hex::encode(sha2::Sha256::digest(b"signed"));
+        assert!(check_signed_body(&hash, b"signed").is_ok());
+        let err = check_signed_body(&hash, b"replaced").unwrap_err();
+        assert!(format!("{err:?}").contains("XAmzContentSHA256Mismatch"));
+        assert!(check_signed_body("UNSIGNED-PAYLOAD", b"anything").is_ok());
     }
 
     #[test]
