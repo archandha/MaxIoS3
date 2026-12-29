@@ -441,6 +441,50 @@ pub(crate) fn check_signed_body(signed_hash: &str, body: &[u8]) -> Result<(), S3
     Ok(())
 }
 
+/// Looks up the user of an access key that signs a request, and checks that
+/// the key may be used for it.
+async fn find_signer(
+    state: &AppState,
+    access_key: &str,
+    method: &str,
+    query: &[(String, String)],
+) -> Result<S3User, S3Error> {
+    let denied =
+        |message: &str| S3Error::new(S3ErrorCode::AccessDenied, message, StatusCode::FORBIDDEN);
+    let user = state
+        .user_meta
+        .get_user(access_key)
+        .await?
+        .ok_or_else(|| denied("Invalid Access Key"))?;
+    if !user.is_active {
+        return Err(denied("User account is inactive"));
+    }
+    if user.read_only && !only_reads(method, query) {
+        return Err(denied("This access key is read-only"));
+    }
+    Ok(user)
+}
+
+/// Whether a request changes nothing. Asked once for all handlers, so that a
+/// new one cannot forget to.
+fn only_reads(method: &str, query: &[(String, String)]) -> bool {
+    matches!(method, "GET" | "HEAD") || (method == "POST" && is_select(query))
+}
+
+/// Recognises S3 Select, the one POST request that only reads. With any
+/// parameter that does not belong to it, the request may be something else.
+pub(crate) fn is_select(query: &[(String, String)]) -> bool {
+    let names = || query.iter().map(|(name, _)| name.to_ascii_lowercase());
+    names().any(|name| name == "select" || name == "select-type")
+        && names().all(|name| {
+            name.starts_with("x-amz-")
+                || matches!(
+                    name.as_str(),
+                    "select" | "select-type" | "x-id" | "awsaccesskeyid" | "signature" | "expires"
+                )
+        })
+}
+
 pub async fn validate_auth(
     state: &AppState,
     method: &str,
@@ -455,7 +499,7 @@ pub async fn validate_auth(
     if query_map.contains_key("AWSAccessKeyId") {
         // This signature covers no headers at all.
         reject_unsigned_headers(headers, &[])?;
-        return validate_auth_sigv2(state, method, uri, &query_map).await;
+        return validate_auth_sigv2(state, method, uri, query, &query_map).await;
     }
 
     // SigV2 header auth: Authorization: AWS access_key:signature
@@ -491,26 +535,7 @@ pub async fn validate_auth(
             ));
         };
 
-    // Look up user secret key
-    let user: S3User = state
-        .user_meta
-        .get_user(&params.access_key)
-        .await?
-        .ok_or_else(|| {
-            S3Error::new(
-                S3ErrorCode::AccessDenied,
-                "Invalid Access Key",
-                StatusCode::FORBIDDEN,
-            )
-        })?;
-
-    if !user.is_active {
-        return Err(S3Error::new(
-            S3ErrorCode::AccessDenied,
-            "User account is inactive",
-            StatusCode::FORBIDDEN,
-        ));
-    }
+    let user = find_signer(state, &params.access_key, method, query).await?;
 
     let mut header_map = HashMap::new();
     for name in headers.keys() {
@@ -596,21 +621,7 @@ async fn validate_auth_sigv2_header(
         )
     })?;
 
-    let user: S3User = state.user_meta.get_user(access_key).await?.ok_or_else(|| {
-        S3Error::new(
-            S3ErrorCode::AccessDenied,
-            "Invalid Access Key",
-            StatusCode::FORBIDDEN,
-        )
-    })?;
-
-    if !user.is_active {
-        return Err(S3Error::new(
-            S3ErrorCode::AccessDenied,
-            "User account is inactive",
-            StatusCode::FORBIDDEN,
-        ));
-    }
+    let user = find_signer(state, access_key, method, query).await?;
 
     let mut header_map = HashMap::new();
     for name in headers.keys() {
@@ -724,6 +735,7 @@ async fn validate_auth_sigv2(
     state: &AppState,
     method: &str,
     uri: &str,
+    query: &[(String, String)],
     query_map: &HashMap<String, String>,
 ) -> Result<(SigV4Params, String), S3Error> {
     let access_key = query_map.get("AWSAccessKeyId").ok_or_else(|| {
@@ -748,21 +760,7 @@ async fn validate_auth_sigv2(
         )
     })?;
 
-    let user: S3User = state.user_meta.get_user(access_key).await?.ok_or_else(|| {
-        S3Error::new(
-            S3ErrorCode::AccessDenied,
-            "Invalid Access Key",
-            StatusCode::FORBIDDEN,
-        )
-    })?;
-
-    if !user.is_active {
-        return Err(S3Error::new(
-            S3ErrorCode::AccessDenied,
-            "User account is inactive",
-            StatusCode::FORBIDDEN,
-        ));
-    }
+    let user = find_signer(state, access_key, method, query).await?;
 
     // Build canonical resource using the same resource list as minio-go.
     // Values are written as URL-decoded (no re-encoding), matching minio-go's
@@ -1151,6 +1149,29 @@ pub async fn validate_settings(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_read_only_key_can_read_and_nothing_else() {
+        let reads = |method: &str, names: &[&str]| {
+            let query: Vec<_> = names
+                .iter()
+                .map(|n| (n.to_string(), String::new()))
+                .collect();
+            only_reads(method, &query)
+        };
+        assert!(reads("GET", &["acl"]) && reads("HEAD", &[]));
+        assert!(reads(
+            "POST",
+            &["select", "select-type", "x-id", "X-Amz-Date"]
+        ));
+        for method in ["PUT", "DELETE", "PATCH", "get"] {
+            assert!(!reads(method, &["select"]), "{method}");
+        }
+        assert!(!reads("POST", &[]));
+        for other in ["delete", "uploads", "uploadId", "restore"] {
+            assert!(!reads("POST", &["select", other]), "{other}");
+        }
+    }
+
     #[test]
     fn a_request_with_any_part_of_a_signature_is_not_anonymous() {
         let none = axum::http::HeaderMap::new();

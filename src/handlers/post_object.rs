@@ -281,6 +281,9 @@ async fn authenticate(state: &AppState, fields: &Fields) -> Result<SigV4Params, 
     if !user.is_active {
         return Err(denied("User account is inactive"));
     }
+    if user.read_only {
+        return Err(denied("This access key is read-only"));
+    }
     let valid = if v4 {
         state
             .auth

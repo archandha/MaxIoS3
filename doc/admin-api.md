@@ -32,11 +32,13 @@ Returns all user accounts as a JSON object keyed by `accessKey`.
 {
   "alice": {
     "status": "enabled",
+    "readOnly": false,
     "userId": "alice",
     "createdAt": "2026-04-09T10:00:00Z"
   },
   "bob": {
     "status": "disabled",
+    "readOnly": true,
     "userId": "bob",
     "createdAt": "2026-04-01T08:00:00Z"
   }
@@ -57,8 +59,8 @@ Content-Type: application/json
 ```
 
 Creates a new user or replaces an existing one. If the `accessKey` already
-exists its `secretKey` and `userId` are overwritten; `is_active` and
-`created_at` are preserved by the database upsert.
+exists its `secretKey` and `userId` are overwritten; whether it is enabled and
+its creation date stay as they are.
 
 **Query parameters:**
 
@@ -71,9 +73,24 @@ exists its `secretKey` and `userId` are overwritten; `is_active` and
 ```json
 {
   "secretKey": "the-secret-key",
-  "userId": "human-readable-name"
+  "userId": "human-readable-name",
+  "readOnly": false
 }
 ```
+
+`readOnly` is optional. A read-only key can do everything its user may do with
+`GET` and `HEAD` requests, and use S3 Select, but change nothing. This includes
+the admin API: with the `userId` `admin` it can list the users. It only takes
+rights away; what the user may read is still up to ownership and bucket
+policies. So a user can have a normal key and another one for a backup:
+
+```json
+{"secretKey": "another-secret", "userId": "alice", "readOnly": true}
+```
+
+Without `readOnly`, a new key is a normal one, and an existing key keeps its
+restriction, so that changing the secret does not lift it. Unknown fields are
+refused.
 
 **Response `200 OK`** (empty body on success)
 

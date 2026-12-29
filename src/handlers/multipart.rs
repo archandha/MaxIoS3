@@ -1578,14 +1578,16 @@ fn extract_col_name(s: &str) -> Option<String> {
 /// Returns Vec of (column, value) equality pairs.
 fn parse_where_conditions(expr: &str) -> Vec<(String, String)> {
     let mut conditions = Vec::new();
-    let upper = expr.to_uppercase();
+    // Only ASCII: other letters may change their length, and the positions found
+    // here are used in the original text.
+    let upper = expr.to_ascii_uppercase();
     let where_start = match upper.find(" WHERE ") {
         Some(i) => i + 7,
         None => return conditions,
     };
     let clause = &expr[where_start..];
     // Split on " AND " case-insensitively
-    let upper_clause = clause.to_uppercase();
+    let upper_clause = clause.to_ascii_uppercase();
     let mut start = 0;
     let mut parts: Vec<&str> = Vec::new();
     loop {
@@ -1729,6 +1731,17 @@ fn format_csv_field(field: &str, out_field_delim: &str, out_record_delim: &str) 
     }
 }
 
+/// The text between SELECT and FROM, or nothing if this is no SELECT.
+fn select_columns(expression: &str) -> Option<&str> {
+    let (select, rest) = expression.split_at_checked("SELECT ".len())?;
+    if !select.eq_ignore_ascii_case("SELECT ") {
+        return None;
+    }
+    let end = rest.to_ascii_uppercase().find(" FROM ");
+    let columns = rest[..end.unwrap_or(rest.len())].trim();
+    (!columns.is_empty()).then_some(columns)
+}
+
 /// Process CSV data with a SQL SELECT/WHERE expression.
 fn process_csv_select(
     data: &str,
@@ -1761,15 +1774,10 @@ fn process_csv_select(
     };
 
     let where_conds = parse_where_conditions(expression);
-    let upper_expr = expression.to_uppercase();
-    let from_pos = upper_expr.find(" FROM ").unwrap_or(upper_expr.len());
-    let select_clause = upper_expr[7..from_pos].trim(); // skip "SELECT "
-    let select_all = select_clause == "*";
+    let columns = select_columns(expression).unwrap_or_default();
+    let select_all = columns == "*";
     let select_cols: Vec<String> = if !select_all {
-        expression[7..from_pos]
-            .split(',')
-            .filter_map(extract_col_name)
-            .collect()
+        columns.split(',').filter_map(extract_col_name).collect()
     } else {
         Vec::new()
     };
@@ -1953,6 +1961,13 @@ async fn select_object_content(
     // delimiters.
     let expression = expression.trim().to_string();
     let file_header_info = file_header_info.trim().to_string();
+    if select_columns(&expression).is_none() {
+        return Err(S3Error::new(
+            S3ErrorCode::ParseSelectFailure,
+            "The expression must be a SELECT statement",
+            StatusCode::BAD_REQUEST,
+        ));
+    }
 
     // Read the S3 object
     let obj_body = state.storage.get(&bucket, &key).await.map_err(|_| {
@@ -2066,6 +2081,12 @@ pub async fn post_handler(
     )
     .await?;
 
+    // S3 Select reads the object, although it is a POST.
+    let method = if super::is_select(&all_query) {
+        axum::http::Method::GET
+    } else {
+        method
+    };
     super::validate_policy(&state, &params, method.as_str(), &bucket, Some(&key)).await?;
 
     // 2. Proceed with Logic
@@ -2270,7 +2291,7 @@ pub async fn post_handler(
             xml,
         )
             .into_response())
-    } else if query_map.contains_key("select") || query_map.contains_key("select-type") {
+    } else if super::is_select(&all_query) {
         tracing::info!(bucket = %bucket, key = %key, "Select Object Content");
         select_object_content(bucket, key, state, headers, body, &signed_hash)
             .await
@@ -2608,6 +2629,42 @@ mod tests {
 
 #[cfg(test)]
 mod csv_tests {
+    /// Regression: the first seven bytes were skipped unseen, and positions of
+    /// the upper-case text were used in the original, where `ß` is shorter.
+    #[test]
+    fn no_expression_makes_the_parser_panic() {
+        for text in [
+            "",
+            "SELECT",
+            "SELECT ",
+            "SELECT  FROM x",
+            "DELETE FROM x",
+            "ääääää",
+            "SELECTß*",
+        ] {
+            assert!(super::select_columns(text).is_none(), "{text:?}");
+        }
+        for text in [
+            "select ß, ßß, a from x where ß = 'ß' and a = 'ßß'",
+            "SELECT ŉ FROM ŉ WHERE ŉ AND ",
+            "",
+            "é",
+        ] {
+            super::process_csv_select("a,ß\n1,2\n", text, "USE", "", "", "", "");
+        }
+        assert_eq!(super::select_columns("Select * From x"), Some("*"));
+        let sum = super::process_csv_select(
+            "ß,a\nß,1\nx,2\n",
+            "SELECT a FROM s WHERE ß = 'ß'",
+            "USE",
+            "",
+            "",
+            "",
+            "",
+        );
+        assert_eq!(sum, b"1\n");
+    }
+
     use super::{format_csv_field, parse_csv, process_csv_select};
 
     /// The exact document MinIO Mint's minio-java `selectObjectContent()` test

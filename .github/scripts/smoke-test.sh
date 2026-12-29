@@ -683,6 +683,49 @@ want_status "removing the second user" 204 "$(admin DELETE removeuser)"
 s3 s3 rb "s3://$OWN" >/dev/null || fail "nobody can remove the bucket of a deleted user"
 ok "a new key keeps buckets and policies, the buckets of a deleted user fall to the administrator"
 
+step "Read-only access keys"
+OTHER="smoke-ro-$$"
+OWNER_ID="$(curl -s --aws-sigv4 "aws:amz:${AWS_DEFAULT_REGION:-us-east-1}:s3" --user "$AWS_ACCESS_KEY_ID:$AWS_SECRET_ACCESS_KEY" \
+	-H "x-amz-content-sha256: UNSIGNED-PAYLOAD" "$ENDPOINT/minio/v1/admin/listusers" |
+	python3 -c 'import json, os, sys; print(json.load(sys.stdin)[os.environ["AWS_ACCESS_KEY_ID"]]["userId"])')"
+want_status "a misspelt restriction" 400 "$(admin PUT adduser -d "{\"secretKey\":\"smoke-ro-secret\",\"userId\":\"$OWNER_ID\",\"readonly\":true}")"
+want_status "adding a read-only key" 200 "$(admin PUT adduser -d "{\"secretKey\":\"first-secret\",\"userId\":\"$OWNER_ID\",\"readOnly\":true}")"
+want_status "changing its secret" 200 "$(admin PUT adduser -d "{\"secretKey\":\"smoke-ro-secret\",\"userId\":\"$OWNER_ID\"}")"
+ro() { AWS_ACCESS_KEY_ID="$OTHER" AWS_SECRET_ACCESS_KEY=smoke-ro-secret s3 "$@"; }
+printf 'a,b\n1,2\n' > "$WORK/ro.csv"
+s3 s3 cp --quiet "$WORK/ro.csv" "s3://$BUCKET/ro.csv"
+ro s3 cp --quiet "s3://$BUCKET/ro.csv" "$WORK/ro.out" && cmp -s "$WORK/ro.csv" "$WORK/ro.out" || fail "a read-only key cannot read"
+ro s3api list-objects-v2 --bucket "$BUCKET" >/dev/null || fail "a read-only key cannot list"
+select_csv() {
+	"$1" s3api select-object-content --bucket "$BUCKET" --key ro.csv --expression 'SELECT * FROM S3Object' --expression-type SQL \
+		--input-serialization '{"CSV":{}}' --output-serialization '{"CSV":{}}' "$WORK/ro.out"
+}
+select_csv ro >/dev/null || fail "a read-only key cannot use S3 Select"
+refused ro s3api put-object --bucket "$BUCKET" --key ro.csv --body "$WORK/ro.out"
+refused ro s3api delete-object --bucket "$BUCKET" --key ro.csv
+refused ro s3api delete-objects --bucket "$BUCKET" --delete 'Objects=[{Key=ro.csv}]'
+refused ro s3api copy-object --bucket "$BUCKET" --key ro2.csv --copy-source "$BUCKET/ro.csv"
+refused ro s3api create-multipart-upload --bucket "$BUCKET" --key ro.csv
+refused ro s3api put-object-tagging --bucket "$BUCKET" --key ro.csv --tagging 'TagSet=[{Key=a,Value=b}]'
+refused ro s3api put-bucket-policy --bucket "$BUCKET" --policy '{"Version":"2012-10-17","Statement":[]}'
+refused ro s3api create-bucket --bucket "$BUCKET-ro"
+want_status "a read-only key frees itself" 403 "$(AWS_ACCESS_KEY_ID="$OTHER" AWS_SECRET_ACCESS_KEY=smoke-ro-secret \
+	admin PUT adduser -d "{\"secretKey\":\"smoke-ro-secret\",\"userId\":\"$OWNER_ID\",\"readOnly\":false}")"
+[ "$(s3 s3 cp "s3://$BUCKET/ro.csv" -)" = "$(cat "$WORK/ro.csv")" ] || fail "a read-only key changed the object"
+ok "a read-only key reads what its user may read, and changes nothing"
+
+# S3 Select is a POST, but needs the right to read.
+want_status "making it a normal key of another user" 200 "$(admin PUT adduser -d '{"secretKey":"smoke-ro-secret","userId":"other","readOnly":false}')"
+for right in PutObject GetObject; do
+	s3 s3api put-bucket-policy --bucket "$BUCKET" --policy "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",
+		\"Principal\":{\"AWS\":\"arn:aws:iam:::user/other\"},\"Action\":\"s3:$right\",\"Resource\":\"arn:aws:s3:::$BUCKET/*\"}]}"
+	if [ "$right" = PutObject ]; then refused select_csv ro; else select_csv ro >/dev/null || fail "GetObject is not enough for S3 Select"; fi
+done
+s3 s3api delete-bucket-policy --bucket "$BUCKET"
+s3 s3 rm --quiet "s3://$BUCKET/ro.csv"
+want_status "removing the key" 204 "$(admin DELETE removeuser)"
+ok "S3 Select needs the right to read, not to write"
+
 step "Public buckets"
 printf public > "$WORK/public.txt"
 for key in pub/a.txt pub/hidden.txt private.txt; do s3 s3 cp --quiet "$WORK/public.txt" "s3://$BUCKET/$key"; done

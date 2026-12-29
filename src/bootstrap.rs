@@ -38,9 +38,11 @@ pub async fn ensure_admin(
             tracing::warn!("The configured admin secret is public, use it for tests only");
         }
         let current = users.get_user(&admin.access_key).await?;
-        if !current.is_some_and(|u| u.secret_key == admin.secret_key && u.user_id == "admin") {
+        if !current.is_some_and(|u| {
+            u.secret_key == admin.secret_key && u.user_id == "admin" && !u.read_only
+        }) {
             users
-                .create_user(&admin.access_key, &admin.secret_key, "admin")
+                .create_user(&admin.access_key, &admin.secret_key, "admin", false)
                 .await?;
         }
         users.set_user_active(&admin.access_key, true).await?;
@@ -51,13 +53,13 @@ pub async fn ensure_admin(
         .list_users()
         .await?
         .iter()
-        .any(|u| u.user_id == "admin" && u.access_key != EXAMPLE.0);
+        .any(|u| u.user_id == "admin" && !u.read_only && u.access_key != EXAMPLE.0);
     if somebody {
         return Ok(None);
     }
     let admin = Credentials::generate();
     users
-        .create_user(&admin.access_key, &admin.secret_key, "admin")
+        .create_user(&admin.access_key, &admin.secret_key, "admin", false)
         .await?;
     Ok(Some(admin))
 }
@@ -111,7 +113,9 @@ mod tests {
     #[tokio::test]
     async fn the_well_known_account_is_disabled_and_replaced() {
         let db = db().await;
-        db.create_user(EXAMPLE.0, EXAMPLE.1, "admin").await.unwrap();
+        db.create_user(EXAMPLE.0, EXAMPLE.1, "admin", false)
+            .await
+            .unwrap();
         assert!(ensure_admin(&db, None).await.unwrap().is_some());
         assert!(!may_sign_in(&db, EXAMPLE.0, EXAMPLE.1).await);
 
@@ -121,7 +125,9 @@ mod tests {
         assert!(may_sign_in(&db, EXAMPLE.0, EXAMPLE.1).await);
 
         // With a secret of its own the account is as good as any.
-        db.create_user(EXAMPLE.0, "changed", "admin").await.unwrap();
+        db.create_user(EXAMPLE.0, "changed", "admin", false)
+            .await
+            .unwrap();
         ensure_admin(&db, None).await.unwrap();
         assert!(may_sign_in(&db, EXAMPLE.0, "changed").await);
     }
