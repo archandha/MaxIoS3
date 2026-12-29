@@ -252,18 +252,16 @@ pub async fn get_object(
 
     super::reject_sub_resource(&all_query)?;
 
-    // 1. Authentication
-    let (params, _) = validate_auth(
+    super::authorize_read(
         &state,
         method.as_str(),
         uri.path(),
         &all_query,
         &headers,
-        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", // Empty body hash for GET
+        &bucket,
+        Some(&key),
     )
     .await?;
-
-    super::validate_policy(&state, &params, method.as_str(), &bucket, Some(&key)).await?;
 
     if !state.storage.exists(&bucket, &key).await? {
         return Err(S3Error::new(

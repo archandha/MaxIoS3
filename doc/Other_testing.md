@@ -70,7 +70,7 @@ runs of the same mode, `core` contains far fewer tests.
 |------|--------|
 | `mc` `test_admin_users` | Needs MinIO's own admin API, which is not part of S3 and a non-goal |
 | `minio-go` `CopyObjectWithChecksums` (2) | The checksum the test expects does not belong to the random data in the image |
-| `minio-go` `SetBucketCors` | The preflight cases pass, then the test reads an object without a signature. Anonymous access is not supported, not even if the bucket policy allows it |
+| `minio-go` `SetBucketCors` | The first nine cases pass, then the test writes an object without a signature. That is refused on purpose, see [s3-compatibility.md](s3-compatibility.md) |
 | `minio-java` `listenBucketNotification` | Signs repeated query parameters against the specification, see [s3-compatibility.md](s3-compatibility.md) |
 | `minio-java` `putObject` | Uses the storage class `INVALID`, which is refused with `InvalidArgument` |
 | `minio-java` `putObjectFanOut` | MinIO extension, not implemented |
