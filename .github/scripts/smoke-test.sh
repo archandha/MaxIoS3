@@ -665,11 +665,23 @@ ok "without a policy a bucket is for its owner only"
 FIRST=$OTHER; OTHER="$FIRST-new"
 want_status "adding a second key" 200 "$(admin PUT adduser -d '{"secretKey":"smoke-other-secret","userId":"other"}')"
 own s3api list-objects-v2 --bucket "$OWN" >/dev/null || fail "a new key of the owner has no access"
+# The same goes for what a policy says about the user.
+s3 s3 cp --quiet "$WORK/private.txt" "s3://$BUCKET/shared/a.txt"
+s3 s3 cp --quiet "$WORK/private.txt" "s3://$BUCKET/shared/secret.txt"
+s3 s3api put-bucket-policy --bucket "$BUCKET" --policy "{\"Version\":\"2012-10-17\",\"Statement\":[
+	{\"Effect\":\"Allow\",\"Principal\":{\"AWS\":\"arn:aws:iam:::user/other\"},\"Action\":\"s3:GetObject\",\"Resource\":\"arn:aws:s3:::$BUCKET/shared/*\"},
+	{\"Effect\":\"Deny\",\"Principal\":{\"AWS\":[\"arn:aws:iam:::user/other\"]},\"Action\":\"s3:*\",\"Resource\":\"arn:aws:s3:::$BUCKET/shared/secret.txt\"}]}"
+for OTHER in "$FIRST" "$FIRST-new"; do
+	other get-object --key shared/a.txt "$WORK/shared.txt" >/dev/null || fail "$OTHER lacks what the policy allows the user"
+	refused other get-object --key shared/secret.txt "$WORK/shared.txt"
+done
+s3 s3api delete-bucket-policy --bucket "$BUCKET"
+s3 s3 rm --quiet --recursive "s3://$BUCKET/shared/"
 want_status "removing the second key" 204 "$(admin DELETE removeuser)"
 OTHER=$FIRST
 want_status "removing the second user" 204 "$(admin DELETE removeuser)"
 s3 s3 rb "s3://$OWN" >/dev/null || fail "nobody can remove the bucket of a deleted user"
-ok "a new key keeps the buckets, those of a deleted user fall to the administrator"
+ok "a new key keeps buckets and policies, the buckets of a deleted user fall to the administrator"
 
 step "CORS rules are applied"
 printf cors > "$WORK/cors.txt"
