@@ -100,6 +100,8 @@ jobs:
           # The example keys of the AWS documentation, which the smoke test uses.
           ADMIN_ACCESS_KEY: AKIAIOSFODNN7EXAMPLE
           ADMIN_SECRET_KEY: wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY
+          # For this test only.
+          MASTER_KEY: 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f
         run: |
           mkdir -p ./ci-data
           ./target/debug/maxios3 > server.log 2>&1 &

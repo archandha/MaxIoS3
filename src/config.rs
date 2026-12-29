@@ -2,6 +2,8 @@
 //! This file defines the `Config` struct and its methods for loading settings from environment variables.
 //! It supports loading from a `.env` file and provides sensible defaults for all configuration options.
 
+use crate::MasterKey;
+use anyhow::Context;
 use std::env;
 use std::fmt;
 
@@ -34,6 +36,10 @@ pub struct Config {
     pub tls_key: Option<String>,
     /// The administrator's account, if it is configured.
     pub admin: Option<Credentials>,
+    /// Encrypts the secret keys in the database.
+    pub master_key: Option<MasterKey>,
+    /// The master key used so far, while it is being replaced.
+    pub master_key_previous: Option<MasterKey>,
 }
 
 /// Goes to the log at startup, so it must not show any secret.
@@ -48,6 +54,7 @@ impl fmt::Debug for Config {
             .field("tls_cert", &self.tls_cert)
             .field("tls_key", &self.tls_key)
             .field("admin", &self.admin.as_ref().map(|a| &a.access_key))
+            .field("master_key", &self.master_key.as_ref().map(|_| "***"))
             .finish()
     }
 }
@@ -62,6 +69,15 @@ fn without_password(url: &str) -> String {
     match (url.split_once("://"), url.rsplit_once('@')) {
         (Some((scheme, _)), Some((_, host))) => format!("{scheme}://***@{host}{parameters}"),
         _ => format!("{url}{parameters}"),
+    }
+}
+
+fn master_key(name: &str) -> anyhow::Result<Option<MasterKey>> {
+    match env::var(name) {
+        Ok(text) if !text.is_empty() => {
+            Ok(Some(MasterKey::from_hex(&text).context(name.to_string())?))
+        }
+        _ => Ok(None),
     }
 }
 
@@ -103,6 +119,8 @@ impl Config {
                 env::var("ADMIN_ACCESS_KEY").ok(),
                 env::var("ADMIN_SECRET_KEY").ok(),
             )?,
+            master_key: master_key("MASTER_KEY")?,
+            master_key_previous: master_key("MASTER_KEY_PREVIOUS")?,
         })
     }
 }
@@ -122,6 +140,8 @@ mod tests {
             tls_cert: None,
             tls_key: None,
             admin: admin_from(Some("root".into()), Some("topsecret".into())).unwrap(),
+            master_key: Some(MasterKey::from_hex(&"5e".repeat(32)).unwrap()),
+            master_key_previous: None,
         };
         let logged = format!("{config:?}");
         assert!(
@@ -129,7 +149,7 @@ mod tests {
             "{logged}"
         );
         assert!(logged.contains("root"));
-        for secret in ["p@ss", "ss@", "hidden", "topsecret"] {
+        for secret in ["p@ss", "ss@", "hidden", "topsecret", "5e5e"] {
             assert!(!logged.contains(secret), "{logged}");
         }
         assert_eq!(

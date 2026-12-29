@@ -12,8 +12,9 @@ use axum::{
     Router,
 };
 use maxios3::{
-    handlers, AppState, BucketMetadataEngine, Config, FileSystemStorage, MultipartMetadataEngine,
-    PostgresMetadata, SignatureValidator, SqliteMetadata, UserMetadataEngine,
+    handlers, AppState, BucketMetadataEngine, Config, EncryptedUsers, FileSystemStorage,
+    MultipartMetadataEngine, PostgresMetadata, SignatureValidator, SqliteMetadata,
+    UserMetadataEngine,
 };
 
 #[tokio::main]
@@ -46,6 +47,15 @@ async fn main() -> anyhow::Result<()> {
         let meta = Arc::new(SqliteMetadata::new(&config.database_url).await?);
         (meta.clone(), meta.clone(), meta)
     };
+
+    let user_meta: Arc<dyn UserMetadataEngine> = Arc::new(
+        EncryptedUsers::open(
+            user_meta,
+            config.master_key.clone(),
+            config.master_key_previous.clone(),
+        )
+        .await?,
+    );
 
     let generated =
         maxios3::bootstrap::ensure_admin(user_meta.as_ref(), config.admin.as_ref()).await?;

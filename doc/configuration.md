@@ -16,6 +16,8 @@ the working directory is loaded automatically on startup.
 | `TLS_KEY` | Path to PEM-encoded TLS private key | *(unset — HTTP)* |
 | `ADMIN_ACCESS_KEY` | Access key of the administrator (see [Administrator](#administrator)) | *(unset — generated)* |
 | `ADMIN_SECRET_KEY` | Secret key of the administrator | *(unset — generated)* |
+| `MASTER_KEY` | Encrypts the secret keys in the database (see [Master key](#master-key)) | *(unset — plain text)* |
+| `MASTER_KEY_PREVIOUS` | The former master key, while changing it | *(unset)* |
 
 ### SQLite (default)
 
@@ -120,3 +122,28 @@ Earlier versions created an account with the example keys of the AWS
 documentation (`AKIAIOSFODNN7EXAMPLE`). Those are public, so the server disables
 that account at startup, unless it has got another secret or is configured as
 the administrator, which only makes sense for tests.
+
+## Master key
+
+SigV4 needs the secret keys themselves, not just a hash. Without `MASTER_KEY`
+they are stored in plain text, and the server warns about it at startup. With
+it they are encrypted (AES-256-GCM), so a copy of the database alone is not
+enough to sign requests.
+
+```bash
+MASTER_KEY=$(openssl rand -hex 32)
+```
+
+- **Turning it on:** set the key and restart. Secrets already stored are
+  encrypted at startup. Backups made before still contain them in plain text,
+  and PostgreSQL may keep old row versions until `VACUUM FULL users`, so change
+  secrets that matter.
+- **Changing it:** set the new key as `MASTER_KEY` and the old one as
+  `MASTER_KEY_PREVIOUS`, restart, then remove `MASTER_KEY_PREVIOUS`.
+- **Losing it:** the secrets cannot be recovered, and the server does not start
+  with a missing or wrong key. Empty the `users` table and create the users
+  again with the same user ids. Buckets and objects are not affected.
+
+The key protects the database, not the server: whoever can read the
+configuration or the memory of the server has the secrets, too. Keep the key
+apart from the backups of the database.
