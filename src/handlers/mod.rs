@@ -910,11 +910,14 @@ async fn check_access(
         ));
     }
     let owner = state.bucket_meta.get_bucket_owner(bucket).await?;
-    let is_owner = Caller::load(state, params).await?.owns(owner.as_deref());
+    let caller = Caller::load(state, params).await?;
+    let is_owner = caller.owns(owner.as_deref());
     let policy = match state.bucket_meta.get_bucket_policy(bucket).await? {
         Some(policy) => PolicyEvaluator::evaluate(
             &policy,
-            &format!("arn:aws:iam:::user/{}", params.access_key),
+            // The user, not the access key: a permission has to survive a change
+            // of keys, and so has a refusal.
+            &format!("arn:aws:iam:::user/{}", caller.user_id),
             action,
             &match key {
                 Some(key) => format!("arn:aws:s3:::{bucket}/{key}"),
@@ -926,7 +929,7 @@ async fn check_access(
     Ok((policy, is_owner))
 }
 
-/// Who sent a request, as far as owning buckets is concerned.
+/// Who sent a request, as far as bucket policies and ownership are concerned.
 pub(crate) struct Caller {
     pub user_id: String,
     /// The ids of all users, for an administrator only.
