@@ -997,6 +997,9 @@ pub async fn create_bucket(
         super::validate_settings(&state, &params, method.as_str(), &bucket, &config_type).await?;
         let body_bytes = super::read_signed_body(body, 1024 * 1024, &signed_hash).await?;
         let xml = String::from_utf8_lossy(&body_bytes).to_string();
+        if config_type == "cors" {
+            super::cors::validate(&xml)?;
+        }
         state
             .bucket_meta
             .set_bucket_config(&bucket, &config_type, xml)
