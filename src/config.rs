@@ -3,8 +3,27 @@
 //! It supports loading from a `.env` file and provides sensible defaults for all configuration options.
 
 use std::env;
+use std::fmt;
 
-#[derive(Debug, Clone)]
+/// An access key and its secret. Deliberately not `Debug`.
+#[derive(Clone)]
+pub struct Credentials {
+    pub access_key: String,
+    pub secret_key: String,
+}
+
+impl Credentials {
+    /// Random credentials, from the random numbers of the operating system.
+    pub fn generate() -> Self {
+        let random = || uuid::Uuid::new_v4().simple().to_string();
+        Self {
+            access_key: format!("ADMIN{}", random()[..15].to_uppercase()),
+            secret_key: random() + &random(),
+        }
+    }
+}
+
+#[derive(Clone)]
 pub struct Config {
     pub database_url: String,
     pub storage_root: String,
@@ -13,14 +32,62 @@ pub struct Config {
     pub log_level: String,
     pub tls_cert: Option<String>,
     pub tls_key: Option<String>,
+    /// The administrator's account, if it is configured.
+    pub admin: Option<Credentials>,
+}
+
+/// Goes to the log at startup, so it must not show any secret.
+impl fmt::Debug for Config {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Config")
+            .field("database_url", &without_password(&self.database_url))
+            .field("storage_root", &self.storage_root)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("log_level", &self.log_level)
+            .field("tls_cert", &self.tls_cert)
+            .field("tls_key", &self.tls_key)
+            .field("admin", &self.admin.as_ref().map(|a| &a.access_key))
+            .finish()
+    }
+}
+
+/// Hides the credentials and the parameters of a database URL, either of which
+/// may contain a password.
+fn without_password(url: &str) -> String {
+    let (url, parameters) = match url.split_once('?') {
+        Some((url, _)) => (url, "?***"),
+        None => (url, ""),
+    };
+    match (url.split_once("://"), url.rsplit_once('@')) {
+        (Some((scheme, _)), Some((_, host))) => format!("{scheme}://***@{host}{parameters}"),
+        _ => format!("{url}{parameters}"),
+    }
+}
+
+/// Reads the administrator's account. Half of it is a mistake that must not
+/// go unnoticed.
+fn admin_from(
+    access_key: Option<String>,
+    secret_key: Option<String>,
+) -> anyhow::Result<Option<Credentials>> {
+    let set = |v: Option<String>| v.filter(|v| !v.is_empty());
+    match (set(access_key), set(secret_key)) {
+        (Some(access_key), Some(secret_key)) => Ok(Some(Credentials {
+            access_key,
+            secret_key,
+        })),
+        (None, None) => Ok(None),
+        _ => anyhow::bail!("Set both ADMIN_ACCESS_KEY and ADMIN_SECRET_KEY, or neither"),
+    }
 }
 
 impl Config {
-    pub fn from_env() -> Self {
+    pub fn from_env() -> anyhow::Result<Self> {
         // Load .env file if it exists
         let _ = dotenvy::dotenv();
 
-        Self {
+        Ok(Self {
             database_url: env::var("DATABASE_URL")
                 .unwrap_or_else(|_| "sqlite:metadata.db".to_string()),
             storage_root: env::var("STORAGE_ROOT").unwrap_or_else(|_| "./data".to_string()),
@@ -32,6 +99,51 @@ impl Config {
             log_level: env::var("LOG_LEVEL").unwrap_or_else(|_| "info".to_string()),
             tls_cert: env::var("TLS_CERT").ok(),
             tls_key: env::var("TLS_KEY").ok(),
+            admin: admin_from(
+                env::var("ADMIN_ACCESS_KEY").ok(),
+                env::var("ADMIN_SECRET_KEY").ok(),
+            )?,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_logged_configuration_shows_no_secret() {
+        let config = Config {
+            database_url: "postgres://me:p@ss@db.example/maxios3?password=hidden".into(),
+            storage_root: "./data".into(),
+            host: "0.0.0.0".into(),
+            port: 3000,
+            log_level: "info".into(),
+            tls_cert: None,
+            tls_key: None,
+            admin: admin_from(Some("root".into()), Some("topsecret".into())).unwrap(),
+        };
+        let logged = format!("{config:?}");
+        assert!(
+            logged.contains("postgres://***@db.example/maxios3?***"),
+            "{logged}"
+        );
+        assert!(logged.contains("root"));
+        for secret in ["p@ss", "ss@", "hidden", "topsecret"] {
+            assert!(!logged.contains(secret), "{logged}");
         }
+        assert_eq!(
+            without_password("sqlite:./metadata.db"),
+            "sqlite:./metadata.db"
+        );
+    }
+
+    #[test]
+    fn admin_credentials_come_in_pairs() {
+        let set = |v: &str| Some(v.to_string());
+        assert!(admin_from(None, None).unwrap().is_none());
+        assert!(admin_from(set(""), set("")).unwrap().is_none());
+        assert!(admin_from(set("a"), None).is_err());
+        assert!(admin_from(None, set("b")).is_err());
     }
 }

@@ -49,8 +49,9 @@ STORAGE_ROOT=./data DATABASE_URL=sqlite:./metadata.db ./target/debug/maxios3
 STORAGE_ROOT=./data DATABASE_URL=postgres://user:pass@localhost/maxios3db ./target/debug/maxios3
 ```
 
-The server starts on `http://0.0.0.0:3000` by default. On first run it creates
-a default development user automatically (see [Configuration](doc/configuration.md)).
+The server starts on `http://0.0.0.0:3000` by default. The first start creates an
+administrator and prints the credentials once. To choose them yourself, set
+`ADMIN_ACCESS_KEY` and `ADMIN_SECRET_KEY` (see [Configuration](doc/configuration.md#administrator)).
 
 ### HTTPS
 
@@ -62,7 +63,7 @@ When both variables are set the server switches to HTTPS automatically.
 
 ## Documentation
 
-- [Configuration](doc/configuration.md) — environment variables, database schema, default user
+- [Configuration](doc/configuration.md) — environment variables, database schema, administrator
 - [Unit Testing](doc/TESTING.md) — running `cargo test`, writing new tests
 - [Integration Testing with Mint](doc/Other_testing.md) — S3 compatibility test suite results
 - [Deliberate deviations from S3](doc/s3-compatibility.md) — intentional
