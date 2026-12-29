@@ -155,3 +155,10 @@ computes the value itself. A checksum the client does send is always verified.
 All algorithms S3 defines are verified, stored and returned: CRC32, CRC32C,
 CRC64NVME, SHA1, SHA256, SHA512, MD5, XXHASH64, XXHASH3 and XXHASH128. A body
 that does not match its checksum is rejected rather than stored.
+
+## `GetBucketLocation` works for every user
+
+S3 refuses it without a permission. Here any authenticated user gets the
+location of any bucket, unless the bucket policy denies `s3:GetBucketLocation`.
+Clients ask for it first, even if they may only use some of the objects, and the
+answer is the same for all buckets.

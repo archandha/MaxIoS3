@@ -266,20 +266,16 @@ is hash-based, as described above.
 
 ### Bucket ownership is coarse
 
-The bucket owner is recorded as the access key that issued `CreateBucket`, and
-is what exempts the owner from a bucket policy that does not mention them. Two
-consequences:
+A bucket belongs to the user (`userId`) who created it, whichever access key was
+used. Without a bucket policy nobody else has access. Two gaps remain:
 
 - Ownership cannot be transferred, and there is no API to read or change it.
-  Correcting it means an `UPDATE` against the metadata database.
-- A bucket created before ownership was recorded has no owner. The migration
-  deliberately does not invent one: guessing would hand someone an exemption
-  they were never granted. Until such a bucket is given an owner by hand, a
-  policy on it must allow every access explicitly, including the creator's.
-  Its settings can be managed by any user with the user id `admin`.
+- Buckets without a recorded owner, and those whose owner has no access key
+  left, fall to the administrators (`userId` `admin`). A new user with the same
+  `userId` gets them back.
 
-The `Owner` element in `ListBuckets` and `ListObjects` responses is still the
-hardcoded `admin` and does not reflect the recorded owner. Objects have no owner
+`ListBuckets` returns the caller's own buckets. The `Owner` element in
+`ListObjects` responses is still the hardcoded `admin`. Objects have no owner
 of their own at all; the bucket's owner is the only ownership the server tracks.
 
 ## Bucket sub-resource GET returns 404 where S3 returns a default

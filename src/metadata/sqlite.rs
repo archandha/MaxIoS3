@@ -27,6 +27,7 @@ impl SqliteMetadata {
             "CREATE TABLE IF NOT EXISTS buckets (
                 name TEXT PRIMARY KEY,
                 owner TEXT,
+                owner_id TEXT,
                 created_at DATETIME DEFAULT CURRENT_TIMESTAMP
             )",
         )
@@ -51,6 +52,9 @@ impl SqliteMetadata {
 
         // Ensure columns exist (for existing databases)
         let _ = sqlx::query("ALTER TABLE buckets ADD COLUMN owner TEXT")
+            .execute(&pool)
+            .await;
+        let _ = sqlx::query("ALTER TABLE buckets ADD COLUMN owner_id TEXT")
             .execute(&pool)
             .await;
         let _ = sqlx::query("ALTER TABLE objects ADD COLUMN metadata TEXT")
@@ -113,6 +117,17 @@ impl SqliteMetadata {
         .execute(&pool)
         .await?;
 
+        // Ownership used to be tied to the access key, and was lost with it. It
+        // now belongs to the user, who may have several keys over time. Buckets
+        // whose key is gone stay without an owner.
+        sqlx::query(
+            "UPDATE buckets SET owner_id =
+                 (SELECT user_id FROM users WHERE users.access_key = buckets.owner)
+             WHERE owner_id IS NULL AND owner IS NOT NULL",
+        )
+        .execute(&pool)
+        .await?;
+
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS bucket_policies (
                 bucket TEXT PRIMARY KEY,
@@ -171,7 +186,7 @@ impl SqliteMetadata {
 #[async_trait]
 impl BucketMetadataEngine for SqliteMetadata {
     async fn create_bucket(&self, name: &str, owner: &str) -> Result<()> {
-        sqlx::query("INSERT OR IGNORE INTO buckets (name, owner) VALUES (?, ?)")
+        sqlx::query("INSERT OR IGNORE INTO buckets (name, owner_id) VALUES (?, ?)")
             .bind(name)
             .bind(owner)
             .execute(&self.pool)
@@ -199,19 +214,20 @@ impl BucketMetadataEngine for SqliteMetadata {
     }
 
     async fn list_buckets(&self) -> Result<Vec<S3BucketMetadata>> {
-        let rows =
-            sqlx::query_as::<_, S3BucketMetadata>("SELECT name, owner, created_at FROM buckets")
-                .fetch_all(&self.pool)
-                .await?;
+        let rows = sqlx::query_as::<_, S3BucketMetadata>(
+            "SELECT name, owner_id AS owner, created_at FROM buckets",
+        )
+        .fetch_all(&self.pool)
+        .await?;
         Ok(rows)
     }
 
     async fn get_bucket_owner(&self, bucket: &str) -> Result<Option<String>> {
-        let row = sqlx::query("SELECT owner FROM buckets WHERE name = ?")
+        let row = sqlx::query("SELECT owner_id FROM buckets WHERE name = ?")
             .bind(bucket)
             .fetch_optional(&self.pool)
             .await?;
-        Ok(row.and_then(|r| r.get::<Option<String>, _>("owner")))
+        Ok(row.and_then(|r| r.get::<Option<String>, _>("owner_id")))
     }
 
     async fn bucket_exists(&self, name: &str) -> Result<bool> {
@@ -677,6 +693,24 @@ mod tests {
         assert_eq!(buckets.len(), 1);
         assert_eq!(buckets[0].name, "legacy");
         assert!(buckets[0].owner.is_none());
+    }
+
+    #[tokio::test]
+    async fn an_owner_recorded_as_a_key_becomes_the_user_of_that_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", dir.path().join("old.db").display());
+        let old = SqliteMetadata::new(&url).await.unwrap();
+        old.create_user("KEY1", "secret", "alice").await.unwrap();
+        sqlx::query("INSERT INTO buckets (name, owner) VALUES ('kept', 'KEY1'), ('lost', 'GONE')")
+            .execute(&old.pool)
+            .await
+            .unwrap();
+        drop(old);
+
+        let db = SqliteMetadata::new(&url).await.unwrap();
+        let owner = db.get_bucket_owner("kept").await.unwrap();
+        assert_eq!(owner.as_deref(), Some("alice"));
+        assert!(db.get_bucket_owner("lost").await.unwrap().is_none());
     }
 
     #[tokio::test]

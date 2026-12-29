@@ -56,10 +56,10 @@ pub struct PolicyStatement {
 
 #[async_trait]
 pub trait BucketMetadataEngine: Send + Sync {
-    /// Creates a bucket owned by `owner`, which is the caller's access key.
+    /// Creates a bucket owned by `owner`, which is the caller's user id.
     async fn create_bucket(&self, name: &str, owner: &str) -> Result<()>;
 
-    /// The access key that created the bucket, if it was recorded.
+    /// The id of the user who created the bucket, if it was recorded.
     async fn get_bucket_owner(&self, bucket: &str) -> Result<Option<String>>;
     async fn delete_bucket(&self, name: &str) -> Result<()>;
     async fn list_buckets(&self) -> Result<Vec<S3BucketMetadata>>;

@@ -641,7 +641,35 @@ refused s3 s3api list-object-versions --bucket "$BUCKET"
 s3 s3api delete-bucket-policy --bucket "$BUCKET" || fail "the owner is locked out of the policy"
 s3 s3api delete-bucket-cors --bucket "$BUCKET"
 ok "a Deny binds the owner too, except for the policy itself"
+
+# Without a policy, any user could read, change and delete everything.
+echo private > "$WORK/private.txt"
+s3 s3 cp --quiet "$WORK/private.txt" "s3://$BUCKET/private.txt"
+refused other list-objects-v2
+refused other get-object --key private.txt "$WORK/stolen.txt"
+refused other put-object --key private.txt --body "$WORK/private.txt"
+refused other delete-object --key private.txt
+refused other delete-bucket
+if other create-bucket > "$WORK/settings.txt" 2>&1; then fail "created a bucket that belongs to somebody else"; fi
+grep -q BucketAlreadyExists "$WORK/settings.txt" || fail "expected BucketAlreadyExists: $(cat "$WORK/settings.txt")"
+OWN="$BUCKET-other"
+own() { AWS_ACCESS_KEY_ID="$OTHER" AWS_SECRET_ACCESS_KEY=smoke-other-secret s3 "$@"; }
+own s3 mb "s3://$OWN" >/dev/null
+[ "$(own s3api list-buckets --query 'Buckets[].Name' --output text)" = "$OWN" ] || fail "ListBuckets shows more than the caller's own buckets"
+refused own s3api copy-object --bucket "$OWN" --key stolen --copy-source "$BUCKET/private.txt"
+refused s3 s3api list-objects-v2 --bucket "$OWN"
+s3 s3 rm --quiet "s3://$BUCKET/private.txt"
+ok "without a policy a bucket is for its owner only"
+
+# Ownership belongs to the user, so it survives a change of keys.
+FIRST=$OTHER; OTHER="$FIRST-new"
+want_status "adding a second key" 200 "$(admin PUT adduser -d '{"secretKey":"smoke-other-secret","userId":"other"}')"
+own s3api list-objects-v2 --bucket "$OWN" >/dev/null || fail "a new key of the owner has no access"
+want_status "removing the second key" 204 "$(admin DELETE removeuser)"
+OTHER=$FIRST
 want_status "removing the second user" 204 "$(admin DELETE removeuser)"
+s3 s3 rb "s3://$OWN" >/dev/null || fail "nobody can remove the bucket of a deleted user"
+ok "a new key keeps the buckets, those of a deleted user fall to the administrator"
 
 step "A signature covers the time and the headers of a request"
 url="$(python3 - "$ENDPOINT" "$BUCKET" <<'PY'

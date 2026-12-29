@@ -2,6 +2,7 @@
 //! This file provides common functions for validating authentication and bucket policies.
 //! It acts as a central point for coordinating access control before specific handlers are executed.
 
+use crate::auth::policy::{PolicyEvaluator, PolicyResult};
 use crate::{AppState, S3Error, S3ErrorCode, S3User, SigV4Params};
 use axum::http::StatusCode;
 use std::collections::HashMap;
@@ -811,60 +812,128 @@ pub async fn validate_policy(
     bucket: &str,
     key: Option<&str>,
 ) -> Result<(), S3Error> {
-    let policy = state.bucket_meta.get_bucket_policy(bucket).await?;
-    if let Some(policy) = policy {
-        let principal_arn = format!("arn:aws:iam:::user/{}", params.access_key);
-        let action = match (method, key) {
-            ("GET", None) | ("HEAD", None) => "s3:ListBucket",
-            ("GET", Some(_)) | ("HEAD", Some(_)) => "s3:GetObject",
-            ("PUT", None) => "s3:CreateBucket",
-            ("PUT", Some(_)) => "s3:PutObject",
-            ("DELETE", None) => "s3:DeleteBucket",
-            ("DELETE", Some(_)) => "s3:DeleteObject",
-            ("POST", Some(_)) => "s3:PutObject",
-            _ => "s3:Unknown",
-        };
+    let action = match (method, key) {
+        ("GET", None) | ("HEAD", None) => "s3:ListBucket",
+        ("GET", Some(_)) | ("HEAD", Some(_)) => "s3:GetObject",
+        ("PUT", None) => "s3:CreateBucket",
+        ("PUT", Some(_)) => "s3:PutObject",
+        ("DELETE", None) => "s3:DeleteBucket",
+        ("DELETE", Some(_)) => "s3:DeleteObject",
+        ("POST", Some(_)) => "s3:PutObject",
+        _ => "s3:Unknown",
+    };
+    let (policy, is_owner) = check_access(state, params, bucket, key, action).await?;
+    let message = match policy {
+        // An explicit Deny always wins, for the owner as much as anyone.
+        PolicyResult::Deny => "Access denied by bucket policy",
+        PolicyResult::Allow => return Ok(()),
+        // Nobody said anything, or there is no policy. The owner keeps access,
+        // so that a policy cannot lock them out by not mentioning them.
+        PolicyResult::Default if is_owner => return Ok(()),
+        PolicyResult::Default => "Access denied: the bucket belongs to somebody else",
+    };
+    Err(S3Error::new(
+        S3ErrorCode::AccessDenied,
+        message,
+        StatusCode::FORBIDDEN,
+    ))
+}
 
-        let resource_arn = match key {
-            Some(k) => format!("arn:aws:s3:::{}/{}", bucket, k),
-            None => format!("arn:aws:s3:::{}", bucket),
-        };
+/// Lets everybody see the location of a bucket unless its policy says no.
+///
+/// Clients ask for it before anything else, also when they may only use some
+/// of the objects. It is the same for all buckets and gives nothing away.
+pub async fn validate_location(
+    state: &AppState,
+    params: &SigV4Params,
+    bucket: &str,
+) -> Result<(), S3Error> {
+    match check_access(state, params, bucket, None, "s3:GetBucketLocation").await? {
+        (PolicyResult::Deny, _) => Err(S3Error::new(
+            S3ErrorCode::AccessDenied,
+            "Access denied by bucket policy",
+            StatusCode::FORBIDDEN,
+        )),
+        _ => Ok(()),
+    }
+}
 
-        let result = crate::auth::policy::PolicyEvaluator::evaluate(
+/// What the policy of a bucket says about an action, and whether the caller
+/// owns the bucket.
+async fn check_access(
+    state: &AppState,
+    params: &SigV4Params,
+    bucket: &str,
+    key: Option<&str>,
+    action: &str,
+) -> Result<(PolicyResult, bool), S3Error> {
+    if !state.bucket_meta.bucket_exists(bucket).await? {
+        return Err(S3Error::new(
+            S3ErrorCode::NoSuchBucket,
+            "The specified bucket does not exist",
+            StatusCode::NOT_FOUND,
+        ));
+    }
+    let owner = state.bucket_meta.get_bucket_owner(bucket).await?;
+    let is_owner = Caller::load(state, params).await?.owns(owner.as_deref());
+    let policy = match state.bucket_meta.get_bucket_policy(bucket).await? {
+        Some(policy) => PolicyEvaluator::evaluate(
             &policy,
-            &principal_arn,
+            &format!("arn:aws:iam:::user/{}", params.access_key),
             action,
-            &resource_arn,
-        );
+            &match key {
+                Some(key) => format!("arn:aws:s3:::{bucket}/{key}"),
+                None => format!("arn:aws:s3:::{bucket}"),
+            },
+        ),
+        None => PolicyResult::Default,
+    };
+    Ok((policy, is_owner))
+}
 
-        match result {
-            // An explicit Deny always wins, for the owner as much as anyone.
-            crate::auth::policy::PolicyResult::Deny => {
-                return Err(S3Error::new(
+/// Who sent a request, as far as owning buckets is concerned.
+pub(crate) struct Caller {
+    pub user_id: String,
+    /// The ids of all users, for an administrator only.
+    known_users: Option<std::collections::HashSet<String>>,
+}
+
+impl Caller {
+    pub async fn load(state: &AppState, params: &SigV4Params) -> Result<Self, S3Error> {
+        let user = state
+            .user_meta
+            .get_user(&params.access_key)
+            .await?
+            .ok_or_else(|| {
+                S3Error::new(
                     S3ErrorCode::AccessDenied,
-                    "Access denied by bucket policy",
+                    "Invalid Access Key",
                     StatusCode::FORBIDDEN,
-                ));
-            }
-            crate::auth::policy::PolicyResult::Allow => {}
-            // No statement matched. In S3 that is a denial for everyone except
-            // the bucket owner, who keeps access so that setting a policy can
-            // never lock the owner out of their own bucket. A bucket created
-            // before ownership was recorded has no owner, so nobody gets the
-            // exemption there and the policy has to allow the access outright.
-            crate::auth::policy::PolicyResult::Default => {
-                let owner = state.bucket_meta.get_bucket_owner(bucket).await?;
-                if owner.as_deref() != Some(params.access_key.as_str()) {
-                    return Err(S3Error::new(
-                        S3ErrorCode::AccessDenied,
-                        "Access denied: the bucket policy does not allow this action",
-                        StatusCode::FORBIDDEN,
-                    ));
-                }
-            }
+                )
+            })?;
+        let known_users = if user.user_id == "admin" {
+            let users = state.user_meta.list_users().await?;
+            Some(users.into_iter().map(|u| u.user_id).collect())
+        } else {
+            None
+        };
+        Ok(Self {
+            user_id: user.user_id,
+            known_users,
+        })
+    }
+
+    /// Whether the caller is the owner, given the owner on record. Buckets
+    /// without one, or whose owner was deleted, fall to the administrators:
+    /// nobody else could ever clean them up.
+    pub fn owns(&self, owner: Option<&str>) -> bool {
+        match (owner, &self.known_users) {
+            (Some(owner), _) if owner == self.user_id => true,
+            (Some(owner), Some(known)) => !known.contains(owner),
+            (None, known) => known.is_some(),
+            (Some(_), None) => false,
         }
     }
-    Ok(())
 }
 
 /// The action that reads or changes a setting of a bucket. S3 has no separate
@@ -901,11 +970,7 @@ fn settings_action(method: &str, setting: &str) -> String {
 }
 
 /// Whether somebody may access a setting, given what the policy says about it.
-fn may_access_settings(
-    setting: &str,
-    policy: crate::auth::policy::PolicyResult,
-    is_owner: bool,
-) -> bool {
+fn may_access_settings(setting: &str, policy: PolicyResult, is_owner: bool) -> bool {
     use crate::auth::policy::PolicyResult::*;
     // As in S3, the owner can always get at the policy itself. A mistake in it
     // would otherwise lock everybody out for good.
@@ -929,32 +994,8 @@ pub async fn validate_settings(
     bucket: &str,
     setting: &str,
 ) -> Result<(), S3Error> {
-    if !state.bucket_meta.bucket_exists(bucket).await? {
-        return Err(S3Error::new(
-            S3ErrorCode::NoSuchBucket,
-            "The specified bucket does not exist",
-            StatusCode::NOT_FOUND,
-        ));
-    }
-    let is_owner = match state.bucket_meta.get_bucket_owner(bucket).await? {
-        Some(owner) => owner == params.access_key,
-        // Created before owners were recorded. Somebody has to be able to
-        // manage it, and an admin controls every account anyway.
-        None => state
-            .user_meta
-            .get_user(&params.access_key)
-            .await?
-            .is_some_and(|user| user.user_id == "admin"),
-    };
-    let result = match state.bucket_meta.get_bucket_policy(bucket).await? {
-        Some(policy) => crate::auth::policy::PolicyEvaluator::evaluate(
-            &policy,
-            &format!("arn:aws:iam:::user/{}", params.access_key),
-            &settings_action(method, setting),
-            &format!("arn:aws:s3:::{bucket}"),
-        ),
-        None => crate::auth::policy::PolicyResult::Default,
-    };
+    let action = settings_action(method, setting);
+    let (result, is_owner) = check_access(state, params, bucket, None, &action).await?;
     if may_access_settings(setting, result, is_owner) {
         return Ok(());
     }
@@ -968,6 +1009,22 @@ pub async fn validate_settings(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_bucket_belongs_to_its_user_and_orphans_to_the_administrators() {
+        let caller = |id: &str, known: Option<&[&str]>| Caller {
+            user_id: id.into(),
+            known_users: known.map(|k| k.iter().map(|u| u.to_string()).collect()),
+        };
+        let alice = caller("alice", None);
+        assert!(alice.owns(Some("alice")));
+        assert!(!alice.owns(Some("bob")) && !alice.owns(None));
+
+        let admin = caller("admin", Some(&["admin", "alice"]));
+        assert!(admin.owns(Some("admin")) && admin.owns(None));
+        assert!(!admin.owns(Some("alice")));
+        assert!(admin.owns(Some("deleted")));
+    }
+
     #[test]
     fn settings_belong_to_the_owner_unless_the_policy_says_otherwise() {
         use crate::auth::policy::PolicyResult::*;

@@ -1213,6 +1213,7 @@ pub async fn put_handler(
             // the archive behind.
             for (entry_key, _) in &extracted {
                 super::validate_names(&bucket, Some(entry_key))?;
+                super::validate_policy(&state, &params, "PUT", &bucket, Some(entry_key)).await?;
             }
 
             for (entry_key, data_bytes) in extracted {

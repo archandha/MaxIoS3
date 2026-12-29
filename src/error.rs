@@ -50,6 +50,7 @@ pub enum S3ErrorCode {
     BucketNotEmpty,
     PreconditionFailed,
     BucketAlreadyOwnedByYou,
+    BucketAlreadyExists,
     InvalidTag,
     BadRequest,
     MalformedPOSTRequest,
