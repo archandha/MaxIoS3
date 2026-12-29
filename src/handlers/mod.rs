@@ -2,7 +2,7 @@
 //! This file provides common functions for validating authentication and bucket policies.
 //! It acts as a central point for coordinating access control before specific handlers are executed.
 
-use crate::auth::policy::{PolicyEvaluator, PolicyResult};
+use crate::auth::policy::{PolicyEvaluator, PolicyResult, ANYBODY};
 use crate::{AppState, S3Error, S3ErrorCode, S3User, SigV4Params};
 use axum::http::StatusCode;
 use std::collections::HashMap;
@@ -912,21 +912,125 @@ async fn check_access(
     let owner = state.bucket_meta.get_bucket_owner(bucket).await?;
     let caller = Caller::load(state, params).await?;
     let is_owner = caller.owns(owner.as_deref());
-    let policy = match state.bucket_meta.get_bucket_policy(bucket).await? {
-        Some(policy) => PolicyEvaluator::evaluate(
-            &policy,
-            // The user, not the access key: a permission has to survive a change
-            // of keys, and so has a refusal.
-            &format!("arn:aws:iam:::user/{}", caller.user_id),
-            action,
-            &match key {
-                Some(key) => format!("arn:aws:s3:::{bucket}/{key}"),
-                None => format!("arn:aws:s3:::{bucket}"),
-            },
-        ),
-        None => PolicyResult::Default,
-    };
+    // The user, not the access key: a permission has to survive a change of
+    // keys, and so has a refusal.
+    let principal = format!("arn:aws:iam:::user/{}", caller.user_id);
+    let policy = ask_policy(state, &principal, bucket, key, action).await?;
     Ok((policy, is_owner))
+}
+
+/// What the policy of a bucket says about an action.
+async fn ask_policy(
+    state: &AppState,
+    principal: &str,
+    bucket: &str,
+    key: Option<&str>,
+    action: &str,
+) -> Result<PolicyResult, S3Error> {
+    let Some(policy) = state.bucket_meta.get_bucket_policy(bucket).await? else {
+        return Ok(PolicyResult::Default);
+    };
+    let resource = match key {
+        Some(key) => format!("arn:aws:s3:::{bucket}/{key}"),
+        None => format!("arn:aws:s3:::{bucket}"),
+    };
+    Ok(PolicyEvaluator::evaluate(
+        &policy, principal, action, &resource,
+    ))
+}
+
+/// Checks whether a request may read an object, or list a bucket if there is
+/// no key.
+///
+/// This is the only way in without a signature. Every other handler insists on
+/// `validate_auth`, so a policy that allows everybody to write, delete or
+/// change settings still takes a user to do it.
+pub(crate) async fn authorize_read(
+    state: &AppState,
+    method: &str,
+    uri: &str,
+    query: &[(String, String)],
+    headers: &axum::http::HeaderMap,
+    bucket: &str,
+    key: Option<&str>,
+) -> Result<(), S3Error> {
+    if !is_anonymous(query, headers) {
+        const EMPTY: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        let (params, _) = validate_auth(state, method, uri, query, headers, EMPTY).await?;
+        return validate_policy(state, &params, method, bucket, key).await;
+    }
+    let action = match key {
+        Some(_) => "s3:GetObject",
+        None => "s3:ListBucket",
+    };
+    let allowed = ask_policy(state, ANYBODY, bucket, key, action).await? == PolicyResult::Allow
+        && !public_access_block(state, bucket).await?.restrict_buckets;
+    if allowed {
+        return Ok(());
+    }
+    // The same for a bucket that does not exist, whose name is nobody's business.
+    Err(S3Error::new(
+        S3ErrorCode::AccessDenied,
+        "Missing authentication",
+        StatusCode::FORBIDDEN,
+    ))
+}
+
+/// A request that does not even try to sign. Anything that looks like a
+/// signature has to be a valid one.
+fn is_anonymous(query: &[(String, String)], headers: &axum::http::HeaderMap) -> bool {
+    !headers.contains_key("authorization")
+        && !query.iter().any(|(name, _)| {
+            let name = name.to_ascii_lowercase();
+            name.starts_with("x-amz-") || name == "awsaccesskeyid" || name == "signature"
+        })
+}
+
+/// The settings of `publicAccessBlock` that have a meaning here.
+pub(crate) struct PublicAccessBlock {
+    /// Refuses policies that allow something to everybody.
+    pub block_policy: bool,
+    /// Ignores what a policy allows to everybody without a signature.
+    pub restrict_buckets: bool,
+}
+
+pub(crate) async fn public_access_block(
+    state: &AppState,
+    bucket: &str,
+) -> Result<PublicAccessBlock, S3Error> {
+    let xml = state
+        .bucket_meta
+        .get_bucket_config(bucket, "publicAccessBlock")
+        .await?;
+    Ok(parse_public_access_block(xml.as_deref()))
+}
+
+fn parse_public_access_block(xml: Option<&str>) -> PublicAccessBlock {
+    #[derive(serde::Deserialize)]
+    struct Settings {
+        #[serde(rename = "BlockPublicPolicy", default)]
+        block_policy: bool,
+        #[serde(rename = "RestrictPublicBuckets", default)]
+        restrict_buckets: bool,
+    }
+    let settings = match xml {
+        None => Ok(Settings {
+            block_policy: false,
+            restrict_buckets: false,
+        }),
+        Some(xml) => quick_xml::de::from_str::<Settings>(xml),
+    };
+    match settings {
+        Ok(s) => PublicAccessBlock {
+            block_policy: s.block_policy,
+            restrict_buckets: s.restrict_buckets,
+        },
+        // Somebody wanted to block something.
+        Err(_) => PublicAccessBlock {
+            block_policy: true,
+            restrict_buckets: true,
+        },
+    }
 }
 
 /// Who sent a request, as far as bucket policies and ownership are concerned.
@@ -1047,6 +1151,40 @@ pub async fn validate_settings(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_request_with_any_part_of_a_signature_is_not_anonymous() {
+        let none = axum::http::HeaderMap::new();
+        let query = |name: &str| vec![(name.to_string(), String::new())];
+        assert!(is_anonymous(&[], &none));
+        assert!(is_anonymous(&query("prefix"), &none));
+        for name in [
+            "X-Amz-Signature",
+            "x-amz-credential",
+            "AWSAccessKeyId",
+            "Signature",
+        ] {
+            assert!(!is_anonymous(&query(name), &none), "{name}");
+        }
+        let mut headers = none;
+        headers.insert("authorization", "".parse().unwrap());
+        assert!(!is_anonymous(&[], &headers));
+    }
+
+    #[test]
+    fn a_public_access_block_that_cannot_be_read_blocks() {
+        let parse = |xml: Option<&str>| {
+            let block = parse_public_access_block(xml);
+            (block.block_policy, block.restrict_buckets)
+        };
+        assert_eq!(parse(None), (false, false));
+        let xml = |a, b| {
+            format!("<PublicAccessBlockConfiguration><BlockPublicAcls>true</BlockPublicAcls><BlockPublicPolicy>{a}</BlockPublicPolicy><RestrictPublicBuckets>{b}</RestrictPublicBuckets></PublicAccessBlockConfiguration>")
+        };
+        assert_eq!(parse(Some(&xml("true", "false"))), (true, false));
+        assert_eq!(parse(Some(&xml("false", "true"))), (false, true));
+        assert_eq!(parse(Some(&xml("maybe", "false"))), (true, true));
+    }
+
     #[test]
     fn a_bucket_belongs_to_its_user_and_orphans_to_the_administrators() {
         let caller = |id: &str, known: Option<&[&str]>| Caller {

@@ -683,6 +683,45 @@ want_status "removing the second user" 204 "$(admin DELETE removeuser)"
 s3 s3 rb "s3://$OWN" >/dev/null || fail "nobody can remove the bucket of a deleted user"
 ok "a new key keeps buckets and policies, the buckets of a deleted user fall to the administrator"
 
+step "Public buckets"
+printf public > "$WORK/public.txt"
+for key in pub/a.txt pub/hidden.txt private.txt; do s3 s3 cp --quiet "$WORK/public.txt" "s3://$BUCKET/$key"; done
+anon() { curl -s -o "$WORK/anon.txt" -w '%{http_code}' -X "$1" "${@:3}" "$ENDPOINT/$2"; }
+public_policy() { s3 s3api put-bucket-policy --bucket "$BUCKET" --policy "{\"Version\":\"2012-10-17\",\"Statement\":[$1]}"; }
+arn="arn:aws:s3:::$BUCKET"
+want_status "anonymous GET without a policy" 403 "$(anon GET "$BUCKET/pub/a.txt")"
+want_status "anonymous GET from a missing bucket" 403 "$(anon GET "$BUCKET-missing/a.txt")"
+public_policy "{\"Effect\":\"Allow\",\"Principal\":{\"AWS\":\"arn:aws:iam:::user/somebody\"},\"Action\":\"s3:*\",\"Resource\":[\"$arn\",\"$arn/*\"]}"
+want_status "anonymous GET with a policy for a user" 403 "$(anon GET "$BUCKET/pub/a.txt")"
+public_policy "{\"Effect\":\"Allow\",\"Principal\":\"*\",\"Action\":\"s3:GetObject\",\"Resource\":\"$arn/pub/*\"},
+	{\"Effect\":\"Deny\",\"Principal\":\"*\",\"Action\":\"s3:GetObject\",\"Resource\":\"$arn/*hidden*\"}"
+want_status "anonymous GET of a public object" 200 "$(anon GET "$BUCKET/pub/a.txt")"
+[ "$(cat "$WORK/anon.txt")" = public ] || fail "wrong content: $(cat "$WORK/anon.txt")"
+want_status "anonymous GET of another object" 403 "$(anon GET "$BUCKET/private.txt")"
+want_status "anonymous GET of a denied object" 403 "$(anon GET "$BUCKET/pub/hidden.txt")"
+want_status "anonymous listing without permission" 403 "$(anon GET "$BUCKET")"
+want_status "a wrong signature is not anonymous" 403 "$(anon GET "$BUCKET/pub/a.txt?X-Amz-Signature=0")"
+ok "only what the policy opens to everybody"
+public_policy "{\"Effect\":\"Allow\",\"Principal\":\"*\",\"Action\":\"s3:*\",\"Resource\":[\"$arn\",\"$arn/*\"]}"
+want_status "anonymous listing" 200 "$(anon GET "$BUCKET?list-type=2&prefix=pub/")"
+want_status "anonymous PUT" 403 "$(anon PUT "$BUCKET/pub/a.txt" -d replaced)"
+want_status "anonymous DELETE" 403 "$(anon DELETE "$BUCKET/pub/a.txt")"
+want_status "anonymous delete of many" 403 "$(anon POST "$BUCKET?delete" -d '<Delete><Object><Key>pub/a.txt</Key></Object></Delete>')"
+want_status "anonymous read of the policy" 403 "$(anon GET "$BUCKET?policy")"
+want_status "anonymous object still there" 200 "$(anon GET "$BUCKET/pub/a.txt")"
+ok "never more than reading, whatever the policy says"
+block() { s3 s3api put-public-access-block --bucket "$BUCKET" --public-access-block-configuration "$1"; }
+block RestrictPublicBuckets=true
+want_status "anonymous GET in a restricted bucket" 403 "$(anon GET "$BUCKET/pub/a.txt")"
+block BlockPublicPolicy=true
+if public_policy "{\"Effect\":\"Allow\",\"Principal\":\"*\",\"Action\":\"s3:GetObject\",\"Resource\":\"$arn/*\"}" 2>/dev/null; then fail "a public policy was accepted in spite of BlockPublicPolicy"; fi
+s3 s3api delete-public-access-block --bucket "$BUCKET"
+if public_policy "{\"Effect\":\"Allow\",\"Principal\":\"*\",\"Action\":\"s3:GetObject\",\"Resource\":\"$arn/*\",\"Condition\":{\"IpAddress\":{\"aws:SourceIp\":\"10.0.0.0/8\"}}}" 2> "$WORK/policy.txt"; then fail "a condition was accepted but not applied"; fi
+grep -q MalformedPolicy "$WORK/policy.txt" || fail "expected MalformedPolicy: $(cat "$WORK/policy.txt")"
+s3 s3api delete-bucket-policy --bucket "$BUCKET"
+for key in pub/a.txt pub/hidden.txt private.txt; do s3 s3 rm --quiet "s3://$BUCKET/$key"; done
+ok "publicAccessBlock is applied, a policy with conditions is refused"
+
 step "CORS rules are applied"
 printf cors > "$WORK/cors.txt"
 s3 s3 cp --quiet "$WORK/cors.txt" "s3://$BUCKET/cors.txt"

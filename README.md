@@ -73,7 +73,7 @@ When both variables are set the server switches to HTTPS automatically.
 ## S3 Compatibility
 
 MaxIOs3 is tested against [MinIO Mint](https://github.com/minio/mint), which
-drives the server with the AWS and MinIO clients. The full run passes 579 tests
+drives the server with the AWS and MinIO clients. The full run passes 580 tests
 and fails 9; none of the AWS SDK or CLI suites reports a failure. See
 [doc/Other_testing.md](doc/Other_testing.md) for the results of each suite and
 the reason for every failure, and

@@ -163,27 +163,41 @@ async fn rules_of(state: &AppState, path: &str) -> Result<Vec<CorsRule>, S3Error
     }))
 }
 
+fn text(headers: &HeaderMap, name: HeaderName) -> Option<&str> {
+    headers.get(name).and_then(|value| value.to_str().ok())
+}
+
+fn requested_headers(headers: &HeaderMap) -> Vec<&str> {
+    text(headers, header::ACCESS_CONTROL_REQUEST_HEADERS)
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .collect()
+}
+
+fn find_rule<'a>(
+    rules: &'a [CorsRule],
+    origin: &str,
+    method: &str,
+    requested: &[&str],
+) -> Option<&'a CorsRule> {
+    rules.iter().find(|rule| {
+        rule.allows(origin, method) && requested.iter().all(|name| rule.allows_header(name))
+    })
+}
+
 /// Answers the browser's question whether a page may send a request.
 fn preflight(rules: &[CorsRule], origin: &str, headers: &HeaderMap) -> Result<Response, S3Error> {
     let refused = |code, message: &str, status| Err(S3Error::new(code, message, status));
-    let text = |name| {
-        headers
-            .get(name)
-            .and_then(|v: &HeaderValue| v.to_str().ok())
-    };
-    let Some(method) = text(header::ACCESS_CONTROL_REQUEST_METHOD) else {
+    let Some(method) = text(headers, header::ACCESS_CONTROL_REQUEST_METHOD) else {
         return refused(
             S3ErrorCode::InvalidRequest,
             "Insufficient information. Access-Control-Request-Method request header needed.",
             StatusCode::BAD_REQUEST,
         );
     };
-    let requested: Vec<&str> = text(header::ACCESS_CONTROL_REQUEST_HEADERS)
-        .unwrap_or_default()
-        .split(',')
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-        .collect();
+    let requested = requested_headers(headers);
     // The same answer for a bucket that does not exist: nobody signed this.
     if rules.is_empty() {
         return refused(
@@ -192,9 +206,7 @@ fn preflight(rules: &[CorsRule], origin: &str, headers: &HeaderMap) -> Result<Re
             StatusCode::FORBIDDEN,
         );
     }
-    let rule = rules.iter().find(|rule| {
-        rule.allows(origin, method) && requested.iter().all(|name| rule.allows_header(name))
-    });
+    let rule = find_rule(rules, origin, method, &requested);
     let Some(rule) = rule else {
         // The words of S3, including the typo: clients compare them.
         return refused(
@@ -245,9 +257,18 @@ pub async fn apply(State(state): State<Arc<AppState>>, request: Request, next: N
     if is_preflight {
         return preflight(&rules, &origin, request.headers()).unwrap_or_else(|e| e.into_response());
     }
-    let method = request.method().clone();
+    // Like S3, a request that names a method and headers as in a preflight is
+    // judged by those.
+    let method = text(request.headers(), header::ACCESS_CONTROL_REQUEST_METHOD)
+        .unwrap_or(request.method().as_str());
+    let rule = find_rule(
+        &rules,
+        &origin,
+        method,
+        &requested_headers(request.headers()),
+    );
     let mut response = next.run(request).await;
-    if let Some(rule) = rules.iter().find(|r| r.allows(&origin, method.as_str())) {
+    if let Some(rule) = rule {
         rule.describe(&origin, response.headers_mut());
     }
     response

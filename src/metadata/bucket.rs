@@ -34,13 +34,18 @@ pub struct S3ObjectMetadata {
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct BucketPolicy {
+    #[serde(rename = "Id", default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     #[serde(rename = "Version")]
     pub version: String,
     #[serde(rename = "Statement")]
     pub statements: Vec<PolicyStatement>,
 }
 
+/// Unknown elements are refused: a `Condition` that is silently dropped would
+/// turn a restricted permission into a general one.
 #[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct PolicyStatement {
     #[serde(rename = "Sid", skip_serializing_if = "Option::is_none")]
     pub sid: Option<String>,

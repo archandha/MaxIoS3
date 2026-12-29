@@ -162,3 +162,32 @@ S3 refuses it without a permission. Here any authenticated user gets the
 location of any bucket, unless the bucket policy denies `s3:GetBucketLocation`.
 Clients ask for it first, even if they may only use some of the objects, and the
 answer is the same for all buckets.
+
+## Without a signature, only reading
+
+A bucket policy that allows something to the principal `*` applies to requests
+without a signature as well, but only for `s3:GetObject` (reading an object) and
+`s3:ListBucket` (listing). Writing, deleting and everything else always needs a
+user, even if the policy allows `s3:*` to everybody. S3 would accept such
+requests.
+
+```json
+{"Version": "2012-10-17", "Statement": [{
+  "Effect": "Allow", "Principal": "*",
+  "Action": "s3:GetObject", "Resource": "arn:aws:s3:::my-bucket/public/*"}]}
+```
+
+- `*` includes every user of the server, and those may do all the policy says,
+  including writing.
+- `RestrictPublicBuckets` in the `publicAccessBlock` of the bucket turns off
+  access without a signature. `BlockPublicPolicy` refuses new policies for `*`.
+  The two settings for ACLs have no effect, because there are no ACLs.
+- A missing bucket is answered with `AccessDenied` instead of `NoSuchBucket`, so
+  that names cannot be guessed.
+
+## Policies that are not fully supported are refused
+
+`PutBucketPolicy` answers `MalformedPolicy` for `Condition`, `NotPrincipal`,
+`NotAction` and `NotResource`. Ignoring them would allow more than the policy
+says. Earlier versions did drop a `Condition` silently: check old policies with
+`GetBucketPolicy`, and set them again.

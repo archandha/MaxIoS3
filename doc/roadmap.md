@@ -54,7 +54,8 @@ integration test suite:
 
 - AWS Signature Version 4 (SigV4) — header and query-string variants
 - Signed requests are accepted for 15 minutes, presigned URLs until they expire (at most seven days); `x-amz-*` headers must be part of the signature
-- Bucket policies — Allow/Deny by action, resource ARN pattern, and principal. A user is named by the `userId`: `arn:aws:iam:::user/<userId>`
+- Bucket policies — Allow/Deny by action, resource ARN pattern, and principal. A user is named by the `userId`: `arn:aws:iam:::user/<userId>`. `Condition`, `NotAction` and the like are not supported and refused
+- Public buckets — a policy with the principal `*` allows `GetObject` and `ListBucket` without a signature, see [s3-compatibility.md](s3-compatibility.md)
 - Bucket settings (policy, CORS, lifecycle, encryption, tags and so on) — for the owner, and for others only if the policy allows the action, such as `s3:PutBucketCORS`. The owner can always read, replace and delete the policy
 
 ### Admin API — user management

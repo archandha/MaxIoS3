@@ -8,7 +8,45 @@ use serde_json::Value;
 
 pub struct PolicyEvaluator;
 
+/// The principal of a request without credentials. It is matched by statements
+/// for everybody, and by no others.
+pub const ANYBODY: &str = "*";
+
 impl PolicyEvaluator {
+    /// Refuses a policy that would not do what it says.
+    pub fn validate(policy: &BucketPolicy) -> Result<(), String> {
+        let texts = |value: &Value| match value {
+            Value::String(_) => true,
+            Value::Array(list) => !list.is_empty() && list.iter().all(Value::is_string),
+            _ => false,
+        };
+        for statement in &policy.statements {
+            if !matches!(statement.effect.as_str(), "Allow" | "Deny") {
+                return Err(format!("Invalid effect: {}", statement.effect));
+            }
+            let principal = match &statement.principal {
+                Value::String(_) => true,
+                Value::Object(kinds) => kinds.len() == 1 && kinds.get("AWS").is_some_and(texts),
+                _ => false,
+            };
+            if !principal {
+                return Err("Invalid principal in policy".into());
+            }
+            if !texts(&statement.action) || !texts(&statement.resource) {
+                return Err("Action and Resource must be a text or a list of texts".into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the policy allows anything to everybody.
+    pub fn is_public(policy: &BucketPolicy) -> bool {
+        policy
+            .statements
+            .iter()
+            .any(|s| s.effect == "Allow" && Self::matches_principal(&s.principal, ANYBODY))
+    }
+
     pub fn evaluate(
         policy: &BucketPolicy,
         principal_arn: &str,
@@ -55,16 +93,21 @@ impl PolicyEvaluator {
 
     fn matches_action(action: &Value, requested_action: &str) -> bool {
         match action {
-            Value::String(s) => Self::wildcard_match(s, requested_action),
+            Value::String(s) => Self::matches_action_name(s, requested_action),
             Value::Array(arr) => arr.iter().any(|v| {
                 if let Some(s) = v.as_str() {
-                    Self::wildcard_match(s, requested_action)
+                    Self::matches_action_name(s, requested_action)
                 } else {
                     false
                 }
             }),
             _ => false,
         }
+    }
+
+    /// The names of actions are not case-sensitive.
+    fn matches_action_name(pattern: &str, action: &str) -> bool {
+        Self::wildcard_match(&pattern.to_ascii_lowercase(), &action.to_ascii_lowercase())
     }
 
     fn matches_resource(resource: &Value, requested_resource: &str) -> bool {
@@ -81,15 +124,29 @@ impl PolicyEvaluator {
         }
     }
 
+    /// `*` stands for any text and `?` for one character, anywhere.
     fn wildcard_match(pattern: &str, text: &str) -> bool {
-        if pattern == "*" {
-            return true;
+        let (pattern, text): (Vec<char>, Vec<char>) =
+            (pattern.chars().collect(), text.chars().collect());
+        let (mut p, mut t) = (0, 0);
+        // The last star, and how far into the text it reaches.
+        let mut star: Option<(usize, usize)> = None;
+        while t < text.len() {
+            if pattern.get(p) == Some(&'*') {
+                star = Some((p, t));
+                p += 1;
+            } else if pattern.get(p).is_some_and(|c| *c == '?' || *c == text[t]) {
+                p += 1;
+                t += 1;
+            } else if let Some((at, reach)) = star {
+                star = Some((at, reach + 1));
+                p = at + 1;
+                t = reach + 1;
+            } else {
+                return false;
+            }
         }
-        // Simple wildcard match: handle "*" at the end
-        if let Some(prefix) = pattern.strip_suffix('*') {
-            return text.starts_with(prefix);
-        }
-        pattern == text
+        pattern[p..].iter().all(|c| *c == '*')
     }
 }
 

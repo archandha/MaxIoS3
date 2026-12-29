@@ -497,17 +497,16 @@ pub async fn list_objects(
 
     tracing::info!(bucket = %bucket, "List Objects");
 
-    let (params, _) = validate_auth(
+    super::authorize_read(
         &state,
         method.as_str(),
         uri.path(),
         &all_query,
         &headers,
-        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        &bucket,
+        None,
     )
     .await?;
-
-    super::validate_policy(&state, &params, method.as_str(), &bucket, None).await?;
 
     if !state.bucket_meta.bucket_exists(&bucket).await? {
         return Err(S3Error::new(
@@ -1351,14 +1350,30 @@ async fn put_bucket_policy(
 
     super::validate_settings(&state, &params, method.as_str(), &bucket, "policy").await?;
 
+    use crate::auth::policy::PolicyEvaluator;
+    let malformed = |message| {
+        S3Error::new(
+            S3ErrorCode::MalformedPolicy,
+            message,
+            StatusCode::BAD_REQUEST,
+        )
+    };
     let policy: crate::metadata::bucket::BucketPolicy = serde_json::from_slice(&body_bytes)
-        .map_err(|e| {
-            S3Error::new(
-                S3ErrorCode::MalformedPolicy,
-                format!("Invalid policy JSON: {}", e),
-                StatusCode::BAD_REQUEST,
-            )
-        })?;
+        .map_err(|e| malformed(format!("Invalid policy JSON: {e}")))?;
+    PolicyEvaluator::validate(&policy).map_err(malformed)?;
+    if PolicyEvaluator::is_public(&policy) {
+        if super::public_access_block(&state, &bucket)
+            .await?
+            .block_policy
+        {
+            return Err(S3Error::new(
+                S3ErrorCode::AccessDenied,
+                "Public policies are blocked by the BlockPublicPolicy setting of this bucket",
+                StatusCode::FORBIDDEN,
+            ));
+        }
+        tracing::warn!(bucket = %bucket, "The new bucket policy applies to everybody");
+    }
 
     state.bucket_meta.set_bucket_policy(&bucket, policy).await?;
 

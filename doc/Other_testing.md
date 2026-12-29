@@ -42,9 +42,9 @@ Mint ships with the following test suites, each exercising the server through a 
 | `versioning` | S3 bucket versioning API |
 | `s3select` | S3 Select (SQL queries on objects) |
 
-### Current Results (as of 2026-12-28)
+### Current Results (as of 2026-12-29)
 
-A full run (`MINT_MODE=full`): 579 passed, 9 failed, 68 skipped. Only compare
+A full run (`MINT_MODE=full`): 580 passed, 9 failed, 68 skipped. Only compare
 runs of the same mode, `core` contains far fewer tests.
 
 | Suite | Passed | Failed | Skipped | Notes |
@@ -56,7 +56,7 @@ runs of the same mode, `core` contains far fewer tests.
 | `awscli` | 18 | 0 | 0 | |
 | `healthcheck` | 6 | 0 | 0 | |
 | `mc` | 28 | 1 | 0 | |
-| `minio-go` | 122 | 3 | 27 | |
+| `minio-go` | 123 | 3 | 27 | |
 | `minio-java` | 86 | 3 | 23 | |
 | `minio-js` | 247 | 0 | 0 | |
 | `minio-py` | 14 | 1 | 0 | |
@@ -70,7 +70,7 @@ runs of the same mode, `core` contains far fewer tests.
 |------|--------|
 | `mc` `test_admin_users` | Needs MinIO's own admin API, which is not part of S3 and a non-goal |
 | `minio-go` `CopyObjectWithChecksums` (2) | The checksum the test expects does not belong to the random data in the image |
-| `minio-go` `SetBucketCors` | The preflight cases pass, then the test reads an object without a signature. Anonymous access is not supported, not even if the bucket policy allows it |
+| `minio-go` `SetBucketCors` | The first nine cases pass, then the test writes an object without a signature. That is refused on purpose, see [s3-compatibility.md](s3-compatibility.md) |
 | `minio-java` `listenBucketNotification` | Signs repeated query parameters against the specification, see [s3-compatibility.md](s3-compatibility.md) |
 | `minio-java` `putObject` | Uses the storage class `INVALID`, which is refused with `InvalidArgument` |
 | `minio-java` `putObjectFanOut` | MinIO extension, not implemented |
