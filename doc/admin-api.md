@@ -188,10 +188,9 @@ they work with any HTTP client that supports AWS request signing:
   principal, for example `arn:aws:iam:::user/alice`. Access keys with the same
   `userId` are the same user, which allows changing keys. Give different people
   different ids.
-- Secret keys are never returned by the API, but they are stored in plaintext
-  in the metadata database, because SigV4 requires the server to recompute the
-  HMAC from the secret itself. Protect the database file or the PostgreSQL
-  credentials accordingly.
+- Secret keys are never returned by the API. In the database they are encrypted
+  if a [master key](configuration.md#master-key) is configured, and in plain
+  text otherwise.
 - `adduser` carries the new secret in the request body, readable for anybody on
   the way, so run the admin API over TLS. The body is compared with the signed
   `x-amz-content-sha256`, unless that is `UNSIGNED-PAYLOAD`.

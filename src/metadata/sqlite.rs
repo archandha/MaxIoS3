@@ -18,7 +18,10 @@ pub struct SqliteMetadata {
 
 impl SqliteMetadata {
     pub async fn new(database_url: &str) -> Result<Self> {
-        let options = SqliteConnectOptions::from_str(database_url)?.create_if_missing(true);
+        let options = SqliteConnectOptions::from_str(database_url)?
+            .create_if_missing(true)
+            // Overwrites what is deleted or replaced, such as a secret key.
+            .pragma("secure_delete", "ON");
 
         let pool = SqlitePool::connect_with(options).await?;
 

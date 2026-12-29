@@ -10,6 +10,7 @@ pub mod error;
 pub mod handlers;
 pub mod key_locks;
 pub mod metadata;
+pub mod secrets;
 pub mod storage;
 
 pub use auth::{SigV4Params, SignatureValidator};
@@ -21,6 +22,7 @@ pub use metadata::{
     PostgresMetadata, S3BucketMetadata, S3ObjectMetadata, S3User, SqliteMetadata,
     UserMetadataEngine,
 };
+pub use secrets::{EncryptedUsers, MasterKey};
 pub use storage::{FileSystemStorage, StorageEngine};
 
 /// Global application state shared across all request handlers
