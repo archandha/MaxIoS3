@@ -201,13 +201,49 @@ requests.
   including writing.
 - `RestrictPublicBuckets` in the `publicAccessBlock` of the bucket turns off
   access without a signature. `BlockPublicPolicy` refuses new policies for `*`.
-  The two settings for ACLs have no effect, because there are no ACLs.
+  The two settings for ACLs have no effect, because there are no ACLs. Unlike in
+  S3, both also apply if a `Condition` limits the policy to certain addresses.
 - A missing bucket is answered with `AccessDenied` instead of `NoSuchBucket`, so
   that names cannot be guessed.
 
+## Conditions in bucket policies
+
+This allows everybody in a network to read, and nobody to use HTTP:
+
+```json
+{"Version": "2012-10-17", "Statement": [
+  {"Effect": "Allow", "Principal": "*",
+   "Action": "s3:GetObject", "Resource": "arn:aws:s3:::my-bucket/*",
+   "Condition": {"IpAddress": {"aws:SourceIp": "192.0.2.0/24"}}},
+  {"Effect": "Deny", "Principal": "*",
+   "Action": "s3:*", "Resource": ["arn:aws:s3:::my-bucket", "arn:aws:s3:::my-bucket/*"],
+   "Condition": {"Bool": {"aws:SecureTransport": "false"}}}]}
+```
+
+| Key | Operators |
+|-----|-----------|
+| `aws:SourceIp` | `IpAddress`, `NotIpAddress` |
+| `aws:SecureTransport` | `Bool` |
+| `aws:CurrentTime` | `DateEquals`, `DateNotEquals`, `DateLessThan`, `DateLessThanEquals`, `DateGreaterThan`, `DateGreaterThanEquals` |
+| `aws:username` (the `userId`), `aws:UserAgent`, `aws:Referer`, `s3:prefix`, `s3:delimiter` | `StringEquals`, `StringLike`, `StringEqualsIgnoreCase` and their `Not` forms |
+
+`Null` works for all keys, and so does `IfExists` after the other operators. As
+in S3, all conditions of a statement have to be met, and one of several values
+is enough. If a request says nothing about a key, only the `Not` forms are met.
+
+- Behind a reverse proxy, the address and the connection are those of the proxy,
+  unless `TRUSTED_PROXIES` names it, see [configuration.md](configuration.md).
+- `aws:UserAgent` and `aws:Referer` are whatever the client claims. They protect
+  nothing.
+- `s3:prefix` and `s3:delimiter` only exist for `s3:ListBucket`. Listing versions
+  and uploads does not support a delimiter and counts as a request without one.
+- A `Deny` applies to the owner as well. The policy itself always remains
+  accessible to them.
+
 ## Policies that are not fully supported are refused
 
-`PutBucketPolicy` answers `MalformedPolicy` for `Condition`, `NotPrincipal`,
-`NotAction` and `NotResource`. Ignoring them would allow more than the policy
-says. Earlier versions did drop a `Condition` silently: check old policies with
-`GetBucketPolicy`, and set them again.
+`PutBucketPolicy` answers `MalformedPolicy` for other conditions, for variables
+such as `${aws:username}`, and for `NotPrincipal`, `NotAction` and `NotResource`.
+Ignoring them would allow more than the policy says. Versions before December
+2026 did drop a `Condition` silently: check old policies with `GetBucketPolicy`,
+and set them again.

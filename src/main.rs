@@ -112,6 +112,11 @@ async fn main() -> anyhow::Result<()> {
         }
     });
 
+    let entrance = Arc::new(maxios3::auth::context::Entrance {
+        tls: config.tls_cert.is_some() && config.tls_key.is_some(),
+        trusted_proxies: config.trusted_proxies.clone(),
+    });
+
     // Define our S3 routes
     let app = Router::new()
         .route("/minio/health/live", get(|| async { StatusCode::OK }))
@@ -157,6 +162,7 @@ async fn main() -> anyhow::Result<()> {
             handlers::object::delete_object(method, axum::extract::OriginalUri(uri), path, query, state, headers).await
         }))
         .layer(axum::middleware::from_fn_with_state(state.clone(), handlers::cors::apply))
+        .layer(axum::middleware::from_fn_with_state(entrance, maxios3::auth::context::provide))
         .layer(tower_http::trace::TraceLayer::new_for_http())
         .with_state(state);
 
@@ -168,12 +174,12 @@ async fn main() -> anyhow::Result<()> {
         let tls_config =
             axum_server::tls_rustls::RustlsConfig::from_pem_file(cert_path, key_path).await?;
         axum_server::bind_rustls(addr, tls_config)
-            .serve(app.into_make_service())
+            .serve(app.into_make_service_with_connect_info::<std::net::SocketAddr>())
             .await?;
     } else {
         tracing::info!("Server running on http://{}", addr);
         axum_server::bind(addr)
-            .serve(app.into_make_service())
+            .serve(app.into_make_service_with_connect_info::<std::net::SocketAddr>())
             .await?;
     }
 

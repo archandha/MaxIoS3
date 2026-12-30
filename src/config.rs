@@ -2,6 +2,7 @@
 //! This file defines the `Config` struct and its methods for loading settings from environment variables.
 //! It supports loading from a `.env` file and provides sensible defaults for all configuration options.
 
+use crate::auth::context::Network;
 use crate::MasterKey;
 use anyhow::Context;
 use std::env;
@@ -40,6 +41,8 @@ pub struct Config {
     pub master_key: Option<MasterKey>,
     /// The master key used so far, while it is being replaced.
     pub master_key_previous: Option<MasterKey>,
+    /// Reverse proxies whose word about the client is believed.
+    pub trusted_proxies: Vec<Network>,
 }
 
 /// Goes to the log at startup, so it must not show any secret.
@@ -55,6 +58,7 @@ impl fmt::Debug for Config {
             .field("tls_key", &self.tls_key)
             .field("admin", &self.admin.as_ref().map(|a| &a.access_key))
             .field("master_key", &self.master_key.as_ref().map(|_| "***"))
+            .field("trusted_proxies", &self.trusted_proxies)
             .finish()
     }
 }
@@ -79,6 +83,15 @@ fn master_key(name: &str) -> anyhow::Result<Option<MasterKey>> {
         }
         _ => Ok(None),
     }
+}
+
+/// Reads a list such as `10.0.0.1, 192.168.0.0/16`.
+fn networks(list: &str) -> anyhow::Result<Vec<Network>> {
+    list.split(',')
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(|text| text.parse().map_err(anyhow::Error::msg))
+        .collect()
 }
 
 /// Reads the administrator's account. Half of it is a mistake that must not
@@ -121,6 +134,8 @@ impl Config {
             )?,
             master_key: master_key("MASTER_KEY")?,
             master_key_previous: master_key("MASTER_KEY_PREVIOUS")?,
+            trusted_proxies: networks(&env::var("TRUSTED_PROXIES").unwrap_or_default())
+                .context("TRUSTED_PROXIES")?,
         })
     }
 }
@@ -142,6 +157,7 @@ mod tests {
             admin: admin_from(Some("root".into()), Some("topsecret".into())).unwrap(),
             master_key: Some(MasterKey::from_hex(&"5e".repeat(32)).unwrap()),
             master_key_previous: None,
+            trusted_proxies: Vec::new(),
         };
         let logged = format!("{config:?}");
         assert!(
@@ -156,6 +172,13 @@ mod tests {
             without_password("sqlite:./metadata.db"),
             "sqlite:./metadata.db"
         );
+    }
+
+    #[test]
+    fn trusted_proxies_are_a_list_of_networks() {
+        assert!(networks("").unwrap().is_empty());
+        assert_eq!(networks("10.0.0.1, ::1,192.168.0.0/16,").unwrap().len(), 3);
+        assert!(networks("10.0.0.1 ::1").is_err() && networks("proxy.example").is_err());
     }
 
     #[test]

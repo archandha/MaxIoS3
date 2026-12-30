@@ -3,7 +3,9 @@
 //! It supports matching principals, actions, and resources with wildcard support.
 //! The `PolicyEvaluator` determines if a request should be allowed or denied based on the defined policies.
 
-use crate::metadata::bucket::BucketPolicy;
+use super::condition::check_variables;
+use super::context::RequestContext;
+use crate::metadata::bucket::{BucketPolicy, PolicyStatement};
 use serde_json::Value;
 
 pub struct PolicyEvaluator;
@@ -35,11 +37,22 @@ impl PolicyEvaluator {
             if !texts(&statement.action) || !texts(&statement.resource) {
                 return Err("Action and Resource must be a text or a list of texts".into());
             }
+            match &statement.resource {
+                Value::Array(list) => list
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .try_for_each(check_variables),
+                single => single.as_str().map_or(Ok(()), check_variables),
+            }?;
+            if let Some(condition) = &statement.condition {
+                condition.validate()?;
+            }
         }
         Ok(())
     }
 
-    /// Whether the policy allows anything to everybody.
+    /// Whether the policy allows anything to everybody. Conditions do not count:
+    /// one such as `aws:Referer` keeps nobody out.
     pub fn is_public(policy: &BucketPolicy) -> bool {
         policy
             .statements
@@ -52,6 +65,7 @@ impl PolicyEvaluator {
         principal_arn: &str,
         action: &str,
         resource_arn: &str,
+        request: &RequestContext,
     ) -> PolicyResult {
         let mut result = PolicyResult::Default;
 
@@ -59,6 +73,7 @@ impl PolicyEvaluator {
             if Self::matches_principal(&statement.principal, principal_arn)
                 && Self::matches_action(&statement.action, action)
                 && Self::matches_resource(&statement.resource, resource_arn)
+                && Self::conditions_hold(statement, request, principal_arn, action)
             {
                 if statement.effect == "Deny" {
                     return PolicyResult::Deny;
@@ -69,6 +84,24 @@ impl PolicyEvaluator {
         }
 
         result
+    }
+
+    fn conditions_hold(
+        statement: &PolicyStatement,
+        request: &RequestContext,
+        principal: &str,
+        action: &str,
+    ) -> bool {
+        let Some(condition) = &statement.condition else {
+            return true;
+        };
+        condition
+            .hold(request, principal, action)
+            .unwrap_or_else(|error| {
+                tracing::error!(error, "A bucket policy has an invalid condition");
+                // In doubt against access.
+                statement.effect == "Deny"
+            })
     }
 
     fn matches_principal(principal: &Value, principal_arn: &str) -> bool {
@@ -125,7 +158,7 @@ impl PolicyEvaluator {
     }
 
     /// `*` stands for any text and `?` for one character, anywhere.
-    fn wildcard_match(pattern: &str, text: &str) -> bool {
+    pub(super) fn wildcard_match(pattern: &str, text: &str) -> bool {
         let (pattern, text): (Vec<char>, Vec<char>) =
             (pattern.chars().collect(), text.chars().collect());
         let (mut p, mut t) = (0, 0);

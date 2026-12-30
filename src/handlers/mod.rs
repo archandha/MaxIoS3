@@ -934,7 +934,11 @@ async fn ask_policy(
         None => format!("arn:aws:s3:::{bucket}"),
     };
     Ok(PolicyEvaluator::evaluate(
-        &policy, principal, action, &resource,
+        &policy,
+        principal,
+        action,
+        &resource,
+        &crate::auth::context::RequestContext::current()?,
     ))
 }
 

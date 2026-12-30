@@ -18,6 +18,7 @@ the working directory is loaded automatically on startup.
 | `ADMIN_SECRET_KEY` | Secret key of the administrator | *(unset — generated)* |
 | `MASTER_KEY` | Encrypts the secret keys in the database (see [Master key](#master-key)) | *(unset — plain text)* |
 | `MASTER_KEY_PREVIOUS` | The former master key, while changing it | *(unset)* |
+| `TRUSTED_PROXIES` | Addresses of reverse proxies (see [Reverse proxy](#reverse-proxy)) | *(unset — none)* |
 
 ### SQLite (default)
 
@@ -47,6 +48,29 @@ TLS_CERT=/etc/ssl/certs/server.pem \
 TLS_KEY=/etc/ssl/private/server.key \
 ./target/debug/maxios3
 ```
+
+### Reverse proxy
+
+Bucket policies can ask for the address of the client and for HTTPS. Behind a
+proxy, the server learns both from the headers `X-Forwarded-For` and
+`X-Forwarded-Proto`. Because every client can send these, only those from the
+addresses in `TRUSTED_PROXIES` count:
+
+```bash
+TRUSTED_PROXIES=10.0.0.5,192.168.7.0/24 ./target/debug/maxios3
+```
+
+The proxy has to append the address of its client to `X-Forwarded-For` and to
+replace `X-Forwarded-Proto`. For nginx:
+
+```nginx
+proxy_set_header Host $http_host;
+proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+proxy_set_header X-Forwarded-Proto $scheme;
+```
+
+Do not list networks with ordinary clients: whoever is in there can claim any
+address.
 
 ## Database
 
