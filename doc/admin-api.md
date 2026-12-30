@@ -66,17 +66,20 @@ its creation date stay as they are.
 
 | Parameter   | Required | Description                      |
 | ----------- | -------- | -------------------------------- |
-| `accessKey` | yes      | The AWS-style access key for the new user |
+| `accessKey` | yes      | The access key for the new user: up to 128 letters, digits and `+ = . @ _ -` |
 
 **Request body:**
 
 ```json
 {
   "secretKey": "the-secret-key",
-  "userId": "human-readable-name",
+  "userId": "alice",
   "readOnly": false
 }
 ```
+
+The `secretKey` needs at least 8 characters. For the `userId`, the same
+characters are allowed as for the `accessKey`.
 
 `readOnly` is optional. A read-only key can do everything its user may do with
 `GET` and `HEAD` requests, and use S3 Select, but change nothing. This includes
@@ -100,7 +103,9 @@ refused.
 | ------ | ----------------- | ---------------------------------- |
 | 400    | `InvalidArgument` | Missing `accessKey` parameter      |
 | 400    | `InvalidArgument` | Malformed or missing JSON body     |
+| 400    | `InvalidArgument` | Invalid name, or the secret is too short |
 | 403    | `AccessDenied`    | Caller is not an admin             |
+| 409    | `InvalidRequest`  | No administrator would be left, see [Security notes](#security-notes) |
 
 ---
 
@@ -110,7 +115,10 @@ refused.
 DELETE /minio/v1/admin/removeuser?accessKey=<access-key>
 ```
 
-Permanently deletes the user account. Deleting a non-existent key is a no-op.
+Permanently deletes the access key. What the user owns stays: if this was the
+last key with its `userId`, the buckets fall to the administrators, who can
+[hand them over](#change-the-owner-of-a-bucket). A new user with the same
+`userId` would get them back.
 
 **Query parameters:**
 
@@ -119,6 +127,15 @@ Permanently deletes the user account. Deleting a non-existent key is a no-op.
 | `accessKey` | yes      | Access key of the user to remove |
 
 **Response `204 No Content`** (empty body on success)
+
+**Error responses:**
+
+| Status | Code              | Cause                              |
+| ------ | ----------------- | ---------------------------------- |
+| 400    | `InvalidArgument` | Missing `accessKey` parameter      |
+| 403    | `AccessDenied`    | Caller is not an admin             |
+| 404    | `NoSuchUser`      | There is no such access key        |
+| 409    | `InvalidRequest`  | No administrator would be left     |
 
 ---
 
@@ -148,6 +165,66 @@ AccessDenied`.
 | 400    | `InvalidArgument` | Missing `accessKey` or `status` parameter  |
 | 400    | `InvalidArgument` | `status` is not `enabled` or `disabled`    |
 | 403    | `AccessDenied`    | Caller is not an admin                     |
+| 404    | `NoSuchUser`      | There is no such access key                |
+| 409    | `InvalidRequest`  | No administrator would be left             |
+
+---
+
+### List all buckets
+
+```
+GET /minio/v1/admin/listbuckets
+```
+
+Returns all buckets with their owners, while the S3 operation `ListBuckets` only
+returns those of the caller.
+
+**Response `200 OK`:**
+
+```json
+{
+  "photos": {
+    "owner": "alice",
+    "orphaned": false,
+    "createdAt": "2026-04-09T10:00:00Z"
+  }
+}
+```
+
+`orphaned` buckets belong to the administrators, because their owner has no
+access key left or was never recorded (`"owner": null`).
+
+---
+
+### Change the owner of a bucket
+
+```
+PUT /minio/v1/admin/setbucketowner?bucket=<bucket>&userId=<user-id>
+```
+
+Hands a bucket and everything in it over to another user. The former owner loses
+access at once, unless the bucket policy allows it.
+
+The policy stays as it is, and what it allowed to others is still allowed. A
+`Deny` for the new owner applies as well, but they can always change the policy.
+
+**Query parameters:**
+
+| Parameter | Required | Description                                     |
+| --------- | -------- | ----------------------------------------------- |
+| `bucket`  | yes      | The name of the bucket                          |
+| `userId`  | yes      | The new owner, who needs at least one access key |
+
+**Response `200 OK`** (empty body on success)
+
+**Error responses:**
+
+| Status | Code              | Cause                                      |
+| ------ | ----------------- | ------------------------------------------ |
+| 400    | `InvalidArgument` | Missing `bucket` or `userId` parameter     |
+| 403    | `AccessDenied`    | Caller is not an admin                     |
+| 404    | `NoSuchUser`      | No access key has this `userId`            |
+| 404    | `NoSuchBucket`    | There is no such bucket                    |
 
 ---
 
@@ -167,7 +244,7 @@ BASE=http://localhost:3000
 awscurl --service s3 -X PUT \
   "$BASE/minio/v1/admin/adduser?accessKey=alice" \
   -H "Content-Type: application/json" \
-  -d '{"secretKey":"s3cr3t","userId":"alice"}'
+  -d '{"secretKey":"s3cr3t-of-alice","userId":"alice"}'
 
 # List all users
 awscurl --service s3 "$BASE/minio/v1/admin/listusers"
@@ -205,6 +282,10 @@ they work with any HTTP client that supports AWS request signing:
   principal, for example `arn:aws:iam:::user/alice`. Access keys with the same
   `userId` are the same user, which allows changing keys. Give different people
   different ids.
+- A change that would leave no enabled administrator with a normal key is
+  refused. To replace the last one, add another first.
+- Every change is logged with the access key of the administrator who made it, at
+  the level `info`.
 - Secret keys are never returned by the API. In the database they are encrypted
   if a [master key](configuration.md#master-key) is configured, and in plain
   text otherwise.

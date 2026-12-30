@@ -22,12 +22,25 @@ pub struct ListBucketsResponse {
     pub buckets: BucketsList,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Clone)]
 #[serde(rename_all = "PascalCase")]
 pub struct Owner {
     #[serde(rename = "ID")]
     pub id: String,
     pub display_name: String,
+}
+
+impl Owner {
+    /// The owner of a bucket, and of everything in it.
+    async fn of(state: &AppState, bucket: &str) -> Result<Self, S3Error> {
+        let owner = state.bucket_meta.get_bucket_owner(bucket).await?;
+        // Without a recorded one, it belongs to the administrators.
+        let id = owner.unwrap_or_else(|| "admin".to_string());
+        Ok(Self {
+            display_name: id.clone(),
+            id,
+        })
+    }
 }
 
 #[derive(Serialize)]
@@ -828,6 +841,17 @@ pub async fn list_objects(
             .into_response());
     }
 
+    // V2 names the owner only on request. Nobody needs to know the users of this
+    // server without being one.
+    let wants_owner = !is_v2
+        || all_query
+            .iter()
+            .any(|(k, v)| k == "fetch-owner" && v == "true");
+    let owner = if wants_owner && !super::is_anonymous(&all_query, &headers) {
+        Some(Owner::of(&state, &bucket).await?)
+    } else {
+        None
+    };
     let contents: Vec<ObjectEntry> = objects
         .into_iter()
         .map(|o| ObjectEntry {
@@ -836,24 +860,7 @@ pub async fn list_objects(
             etag: format!("\"{}\"", o.checksum),
             size: o.size,
             storage_class: storage_class_of(o.storage_class.as_deref()).to_string(),
-            owner: if is_v2 {
-                if all_query
-                    .iter()
-                    .any(|(k, v)| k == "fetch-owner" && v == "true")
-                {
-                    Some(Owner {
-                        id: "admin".to_string(),
-                        display_name: "admin".to_string(),
-                    })
-                } else {
-                    None
-                }
-            } else {
-                Some(Owner {
-                    id: "admin".to_string(),
-                    display_name: "admin".to_string(),
-                })
-            },
+            owner: owner.clone(),
         })
         .collect();
 
@@ -1490,11 +1497,13 @@ async fn list_multipart_uploads(
          <IsTruncated>false</IsTruncated>",
         bucket
     );
+    // Who started an upload is not recorded.
+    let owner = super::xml_escape(&Owner::of(&state, &bucket).await?.id);
     for u in &uploads {
         xml.push_str(&format!(
             "<Upload><Key>{}</Key><UploadId>{}</UploadId>\
-             <Initiator><ID>admin</ID><DisplayName>admin</DisplayName></Initiator>\
-             <Owner><ID>admin</ID><DisplayName>admin</DisplayName></Owner>\
+             <Initiator><ID>{owner}</ID><DisplayName>{owner}</DisplayName></Initiator>\
+             <Owner><ID>{owner}</ID><DisplayName>{owner}</DisplayName></Owner>\
              <StorageClass>{}</StorageClass>\
              <Initiated>{}</Initiated></Upload>",
             super::xml_escape(&u.key),

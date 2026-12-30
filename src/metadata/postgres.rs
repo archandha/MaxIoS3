@@ -226,6 +226,15 @@ impl BucketMetadataEngine for PostgresMetadata {
             .map_err(Into::into)
     }
 
+    async fn set_bucket_owner(&self, bucket: &str, owner: &str) -> Result<bool> {
+        let done = sqlx::query("UPDATE buckets SET owner_id = $1 WHERE name = $2")
+            .bind(owner)
+            .bind(bucket)
+            .execute(&self.pool)
+            .await?;
+        Ok(done.rows_affected() > 0)
+    }
+
     async fn get_bucket_owner(&self, bucket: &str) -> Result<Option<String>> {
         let row = sqlx::query("SELECT owner_id FROM buckets WHERE name = $1")
             .bind(bucket)
@@ -664,20 +673,20 @@ impl UserMetadataEngine for PostgresMetadata {
             .collect())
     }
 
-    async fn delete_user(&self, access_key: &str) -> Result<()> {
-        sqlx::query("DELETE FROM users WHERE access_key = $1")
+    async fn delete_user(&self, access_key: &str) -> Result<bool> {
+        let done = sqlx::query("DELETE FROM users WHERE access_key = $1")
             .bind(access_key)
             .execute(&self.pool)
             .await?;
-        Ok(())
+        Ok(done.rows_affected() > 0)
     }
 
-    async fn set_user_active(&self, access_key: &str, is_active: bool) -> Result<()> {
-        sqlx::query("UPDATE users SET is_active = $1 WHERE access_key = $2")
+    async fn set_user_active(&self, access_key: &str, is_active: bool) -> Result<bool> {
+        let done = sqlx::query("UPDATE users SET is_active = $1 WHERE access_key = $2")
             .bind(is_active)
             .bind(access_key)
             .execute(&self.pool)
             .await?;
-        Ok(())
+        Ok(done.rows_affected() > 0)
     }
 }

@@ -68,6 +68,8 @@ pub trait BucketMetadataEngine: Send + Sync {
 
     /// The id of the user who created the bucket, if it was recorded.
     async fn get_bucket_owner(&self, bucket: &str) -> Result<Option<String>>;
+    /// Hands a bucket over to another user. Returns whether it exists.
+    async fn set_bucket_owner(&self, bucket: &str, owner: &str) -> Result<bool>;
     async fn delete_bucket(&self, name: &str) -> Result<()>;
     async fn list_buckets(&self) -> Result<Vec<S3BucketMetadata>>;
     async fn bucket_exists(&self, name: &str) -> Result<bool>;

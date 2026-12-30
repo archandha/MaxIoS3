@@ -230,6 +230,15 @@ impl BucketMetadataEngine for SqliteMetadata {
         Ok(rows)
     }
 
+    async fn set_bucket_owner(&self, bucket: &str, owner: &str) -> Result<bool> {
+        let done = sqlx::query("UPDATE buckets SET owner_id = ? WHERE name = ?")
+            .bind(owner)
+            .bind(bucket)
+            .execute(&self.pool)
+            .await?;
+        Ok(done.rows_affected() > 0)
+    }
+
     async fn get_bucket_owner(&self, bucket: &str) -> Result<Option<String>> {
         let row = sqlx::query("SELECT owner_id FROM buckets WHERE name = ?")
             .bind(bucket)
@@ -593,21 +602,21 @@ impl UserMetadataEngine for SqliteMetadata {
         Ok(rows)
     }
 
-    async fn delete_user(&self, access_key: &str) -> Result<()> {
-        sqlx::query("DELETE FROM users WHERE access_key = ?")
+    async fn delete_user(&self, access_key: &str) -> Result<bool> {
+        let done = sqlx::query("DELETE FROM users WHERE access_key = ?")
             .bind(access_key)
             .execute(&self.pool)
             .await?;
-        Ok(())
+        Ok(done.rows_affected() > 0)
     }
 
-    async fn set_user_active(&self, access_key: &str, is_active: bool) -> Result<()> {
-        sqlx::query("UPDATE users SET is_active = ? WHERE access_key = ?")
+    async fn set_user_active(&self, access_key: &str, is_active: bool) -> Result<bool> {
+        let done = sqlx::query("UPDATE users SET is_active = ? WHERE access_key = ?")
             .bind(is_active)
             .bind(access_key)
             .execute(&self.pool)
             .await?;
-        Ok(())
+        Ok(done.rows_affected() > 0)
     }
 }
 
@@ -672,6 +681,18 @@ mod tests {
             db.get_bucket_owner("photos").await.unwrap().as_deref(),
             Some("AKIAALICE")
         );
+    }
+
+    #[tokio::test]
+    async fn a_bucket_can_be_handed_over() {
+        let db = in_memory_db().await;
+        db.create_bucket("photos", "alice").await.unwrap();
+        db.create_bucket("other", "alice").await.unwrap();
+        assert!(db.set_bucket_owner("photos", "bob").await.unwrap());
+        assert!(!db.set_bucket_owner("missing", "bob").await.unwrap());
+        let owner = |bucket| db.get_bucket_owner(bucket);
+        assert_eq!(owner("photos").await.unwrap().as_deref(), Some("bob"));
+        assert_eq!(owner("other").await.unwrap().as_deref(), Some("alice"));
     }
 
     #[tokio::test]
@@ -771,7 +792,8 @@ mod tests {
     async fn test_delete_nonexistent_user_is_noop() {
         let db = in_memory_db().await;
         // Should not error on missing key
-        assert!(db.delete_user("DOESNOTEXIST").await.is_ok());
+        assert!(!db.delete_user("DOESNOTEXIST").await.unwrap());
+        assert!(!db.set_user_active("DOESNOTEXIST", false).await.unwrap());
     }
 
     #[tokio::test]

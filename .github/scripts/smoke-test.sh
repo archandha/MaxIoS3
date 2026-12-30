@@ -726,6 +726,50 @@ s3 s3 rm --quiet "s3://$BUCKET/ro.csv"
 want_status "removing the key" 204 "$(admin DELETE removeuser)"
 ok "S3 Select needs the right to read, not to write"
 
+step "Changing the owner of a bucket"
+manage() { # method, endpoint?query, curl arguments
+	curl -s -o "$WORK/admin.txt" -w '%{http_code}' --aws-sigv4 "aws:amz:${AWS_DEFAULT_REGION:-us-east-1}:s3" \
+		--user "$AWS_ACCESS_KEY_ID:$AWS_SECRET_ACCESS_KEY" -H "x-amz-content-sha256: UNSIGNED-PAYLOAD" \
+		-X "$1" "${@:3}" "$ENDPOINT/minio/v1/admin/$2"
+}
+owner_of() {
+	manage GET listbuckets >/dev/null
+	python3 -c 'import json, sys; b = json.load(open(sys.argv[1]))[sys.argv[2]]; print(b["owner"], b["orphaned"])' "$WORK/admin.txt" "$MOVED"
+}
+MOVED="smoke-moved-$$"
+s3 s3 mb "s3://$MOVED" >/dev/null
+printf 'moved' | s3 s3 cp - "s3://$MOVED/a.txt"
+want_status "handing over to nobody" 404 "$(manage PUT "setbucketowner?bucket=$MOVED&userId=other")"
+want_status "adding a user" 200 "$(admin PUT adduser -d '{"secretKey":"smoke-other-secret","userId":"other"}')"
+want_status "handing over a missing bucket" 404 "$(manage PUT "setbucketowner?bucket=$MOVED-missing&userId=other")"
+want_status "handing over" 200 "$(manage PUT "setbucketowner?bucket=$MOVED&userId=other")"
+[ "$(owner_of)" = "other False" ] || fail "wrong owner: $(owner_of)"
+[ "$(own s3 cp "s3://$MOVED/a.txt" -)" = moved ] || fail "the new owner has no access"
+[ "$(own s3api list-objects --bucket "$MOVED" --query 'Contents[0].Owner.ID' --output text)" = other ] || fail "the listing names another owner"
+own s3 ls | grep -q "$MOVED" || fail "the new owner does not see the bucket"
+refused s3 s3api get-object --bucket "$MOVED" --key a.txt "$WORK/moved.txt"
+if s3 s3 ls | grep -q "$MOVED"; then fail "the former owner still sees the bucket"; fi
+want_status "taking the bucket as a normal user" 403 "$(AWS_ACCESS_KEY_ID=$OTHER AWS_SECRET_ACCESS_KEY=smoke-other-secret \
+	manage PUT "setbucketowner?bucket=$BUCKET&userId=other")"
+want_status "removing the user" 204 "$(admin DELETE removeuser)"
+[ "$(owner_of)" = "other True" ] || fail "the bucket is not reported as orphaned: $(owner_of)"
+want_status "taking it back" 200 "$(manage PUT "setbucketowner?bucket=$MOVED&userId=$OWNER_ID")"
+s3 s3 rb --force "s3://$MOVED" >/dev/null
+ok "an administrator can hand a bucket over, and the former owner loses it"
+
+step "Mistakes in the user management"
+want_status "removing a missing key" 404 "$(admin DELETE removeuser)"
+want_status "disabling a missing key" 404 "$(manage PUT "setuserinfo?accessKey=$OTHER&status=disabled")"
+want_status "a short secret" 400 "$(admin PUT adduser -d '{"secretKey":"short","userId":"other"}')"
+want_status "an empty user id" 400 "$(admin PUT adduser -d '{"secretKey":"smoke-other-secret","userId":""}')"
+# This is the only administrator.
+want_status "removing the last administrator" 409 "$(manage DELETE "removeuser?accessKey=$AWS_ACCESS_KEY_ID")"
+want_status "disabling the last administrator" 409 "$(manage PUT "setuserinfo?accessKey=$AWS_ACCESS_KEY_ID&status=disabled")"
+want_status "restricting the last administrator" 409 "$(manage PUT "adduser?accessKey=$AWS_ACCESS_KEY_ID" \
+	-d "{\"secretKey\":\"$AWS_SECRET_ACCESS_KEY\",\"userId\":\"admin\",\"readOnly\":true}")"
+want_status "the administrator still works" 200 "$(manage GET listusers)"
+ok "they are reported, and nobody can lock everybody out"
+
 step "S3 Select"
 printf 'id,name,n\n1,John,3\n2,"Doe, Jane",10\n3,,5.5\n' > "$WORK/select.csv"
 s3 s3 cp --quiet "$WORK/select.csv" "s3://$BUCKET/select.csv"

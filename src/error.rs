@@ -17,6 +17,7 @@ use uuid::Uuid;
 pub enum S3ErrorCode {
     NoSuchKey,
     NoSuchBucket,
+    NoSuchUser,
     NoSuchUpload,
     InvalidBucketName,
     InvalidKey,

@@ -7,9 +7,11 @@
 //   PUT    /minio/v1/admin/adduser?accessKey=X               — create / replace a user
 //   DELETE /minio/v1/admin/removeuser?accessKey=X            — delete a user
 //   PUT    /minio/v1/admin/setuserinfo?accessKey=X&status=.. — enable or disable a user
+//   GET    /minio/v1/admin/listbuckets                       — all buckets and their owners
+//   PUT    /minio/v1/admin/setbucketowner?bucket=B&userId=U  — hand a bucket over
 
 use super::validate_auth;
-use crate::{AppState, S3Error, S3ErrorCode};
+use crate::{AppState, S3Error, S3ErrorCode, S3User};
 use axum::{
     extract::{Query, State},
     http::StatusCode,
@@ -17,7 +19,7 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 // ── Response type ─────────────────────────────────────────────────────────────
@@ -57,37 +59,109 @@ struct AddUserRequest {
 
 // ── Admin auth guard ──────────────────────────────────────────────────────────
 
+/// The administrator who sent a request.
+struct Admin {
+    access_key: String,
+    /// The hash of the body that was signed.
+    signed_hash: String,
+}
+
 /// Validates that the request is signed by a user with user_id == "admin".
-/// Returns the hash of the body that was signed.
 async fn require_admin(
     state: &AppState,
     method: &str,
     uri: &str,
     query: &[(String, String)],
     headers: &axum::http::HeaderMap,
-) -> Result<String, S3Error> {
+) -> Result<Admin, S3Error> {
     let (params, signed_hash) =
         validate_auth(state, method, uri, query, headers, "UNSIGNED-PAYLOAD").await?;
+    let denied =
+        |message: &str| S3Error::new(S3ErrorCode::AccessDenied, message, StatusCode::FORBIDDEN);
     let user = state
         .user_meta
         .get_user(&params.access_key)
-        .await
-        .map_err(S3Error::internal)?
-        .ok_or_else(|| {
-            S3Error::new(
-                S3ErrorCode::AccessDenied,
-                "User not found",
-                StatusCode::FORBIDDEN,
-            )
-        })?;
+        .await?
+        .ok_or_else(|| denied("User not found"))?;
     if user.user_id != "admin" {
-        return Err(S3Error::new(
-            S3ErrorCode::AccessDenied,
-            "Admin access required",
-            StatusCode::FORBIDDEN,
-        ));
+        return Err(denied("Admin access required"));
     }
-    Ok(signed_hash)
+    Ok(Admin {
+        access_key: user.access_key,
+        signed_hash,
+    })
+}
+
+// ── Checks ────────────────────────────────────────────────────────────────────
+
+fn invalid(message: impl Into<String>) -> S3Error {
+    S3Error::new(
+        S3ErrorCode::InvalidArgument,
+        message,
+        StatusCode::BAD_REQUEST,
+    )
+}
+
+fn no_such_user(message: String) -> S3Error {
+    S3Error::new(S3ErrorCode::NoSuchUser, message, StatusCode::NOT_FOUND)
+}
+
+fn parameter(query: &[(String, String)], name: &str) -> Result<String, S3Error> {
+    query
+        .iter()
+        .find(|(known, _)| known == name)
+        .map(|(_, value)| value.clone())
+        .ok_or_else(|| invalid(format!("Missing {name} query parameter")))
+}
+
+/// Access keys are a part of the signature header, and user ids one of the
+/// principals in policies. Neither has a place for `/`, `,` or `:`.
+fn check_name(what: &str, name: &str) -> Result<(), S3Error> {
+    let valid = |c: char| c.is_ascii_alphanumeric() || "+=.@_-".contains(c);
+    if name.is_empty() || name.len() > 128 || !name.chars().all(valid) {
+        return Err(invalid(format!(
+            "Invalid {what}: use 1 to 128 letters, digits and the characters + = . @ _ -"
+        )));
+    }
+    Ok(())
+}
+
+/// Whoever sees a signed request can try out secrets at leisure.
+fn check_secret(secret: &str) -> Result<(), S3Error> {
+    if secret.chars().count() < 8 {
+        return Err(invalid("The secretKey needs at least 8 characters"));
+    }
+    Ok(())
+}
+
+/// One change at a time, so that two of them cannot remove the last two
+/// administrators.
+static CHANGES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Refuses a change that would leave nobody to undo it. `after` is what becomes
+/// of the access key, or nothing if it is removed.
+async fn keep_an_admin(
+    state: &AppState,
+    access_key: &str,
+    after: Option<&S3User>,
+) -> Result<(), S3Error> {
+    let users = state.user_meta.list_users().await?;
+    if has_admin(&users, access_key, after) {
+        return Ok(());
+    }
+    Err(S3Error::new(
+        S3ErrorCode::InvalidRequest,
+        "This would leave no enabled administrator who may make changes",
+        StatusCode::CONFLICT,
+    ))
+}
+
+fn has_admin(users: &[S3User], access_key: &str, after: Option<&S3User>) -> bool {
+    users
+        .iter()
+        .filter(|user| user.access_key != access_key)
+        .chain(after)
+        .any(|user| user.user_id == "admin" && user.is_active && !user.read_only)
 }
 
 // ── Handlers ──────────────────────────────────────────────────────────────────
@@ -134,43 +208,46 @@ pub async fn add_user(
     headers: axum::http::HeaderMap,
     body: axum::body::Body,
 ) -> Result<impl IntoResponse, S3Error> {
-    let signed_hash =
-        require_admin(&state, method.as_str(), uri.path(), &all_query, &headers).await?;
+    let admin = require_admin(&state, method.as_str(), uri.path(), &all_query, &headers).await?;
+    let access_key = parameter(&all_query, "accessKey")?;
 
-    let access_key = all_query
-        .iter()
-        .find(|(k, _)| k == "accessKey")
-        .map(|(_, v)| v.clone())
-        .ok_or_else(|| {
-            S3Error::new(
-                S3ErrorCode::InvalidArgument,
-                "Missing accessKey query parameter",
-                StatusCode::BAD_REQUEST,
-            )
-        })?;
+    let body_bytes = super::read_signed_body(body, 1024 * 1024, &admin.signed_hash).await?;
+    let req: AddUserRequest = serde_json::from_slice(&body_bytes)
+        .map_err(|e| invalid(format!("Invalid JSON body: {e}")))?;
+    check_name("accessKey", &access_key)?;
+    check_name("userId", &req.user_id)?;
+    check_secret(&req.secret_key)?;
 
-    let body_bytes = super::read_signed_body(body, 1024 * 1024, &signed_hash).await?;
-    let req: AddUserRequest = serde_json::from_slice(&body_bytes).map_err(|e| {
-        S3Error::new(
-            S3ErrorCode::InvalidArgument,
-            format!("Invalid JSON body: {}", e),
-            StatusCode::BAD_REQUEST,
-        )
-    })?;
-
-    let read_only = match req.read_only {
-        Some(read_only) => read_only,
-        None => state
-            .user_meta
-            .get_user(&access_key)
-            .await?
-            .is_some_and(|user| user.read_only),
+    let _guard = CHANGES.lock().await;
+    let existing = state.user_meta.get_user(&access_key).await?;
+    let user = S3User {
+        read_only: req
+            .read_only
+            .unwrap_or(existing.as_ref().is_some_and(|user| user.read_only)),
+        is_active: existing.as_ref().is_none_or(|user| user.is_active),
+        access_key,
+        secret_key: req.secret_key,
+        user_id: req.user_id,
+        created_at: Utc::now(),
     };
+    keep_an_admin(&state, &user.access_key, Some(&user)).await?;
     state
         .user_meta
-        .create_user(&access_key, &req.secret_key, &req.user_id, read_only)
-        .await
-        .map_err(S3Error::internal)?;
+        .create_user(
+            &user.access_key,
+            &user.secret_key,
+            &user.user_id,
+            user.read_only,
+        )
+        .await?;
+    tracing::info!(
+        by = %admin.access_key,
+        access_key = %user.access_key,
+        user_id = %user.user_id,
+        read_only = user.read_only,
+        replaced = existing.is_some(),
+        "Access key set"
+    );
 
     Ok(StatusCode::OK)
 }
@@ -183,25 +260,16 @@ pub async fn remove_user(
     State(state): State<Arc<AppState>>,
     headers: axum::http::HeaderMap,
 ) -> Result<impl IntoResponse, S3Error> {
-    require_admin(&state, method.as_str(), uri.path(), &all_query, &headers).await?;
+    let admin = require_admin(&state, method.as_str(), uri.path(), &all_query, &headers).await?;
+    let access_key = parameter(&all_query, "accessKey")?;
 
-    let access_key = all_query
-        .iter()
-        .find(|(k, _)| k == "accessKey")
-        .map(|(_, v)| v.clone())
-        .ok_or_else(|| {
-            S3Error::new(
-                S3ErrorCode::InvalidArgument,
-                "Missing accessKey query parameter",
-                StatusCode::BAD_REQUEST,
-            )
-        })?;
-
-    state
-        .user_meta
-        .delete_user(&access_key)
-        .await
-        .map_err(S3Error::internal)?;
+    let _guard = CHANGES.lock().await;
+    keep_an_admin(&state, &access_key, None).await?;
+    // Somebody who withdraws a key must not take a typing error for a success.
+    if !state.user_meta.delete_user(&access_key).await? {
+        return Err(no_such_user(format!("No access key {access_key}")));
+    }
+    tracing::info!(by = %admin.access_key, access_key = %access_key, "Access key removed");
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -214,52 +282,112 @@ pub async fn set_user_status(
     State(state): State<Arc<AppState>>,
     headers: axum::http::HeaderMap,
 ) -> Result<impl IntoResponse, S3Error> {
-    require_admin(&state, method.as_str(), uri.path(), &all_query, &headers).await?;
-
-    let access_key = all_query
-        .iter()
-        .find(|(k, _)| k == "accessKey")
-        .map(|(_, v)| v.clone())
-        .ok_or_else(|| {
-            S3Error::new(
-                S3ErrorCode::InvalidArgument,
-                "Missing accessKey query parameter",
-                StatusCode::BAD_REQUEST,
-            )
-        })?;
-
-    let status = all_query
-        .iter()
-        .find(|(k, _)| k == "status")
-        .map(|(_, v)| v.clone())
-        .ok_or_else(|| {
-            S3Error::new(
-                S3ErrorCode::InvalidArgument,
-                "Missing status query parameter",
-                StatusCode::BAD_REQUEST,
-            )
-        })?;
-
-    let is_active = match status.as_str() {
+    let admin = require_admin(&state, method.as_str(), uri.path(), &all_query, &headers).await?;
+    let access_key = parameter(&all_query, "accessKey")?;
+    let is_active = match parameter(&all_query, "status")?.as_str() {
         "enabled" => true,
         "disabled" => false,
         other => {
-            return Err(S3Error::new(
-                S3ErrorCode::InvalidArgument,
-                format!(
-                    "Invalid status '{}': must be 'enabled' or 'disabled'",
-                    other
-                ),
-                StatusCode::BAD_REQUEST,
-            ))
+            return Err(invalid(format!(
+                "Invalid status '{other}': must be 'enabled' or 'disabled'"
+            )))
         }
     };
 
-    state
+    let _guard = CHANGES.lock().await;
+    let missing = || no_such_user(format!("No access key {access_key}"));
+    let mut user = state
+        .user_meta
+        .get_user(&access_key)
+        .await?
+        .ok_or_else(missing)?;
+    user.is_active = is_active;
+    keep_an_admin(&state, &access_key, Some(&user)).await?;
+    if !state
         .user_meta
         .set_user_active(&access_key, is_active)
-        .await
-        .map_err(S3Error::internal)?;
+        .await?
+    {
+        return Err(missing());
+    }
+    tracing::info!(by = %admin.access_key, access_key = %access_key, is_active, "Access key changed");
+
+    Ok(StatusCode::OK)
+}
+
+/// What `listbuckets` reports about a bucket.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BucketInfo {
+    owner: Option<String>,
+    /// The owner has no access key any more, so the administrators own it.
+    orphaned: bool,
+    created_at: DateTime<Utc>,
+}
+
+/// GET /minio/v1/admin/listbuckets
+///
+/// `ListBuckets` only returns the buckets of the caller.
+pub async fn list_buckets(
+    method: axum::http::Method,
+    axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
+    Query(all_query): Query<Vec<(String, String)>>,
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+) -> Result<impl IntoResponse, S3Error> {
+    require_admin(&state, method.as_str(), uri.path(), &all_query, &headers).await?;
+
+    let users = state.user_meta.list_users().await?;
+    let known: HashSet<String> = users.into_iter().map(|user| user.user_id).collect();
+    let buckets = state.bucket_meta.list_buckets().await?;
+    let map: BTreeMap<String, BucketInfo> = buckets
+        .into_iter()
+        .map(|bucket| {
+            let info = BucketInfo {
+                orphaned: !bucket.owner.as_ref().is_some_and(|id| known.contains(id)),
+                owner: bucket.owner,
+                created_at: bucket.created_at,
+            };
+            (bucket.name, info)
+        })
+        .collect();
+
+    Ok(axum::Json(map))
+}
+
+/// PUT /minio/v1/admin/setbucketowner?bucket=B&userId=U
+pub async fn set_bucket_owner(
+    method: axum::http::Method,
+    axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
+    Query(all_query): Query<Vec<(String, String)>>,
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+) -> Result<impl IntoResponse, S3Error> {
+    let admin = require_admin(&state, method.as_str(), uri.path(), &all_query, &headers).await?;
+    let bucket = parameter(&all_query, "bucket")?;
+    let user_id = parameter(&all_query, "userId")?;
+
+    // Not while the last key of the new owner is being removed.
+    let _guard = CHANGES.lock().await;
+    let users = state.user_meta.list_users().await?;
+    if !users.iter().any(|user| user.user_id == user_id) {
+        return Err(no_such_user(format!(
+            "No access key has the userId {user_id}"
+        )));
+    }
+    let former = state.bucket_meta.get_bucket_owner(&bucket).await?;
+    if !state
+        .bucket_meta
+        .set_bucket_owner(&bucket, &user_id)
+        .await?
+    {
+        return Err(S3Error::new(
+            S3ErrorCode::NoSuchBucket,
+            "The specified bucket does not exist",
+            StatusCode::NOT_FOUND,
+        ));
+    }
+    tracing::info!(by = %admin.access_key, %bucket, ?former, owner = %user_id, "Bucket owner changed");
 
     Ok(StatusCode::OK)
 }
@@ -300,6 +428,59 @@ mod tests {
     fn test_add_user_request_missing_user_id_fails() {
         let json = r#"{"secretKey":"s3cr3t"}"#;
         assert!(serde_json::from_str::<AddUserRequest>(json).is_err());
+    }
+
+    #[test]
+    fn names_and_secrets_are_checked() {
+        for name in ["alice", "a", "AKIA123", "a.b+c=d@e_f-g"] {
+            assert!(check_name("userId", name).is_ok(), "{name}");
+        }
+        let long = "a".repeat(129);
+        for name in [
+            "",
+            " ",
+            "a/b",
+            "a,b",
+            "x:user/admin",
+            "a b",
+            "*",
+            "ä",
+            "a\n",
+            &long,
+        ] {
+            assert!(check_name("userId", name).is_err(), "{name}");
+        }
+        assert!(check_secret("12345678").is_ok() && check_secret("1234567").is_err());
+    }
+
+    #[test]
+    fn the_last_administrator_cannot_go() {
+        let user = |key: &str, id: &str, is_active, read_only| S3User {
+            access_key: key.into(),
+            secret_key: "secret".into(),
+            user_id: id.into(),
+            is_active,
+            read_only,
+            created_at: Utc::now(),
+        };
+        let admin = user("root", "admin", true, false);
+        let useless = [
+            user("off", "admin", false, false),
+            user("ro", "admin", true, true),
+            user("alice", "alice", true, false),
+        ];
+        let mut users = vec![admin.clone()];
+        users.extend(useless.clone());
+        assert!(!has_admin(&users, "root", None));
+        for after in &useless {
+            let mut after = after.clone();
+            after.access_key = "root".into();
+            assert!(!has_admin(&users, "root", Some(&after)));
+        }
+        assert!(has_admin(&users, "root", Some(&admin)));
+        assert!(has_admin(&users, "alice", None));
+        users.push(user("root2", "admin", true, false));
+        assert!(has_admin(&users, "root", None));
     }
 
     // ── UserInfo serialization ────────────────────────────────────────────────
