@@ -37,6 +37,9 @@ pub async fn ensure_admin(
         if admin.secret_key == EXAMPLE.1 {
             tracing::warn!("The configured admin secret is public, use it for tests only");
         }
+        if admin.secret_key.chars().count() < 8 {
+            tracing::warn!("The configured admin secret is very short");
+        }
         let current = users.get_user(&admin.access_key).await?;
         if !current.is_some_and(|u| {
             u.secret_key == admin.secret_key && u.user_id == "admin" && !u.read_only

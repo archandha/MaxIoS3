@@ -129,6 +129,8 @@ async fn main() -> anyhow::Result<()> {
         .route("/minio/v1/admin/adduser",     put(handlers::admin::add_user))
         .route("/minio/v1/admin/removeuser",  delete(handlers::admin::remove_user))
         .route("/minio/v1/admin/setuserinfo", put(handlers::admin::set_user_status))
+        .route("/minio/v1/admin/listbuckets", get(handlers::admin::list_buckets))
+        .route("/minio/v1/admin/setbucketowner", put(handlers::admin::set_bucket_owner))
         .route("/", get(handlers::bucket::list_buckets))
         .route("/", head(handlers::bucket::list_buckets))
         .route("/{bucket}", get(handlers::bucket::list_objects))

@@ -68,6 +68,8 @@ and managed over HTTP without direct database access. See
 - `GET    /minio/v1/admin/listusers` — list all users
 - `PUT    /minio/v1/admin/adduser?accessKey=X` — create or replace a user
 - `DELETE /minio/v1/admin/removeuser?accessKey=X` — delete a user
+- `GET    /minio/v1/admin/listbuckets` — list all buckets and their owners
+- `PUT    /minio/v1/admin/setbucketowner?bucket=B&userId=U` — hand a bucket over
 - `PUT    /minio/v1/admin/setuserinfo?accessKey=X&status=enabled|disabled` — enable or disable a user
 
 ### MinIO compatibility extensions
@@ -124,9 +126,18 @@ allowing deletes or overwrites.
 ~~Adding a minimal `/minio/v1/admin/` API (user add/list/remove, policy attach)~~
 **Implemented.** See [doc/admin-api.md](admin-api.md) and the *Currently Implemented* section above.
 
-Remaining gaps for full `mc admin` compatibility:
-- Policy attach/detach (`/minio/v1/admin/set-policy`)
-- Service account management (access-key pairs scoped to a parent user)
+Remaining gaps, the most useful first:
+
+- Users cannot change their own secret or create further keys for themselves,
+  only an administrator can.
+- Access keys do not expire. Temporary ones would also be the base for STS, see
+  below.
+- There are no permissions per user or group, only per bucket in its policy, and
+  `admin` is all or nothing. An administrator who may only manage users, for
+  example, is not possible.
+- Nobody sees when a key was last used, which would help to find forgotten ones.
+- No limit for the storage or the number of buckets of a user.
+- `mc admin` uses an encrypted protocol of its own, which is not supported.
 
 ### ETag for CopyObject
 
@@ -268,16 +279,15 @@ is hash-based, as described above.
 ### Bucket ownership is coarse
 
 A bucket belongs to the user (`userId`) who created it, whichever access key was
-used. Without a bucket policy nobody else has access. Two gaps remain:
+used. Without a bucket policy nobody else has access. An administrator can hand a
+bucket over with the [admin API](admin-api.md#change-the-owner-of-a-bucket).
 
-- Ownership cannot be transferred, and there is no API to read or change it.
 - Buckets without a recorded owner, and those whose owner has no access key
   left, fall to the administrators (`userId` `admin`). A new user with the same
   `userId` gets them back.
-
-`ListBuckets` returns the caller's own buckets. The `Owner` element in
-`ListObjects` responses is still the hardcoded `admin`. Objects have no owner
-of their own at all; the bucket's owner is the only ownership the server tracks.
+- Objects have no owner of their own. Listings name the owner of the bucket, and
+  leave it out for requests without a signature: S3 would show it, but there it
+  is not the name of a user.
 
 ## Bucket sub-resource GET returns 404 where S3 returns a default
 

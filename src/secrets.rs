@@ -160,11 +160,11 @@ impl UserMetadataEngine for EncryptedUsers {
         users.into_iter().map(|user| self.reveal(user)).collect()
     }
 
-    async fn delete_user(&self, access_key: &str) -> Result<()> {
+    async fn delete_user(&self, access_key: &str) -> Result<bool> {
         self.inner.delete_user(access_key).await
     }
 
-    async fn set_user_active(&self, access_key: &str, is_active: bool) -> Result<()> {
+    async fn set_user_active(&self, access_key: &str, is_active: bool) -> Result<bool> {
         self.inner.set_user_active(access_key, is_active).await
     }
 }

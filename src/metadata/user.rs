@@ -31,6 +31,8 @@ pub trait UserMetadataEngine: Send + Sync {
         read_only: bool,
     ) -> Result<()>;
     async fn list_users(&self) -> Result<Vec<S3User>>;
-    async fn delete_user(&self, access_key: &str) -> Result<()>;
-    async fn set_user_active(&self, access_key: &str, is_active: bool) -> Result<()>;
+    /// Returns whether the access key existed.
+    async fn delete_user(&self, access_key: &str) -> Result<bool>;
+    /// Returns whether the access key exists.
+    async fn set_user_active(&self, access_key: &str, is_active: bool) -> Result<bool>;
 }
