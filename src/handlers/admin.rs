@@ -32,6 +32,8 @@ use std::sync::Arc;
 #[derive(Serialize)]
 struct UserInfo {
     status: &'static str,
+    #[serde(rename = "readOnly")]
+    read_only: bool,
     #[serde(rename = "userId")]
     user_id: String,
     #[serde(rename = "createdAt")]
@@ -40,12 +42,17 @@ struct UserInfo {
 
 // ── Request body for add_user ─────────────────────────────────────────────────
 
+// A misspelt readOnly must not create a key that can write.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct AddUserRequest {
     #[serde(rename = "secretKey")]
     secret_key: String,
     #[serde(rename = "userId")]
     user_id: String,
+    /// Left out, an existing key keeps its restriction.
+    #[serde(rename = "readOnly")]
+    read_only: Option<bool>,
 }
 
 // ── Admin auth guard ──────────────────────────────────────────────────────────
@@ -106,6 +113,7 @@ pub async fn list_users(
             let status = if u.is_active { "enabled" } else { "disabled" };
             let info = UserInfo {
                 status,
+                read_only: u.read_only,
                 user_id: u.user_id,
                 created_at: u.created_at,
             };
@@ -117,7 +125,7 @@ pub async fn list_users(
 }
 
 /// PUT /minio/v1/admin/adduser?accessKey=X
-/// Body: {"secretKey": "...", "userId": "..."}
+/// Body: {"secretKey": "...", "userId": "...", "readOnly": false}
 pub async fn add_user(
     method: axum::http::Method,
     axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
@@ -150,9 +158,17 @@ pub async fn add_user(
         )
     })?;
 
+    let read_only = match req.read_only {
+        Some(read_only) => read_only,
+        None => state
+            .user_meta
+            .get_user(&access_key)
+            .await?
+            .is_some_and(|user| user.read_only),
+    };
     state
         .user_meta
-        .create_user(&access_key, &req.secret_key, &req.user_id)
+        .create_user(&access_key, &req.secret_key, &req.user_id, read_only)
         .await
         .map_err(S3Error::internal)?;
 
@@ -261,6 +277,17 @@ mod tests {
         let req: AddUserRequest = serde_json::from_str(json).unwrap();
         assert_eq!(req.secret_key, "s3cr3t");
         assert_eq!(req.user_id, "alice");
+        assert!(req.read_only.is_none());
+    }
+
+    #[test]
+    fn a_misspelt_restriction_is_refused() {
+        let parse = |field: &str| {
+            let json = format!(r#"{{"secretKey":"s","userId":"alice","{field}":true}}"#);
+            serde_json::from_str::<AddUserRequest>(&json)
+        };
+        assert_eq!(parse("readOnly").unwrap().read_only, Some(true));
+        assert!(parse("readonly").is_err());
     }
 
     #[test]
@@ -281,6 +308,7 @@ mod tests {
     fn test_user_info_serializes_field_names() {
         let info = UserInfo {
             status: "enabled",
+            read_only: false,
             user_id: "alice".into(),
             created_at: Utc::now(),
         };
@@ -303,6 +331,7 @@ mod tests {
     fn test_user_info_status_enabled() {
         let info = UserInfo {
             status: "enabled",
+            read_only: false,
             user_id: "u".into(),
             created_at: Utc::now(),
         };
@@ -314,6 +343,7 @@ mod tests {
     fn test_user_info_status_disabled() {
         let info = UserInfo {
             status: "disabled",
+            read_only: true,
             user_id: "u".into(),
             created_at: Utc::now(),
         };

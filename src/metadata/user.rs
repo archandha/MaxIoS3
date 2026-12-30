@@ -14,13 +14,22 @@ pub struct S3User {
     pub secret_key: String,
     pub user_id: String,
     pub is_active: bool,
+    /// Restricts this key to reading, whatever the user may do otherwise.
+    pub read_only: bool,
     pub created_at: DateTime<Utc>,
 }
 
 #[async_trait]
 pub trait UserMetadataEngine: Send + Sync {
     async fn get_user(&self, access_key: &str) -> Result<Option<S3User>>;
-    async fn create_user(&self, access_key: &str, secret_key: &str, user_id: &str) -> Result<()>;
+    /// Creates or replaces an access key. Whether it is enabled stays as it is.
+    async fn create_user(
+        &self,
+        access_key: &str,
+        secret_key: &str,
+        user_id: &str,
+        read_only: bool,
+    ) -> Result<()>;
     async fn list_users(&self) -> Result<Vec<S3User>>;
     async fn delete_user(&self, access_key: &str) -> Result<()>;
     async fn set_user_active(&self, access_key: &str, is_active: bool) -> Result<()>;

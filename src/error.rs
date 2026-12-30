@@ -38,6 +38,7 @@ pub enum S3ErrorCode {
     ReplicationConfigurationNotFoundError,
     ServerSideEncryptionConfigurationNotFoundError,
     MalformedPolicy,
+    ParseSelectFailure,
     XAmzContentSHA256Mismatch,
     InvalidDigest,
     MethodNotAllowed,

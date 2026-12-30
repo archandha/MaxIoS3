@@ -78,7 +78,12 @@ impl EncryptedUsers {
             let Err(e) = users.reveal(user.clone()) else {
                 if users.key.is_some() && !user.secret_key.starts_with(PREFIX) {
                     users
-                        .create_user(&user.access_key, &user.secret_key, &user.user_id)
+                        .create_user(
+                            &user.access_key,
+                            &user.secret_key,
+                            &user.user_id,
+                            user.read_only,
+                        )
                         .await?;
                     changed += 1;
                 }
@@ -92,7 +97,7 @@ impl EncryptedUsers {
                 return Err(e);
             };
             users
-                .create_user(&user.access_key, &secret, &user.user_id)
+                .create_user(&user.access_key, &secret, &user.user_id, user.read_only)
                 .await?;
             changed += 1;
         }
@@ -130,7 +135,13 @@ impl UserMetadataEngine for EncryptedUsers {
         user.map(|user| self.reveal(user)).transpose()
     }
 
-    async fn create_user(&self, access_key: &str, secret_key: &str, user_id: &str) -> Result<()> {
+    async fn create_user(
+        &self,
+        access_key: &str,
+        secret_key: &str,
+        user_id: &str,
+        read_only: bool,
+    ) -> Result<()> {
         let stored = match &self.key {
             Some(key) => key.encrypt(access_key, secret_key)?,
             // It would be taken for an encrypted one.
@@ -139,7 +150,9 @@ impl UserMetadataEngine for EncryptedUsers {
             }
             None => secret_key.to_string(),
         };
-        self.inner.create_user(access_key, &stored, user_id).await
+        self.inner
+            .create_user(access_key, &stored, user_id, read_only)
+            .await
     }
 
     async fn list_users(&self) -> Result<Vec<S3User>> {
@@ -189,19 +202,19 @@ mod tests {
     #[tokio::test]
     async fn existing_secrets_are_encrypted_and_accounts_stay_as_they_are() {
         let db = Arc::new(SqliteMetadata::new("sqlite::memory:").await.unwrap());
-        db.create_user("alice", "secret", "a").await.unwrap();
+        db.create_user("alice", "secret", "a", true).await.unwrap();
         db.set_user_active("alice", false).await.unwrap();
 
         let users = EncryptedUsers::open(db.clone(), key("a"), None)
             .await
             .unwrap();
-        users.create_user("bob", "other", "b").await.unwrap();
+        users.create_user("bob", "other", "b", false).await.unwrap();
         for (name, expected) in [("alice", "secret"), ("bob", "other")] {
             assert!(secret(&*db, name).await.starts_with(PREFIX));
             assert_eq!(secret(&users, name).await, expected);
         }
         let alice = users.get_user("alice").await.unwrap().unwrap();
-        assert!(!alice.is_active && alice.user_id == "a");
+        assert!(!alice.is_active && alice.read_only && alice.user_id == "a");
         assert_eq!(users.list_users().await.unwrap().len(), 2);
     }
 
@@ -211,7 +224,10 @@ mod tests {
         let users = EncryptedUsers::open(db.clone(), key("a"), None)
             .await
             .unwrap();
-        users.create_user("alice", "secret", "a").await.unwrap();
+        users
+            .create_user("alice", "secret", "a", false)
+            .await
+            .unwrap();
         let before = secret(&*db, "alice").await;
 
         assert!(EncryptedUsers::open(db.clone(), None, None).await.is_err());
@@ -236,8 +252,14 @@ mod tests {
     async fn without_a_key_nothing_that_looks_encrypted_is_stored() {
         let db = Arc::new(SqliteMetadata::new("sqlite::memory:").await.unwrap());
         let users = EncryptedUsers::open(db, None, None).await.unwrap();
-        users.create_user("alice", "secret", "a").await.unwrap();
+        users
+            .create_user("alice", "secret", "a", false)
+            .await
+            .unwrap();
         assert_eq!(secret(&users, "alice").await, "secret");
-        assert!(users.create_user("bob", "enc:v1:x", "b").await.is_err());
+        assert!(users
+            .create_user("bob", "enc:v1:x", "b", false)
+            .await
+            .is_err());
     }
 }
