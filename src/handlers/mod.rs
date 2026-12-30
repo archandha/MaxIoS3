@@ -309,6 +309,7 @@ pub mod cors;
 pub mod multipart;
 pub mod object;
 pub mod post_object;
+mod select;
 
 /// The error for a request whose time does not fit its signature.
 fn age_error(e: crate::auth::AgeError) -> S3Error {

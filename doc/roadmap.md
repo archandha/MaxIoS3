@@ -34,7 +34,7 @@ integration test suite:
 - `DeleteObjects` (multi-delete) — the bucket policy is checked for each key, refusals are reported per key
 - `GetObjectTagging` / `PutObjectTagging` / `DeleteObjectTagging` — with validation (max 10 tags, no duplicates, key/value length limits)
 - `GetObjectAttributes` — returns ETag, ObjectSize, StorageClass, Checksum, ObjectParts
-- `SelectObjectContent` — basic CSV input with `SELECT *` / `SELECT col1, col2` and `WHERE col = 'val'`; supports `FileHeaderInfo` USE / IGNORE / NONE
+- `SelectObjectContent` — CSV input, CSV and JSON output, `WHERE` conditions and `LIMIT`, see [s3-compatibility.md](s3-compatibility.md)
 
 ### Multipart upload
 
@@ -97,15 +97,14 @@ or operational usability:
 
 ### S3 Select — extended SQL support
 
-The current CSV S3 Select implementation handles simple `SELECT` and `WHERE` equality filters. Missing:
+Conditions, `LIMIT` and the CSV options are implemented, everything else is
+refused. Missing:
 
-- Aggregate functions (`COUNT`, `SUM`, `AVG`, `MIN`, `MAX`)
-- `LIMIT` clause
-- JSON input format
-- Custom quote and escape characters in CSV
-- Proper `NULL` handling
-
-This would allow the `s3select` Mint suite to pass.
+- JSON input, which most of Mint's `s3select` suite uses
+- Aggregate functions (`COUNT`, `SUM`, `AVG`, `MIN`, `MAX`) and arithmetic
+- String and date functions
+- Compressed input
+- Working on a stream: object and result are held in memory
 
 ### Bucket versioning
 
@@ -328,35 +327,6 @@ Mint failure as a known, deliberate deviation.
 Were bucket notifications ever implemented, this would need revisiting: a
 compatibility fallback restricted to requests that actually repeat a parameter
 is the obvious shape.
-
-## S3 Select ignores most of the serialization options
-
-One behaviour that is deliberate rather than missing -- CSV whitespace is not
-trimmed -- is written up in `s3-compatibility.md`, because it changes what a
-`WHERE` clause matches.
-
-Quoted CSV is now parsed and written correctly, with `"` as the quote character
-and `""` as the escape, which is the default and what every ordinary client
-sends. Everything else in `CSVInputSerialization` and `CSVOutputSerialization`
-is still ignored:
-
-- `QuoteCharacter` and `QuoteEscapeCharacter` are fixed at `"`. A request
-  asking for `'` or a UTF-8 quote character is accepted and then quietly
-  handled as if it had asked for `"`. An invalid quote character, such as a
-  two-character string, should be rejected with an error and is not.
-- `QuoteFields` is always `ASNEEDED`; `ALWAYS` is not implemented.
-- `Comments` and `AllowQuotedRecordDelimiter` are not read. Quoted record
-  delimiters are in fact always honoured, which is the `TRUE` behaviour.
-- `JSONOutputSerialization` is not implemented: output is always CSV, whatever
-  the request asks for.
-
-Mint's `s3select` suite tests exactly these, so it stops at its first case and
-reports a single failure for the whole suite. Closing that gap is a feature,
-not a parser fix: the request XML has to be read for these fields first, since
-`select_object_content` does not currently parse them at all.
-
-The SQL side is narrow too -- `parse_where_conditions` understands only
-equality against a literal -- but that is a separate piece of work.
 
 ---
 

@@ -40,7 +40,8 @@ the quoting destroyed. The trim could not be kept for unquoted fields alone
 without inventing a rule S3 does not have, so it went entirely.
 
 RFC 4180 and S3 Select both treat whitespace as data. A client that wants it
-gone can `TRIM()` in the query or quote its fields.
+gone has to quote its fields, or to write them without the padding: `TRIM()` is
+not implemented.
 
 ### Telling it apart from a bug
 
@@ -55,8 +56,8 @@ SELECT * FROM S3Object WHERE col = ' value'
 If adding the leading space makes the row appear, the value really does carry
 it. If neither form matches, something else is wrong.
 
-The behaviour is pinned by `unquoted_whitespace_is_kept` and
-`unquoted_whitespace_counts_in_a_where_clause` in `src/handlers/multipart.rs`.
+The behaviour is pinned by `quotes_and_escapes_are_read` in
+`src/select/tests.rs`.
 
 ---
 
@@ -100,12 +101,31 @@ Count this Mint failure as expected.
 
 ---
 
-## S3 Select ignores most serialization options
+## S3 Select supports a part of the SQL
 
-`QuoteCharacter`, `QuoteEscapeCharacter`, `QuoteFields`, `Comments`,
-`AllowQuotedRecordDelimiter` and `JSONOutputSerialization` are accepted and then
-ignored; the quote character is always `"` and the output is always CSV. Mint's
-`s3select` suite tests exactly these and therefore fails. See `roadmap.md`.
+What is not supported is refused with an error, so that no query returns wrong
+rows unnoticed. Supported are:
+
+- `SELECT *`, or a list of columns, literals and conditions, with `AS` names.
+  Columns are found by their name in the header or as `_1`, `_2` and so on.
+- `WHERE` with `=`, `<>`, `!=`, `<`, `<=`, `>`, `>=`, `AND`, `OR`, `NOT`,
+  `BETWEEN`, `IN`, `LIKE` with `ESCAPE`, `IS NULL` and parentheses
+- `CAST` to `INT`, `FLOAT`, `DECIMAL`, `NUMERIC`, `STRING` and `BOOL`
+- `LIMIT`
+- All options for reading and writing CSV, and JSON as output
+
+Not supported are JSON, Parquet and compressed input, `ScanRange`, arithmetic,
+aggregates such as `COUNT` and functions such as `TRIM`.
+
+A field of a CSV file is a text. Compared with a number, it is read as a
+number: `n > 5` finds `10`, but `n > '5'` compares the characters and does not.
+Two columns are two texts as well, so that numbers in them need a `CAST`:
+`CAST(a AS FLOAT) > CAST(b AS FLOAT)`. An empty field cannot be cast. A
+field that is no number is neither greater nor less than one. An empty field is
+an empty text and not `NULL`; `NULL` are only the fields a short row lacks.
+
+The default record delimiter is `\n`. A file with Windows line ends needs
+`RecordDelimiter` `\r\n`, or the last field of each row ends with `\r`.
 
 ## Checksums are not returned on a ranged GET
 

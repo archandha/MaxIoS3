@@ -11,6 +11,7 @@ pub mod handlers;
 pub mod key_locks;
 pub mod metadata;
 pub mod secrets;
+pub mod select;
 pub mod storage;
 
 pub use auth::{SigV4Params, SignatureValidator};
