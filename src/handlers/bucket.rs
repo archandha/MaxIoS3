@@ -352,7 +352,13 @@ pub async fn list_objects(
         .await?;
         // Without versioning this is the same listing, so the same right.
         super::validate_policy(&state, &params, method.as_str(), &bucket, None).await?;
-        let objects = state.bucket_meta.list_objects(&bucket).await?;
+        // The policy may allow only certain prefixes.
+        let prefix = all_query
+            .iter()
+            .find(|(k, _)| k == "prefix")
+            .map_or("", |(_, v)| v.as_str());
+        let mut objects = state.bucket_meta.list_objects(&bucket).await?;
+        objects.retain(|obj| obj.key.starts_with(prefix));
         let versions_xml: String = objects
             .iter()
             .map(|obj| {
@@ -372,10 +378,12 @@ pub async fn list_objects(
         let body = format!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
             <ListVersionsResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\
-            <Name>{}</Name><Prefix/><KeyMarker/><VersionIdMarker/>\
+            <Name>{}</Name><Prefix>{}</Prefix><KeyMarker/><VersionIdMarker/>\
             <MaxKeys>1000</MaxKeys><IsTruncated>false</IsTruncated>\
             {}</ListVersionsResult>",
-            bucket, versions_xml
+            bucket,
+            xml_escape(prefix),
+            versions_xml
         );
         return Ok((
             StatusCode::OK,

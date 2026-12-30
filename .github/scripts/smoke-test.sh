@@ -785,11 +785,43 @@ want_status "anonymous GET in a restricted bucket" 403 "$(anon GET "$BUCKET/pub/
 block BlockPublicPolicy=true
 if public_policy "{\"Effect\":\"Allow\",\"Principal\":\"*\",\"Action\":\"s3:GetObject\",\"Resource\":\"$arn/*\"}" 2>/dev/null; then fail "a public policy was accepted in spite of BlockPublicPolicy"; fi
 s3 s3api delete-public-access-block --bucket "$BUCKET"
-if public_policy "{\"Effect\":\"Allow\",\"Principal\":\"*\",\"Action\":\"s3:GetObject\",\"Resource\":\"$arn/*\",\"Condition\":{\"IpAddress\":{\"aws:SourceIp\":\"10.0.0.0/8\"}}}" 2> "$WORK/policy.txt"; then fail "a condition was accepted but not applied"; fi
-grep -q MalformedPolicy "$WORK/policy.txt" || fail "expected MalformedPolicy: $(cat "$WORK/policy.txt")"
 s3 s3api delete-bucket-policy --bucket "$BUCKET"
 for key in pub/a.txt pub/hidden.txt private.txt; do s3 s3 rm --quiet "s3://$BUCKET/$key"; done
-ok "publicAccessBlock is applied, a policy with conditions is refused"
+ok "publicAccessBlock is applied"
+
+step "Conditions in policies"
+for key in pub/a.txt private.txt; do s3 s3 cp --quiet "$WORK/public.txt" "s3://$BUCKET/$key"; done
+# An effect, an action, a resource and a condition.
+statement() { echo "{\"Effect\":\"$1\",\"Principal\":\"*\",\"Action\":\"s3:$2\",\"Resource\":\"$3\",\"Condition\":$4}"; }
+here='{"IpAddress":{"aws:SourceIp":["127.0.0.0/8","::1"]}}'
+elsewhere='{"NotIpAddress":{"aws:SourceIp":["127.0.0.0/8","::1"]}}'
+plain='{"Bool":{"aws:SecureTransport":"false"}}'
+public_policy "$(statement Allow GetObject "$arn/*" "$here")"
+want_status "anonymous GET from an allowed address" 200 "$(anon GET "$BUCKET/pub/a.txt")"
+public_policy "$(statement Allow GetObject "$arn/*" "$elsewhere")"
+want_status "anonymous GET from another address" 403 "$(anon GET "$BUCKET/pub/a.txt")"
+want_status "an invented address" 403 "$(anon GET "$BUCKET/pub/a.txt" -H 'X-Forwarded-For: 192.0.2.1')"
+s3 s3 cp "s3://$BUCKET/pub/a.txt" - >/dev/null || fail "the owner lost access"
+public_policy "$(statement Deny GetObject "$arn/*" "$plain")"
+refused s3 s3api get-object --bucket "$BUCKET" --key pub/a.txt "$WORK/anon.txt"
+s3 s3api head-bucket --bucket "$BUCKET" >/dev/null || fail "another action is refused as well"
+ok "the address and the connection of a request count, for the owner as well"
+public_policy "$(statement Allow ListBucket "$arn" '{"StringLike":{"s3:prefix":"pub/*"}}')"
+want_status "listing the allowed prefix" 200 "$(anon GET "$BUCKET?prefix=pub/")"
+grep -q private "$WORK/anon.txt" && fail "the listing shows other objects"
+want_status "listing everything" 403 "$(anon GET "$BUCKET")"
+want_status "listing another prefix" 403 "$(anon GET "$BUCKET?prefix=&prefix=pub/")"
+versions="$(s3 s3api list-object-versions --bucket "$BUCKET" --prefix pub/ --query 'Versions[].Key' --output text)"
+[ "$versions" = pub/a.txt ] || fail "the listing of versions ignores the prefix: $versions"
+ok "a listing can be limited to a prefix"
+for condition in '{"IpAddress":{"aws:SourceVpc":"x"}}' '{"IpAddress":{"aws:SourceIp":"10.0.0.0/33"}}' '{"StringLike":{"s3:prefix":"${aws:username}/*"}}' \
+	'{"Bool":{"aws:SecureTransport":"true"},"Bool":{"aws:SecureTransport":"false"}}'; do
+	if public_policy "$(statement Allow GetObject "$arn/*" "$condition")" 2> "$WORK/policy.txt"; then fail "accepted: $condition"; fi
+	grep -q MalformedPolicy "$WORK/policy.txt" || fail "expected MalformedPolicy: $(cat "$WORK/policy.txt")"
+done
+s3 s3api delete-bucket-policy --bucket "$BUCKET"
+for key in pub/a.txt private.txt; do s3 s3 rm --quiet "s3://$BUCKET/$key"; done
+ok "conditions that are not supported are refused"
 
 step "CORS rules are applied"
 printf cors > "$WORK/cors.txt"

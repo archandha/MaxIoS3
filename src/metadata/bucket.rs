@@ -42,8 +42,8 @@ pub struct BucketPolicy {
     pub statements: Vec<PolicyStatement>,
 }
 
-/// Unknown elements are refused: a `Condition` that is silently dropped would
-/// turn a restricted permission into a general one.
+/// Unknown elements are refused: a `NotAction` that is silently dropped would
+/// change what the statement says.
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct PolicyStatement {
@@ -57,6 +57,8 @@ pub struct PolicyStatement {
     pub action: serde_json::Value, // Can be String or Vec<String>
     #[serde(rename = "Resource")]
     pub resource: serde_json::Value, // Can be String or Vec<String>
+    #[serde(rename = "Condition", default, skip_serializing_if = "Option::is_none")]
+    pub condition: Option<crate::auth::condition::Conditions>,
 }
 
 #[async_trait]

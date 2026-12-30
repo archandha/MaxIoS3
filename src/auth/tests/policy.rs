@@ -5,6 +5,11 @@ use super::*;
 use crate::metadata::bucket::PolicyStatement;
 use serde_json::json;
 
+fn context() -> RequestContext {
+    let (uri, headers) = (Default::default(), Default::default());
+    RequestContext::new(&Default::default(), [192, 0, 2, 1].into(), &uri, &headers).unwrap()
+}
+
 fn create_test_policy(statements: Vec<PolicyStatement>) -> BucketPolicy {
     BucketPolicy {
         id: None,
@@ -21,6 +26,7 @@ fn test_allow_all_principal() {
         principal: json!("*"),
         action: json!("s3:GetObject"),
         resource: json!("arn:aws:s3:::mybucket/*"),
+        condition: None,
     }]);
 
     let result = PolicyEvaluator::evaluate(
@@ -28,6 +34,7 @@ fn test_allow_all_principal() {
         "arn:aws:iam:::user/someuser",
         "s3:GetObject",
         "arn:aws:s3:::mybucket/photo.jpg",
+        &context(),
     );
     assert_eq!(result, PolicyResult::Allow);
 }
@@ -41,6 +48,7 @@ fn test_deny_specific_user() {
             principal: json!("*"),
             action: json!("s3:*"),
             resource: json!("*"),
+            condition: None,
         },
         PolicyStatement {
             sid: Some("DenyBadUser".to_string()),
@@ -48,6 +56,7 @@ fn test_deny_specific_user() {
             principal: json!("arn:aws:iam:::user/baduser"),
             action: json!("s3:GetObject"),
             resource: json!("arn:aws:s3:::mybucket/*"),
+            condition: None,
         },
     ]);
 
@@ -56,6 +65,7 @@ fn test_deny_specific_user() {
         "arn:aws:iam:::user/baduser",
         "s3:GetObject",
         "arn:aws:s3:::mybucket/secret.txt",
+        &context(),
     );
     assert_eq!(result, PolicyResult::Deny);
 
@@ -64,6 +74,7 @@ fn test_deny_specific_user() {
         "arn:aws:iam:::user/gooduser",
         "s3:GetObject",
         "arn:aws:s3:::mybucket/secret.txt",
+        &context(),
     );
     assert_eq!(result_other, PolicyResult::Allow);
 }
@@ -76,6 +87,7 @@ fn test_wildcard_resource() {
         principal: json!("*"),
         action: json!("s3:GetObject"),
         resource: json!("arn:aws:s3:::mybucket/public/*"),
+        condition: None,
     }]);
 
     assert_eq!(
@@ -83,7 +95,8 @@ fn test_wildcard_resource() {
             &policy,
             "any",
             "s3:GetObject",
-            "arn:aws:s3:::mybucket/public/file.txt"
+            "arn:aws:s3:::mybucket/public/file.txt",
+            &context()
         ),
         PolicyResult::Allow
     );
@@ -93,7 +106,8 @@ fn test_wildcard_resource() {
             &policy,
             "any",
             "s3:GetObject",
-            "arn:aws:s3:::mybucket/private/file.txt"
+            "arn:aws:s3:::mybucket/private/file.txt",
+            &context()
         ),
         PolicyResult::Default
     );
@@ -107,18 +121,19 @@ fn test_multiple_actions() {
         principal: json!("*"),
         action: json!(["s3:GetObject", "s3:PutObject"]),
         resource: json!("*"),
+        condition: None,
     }]);
 
     assert_eq!(
-        PolicyEvaluator::evaluate(&policy, "any", "s3:GetObject", "any"),
+        PolicyEvaluator::evaluate(&policy, "any", "s3:GetObject", "any", &context()),
         PolicyResult::Allow
     );
     assert_eq!(
-        PolicyEvaluator::evaluate(&policy, "any", "s3:PutObject", "any"),
+        PolicyEvaluator::evaluate(&policy, "any", "s3:PutObject", "any", &context()),
         PolicyResult::Allow
     );
     assert_eq!(
-        PolicyEvaluator::evaluate(&policy, "any", "s3:DeleteObject", "any"),
+        PolicyEvaluator::evaluate(&policy, "any", "s3:DeleteObject", "any", &context()),
         PolicyResult::Default
     );
 }
@@ -140,9 +155,10 @@ fn a_policy_that_is_not_fully_understood_is_refused() {
     assert!(with("Sid", json!("read")).is_ok());
     assert!(with("Principal", json!({"AWS": ["*"]})).is_ok());
     let condition = json!({"IpAddress": {"aws:SourceIp": "10.0.0.0/8"}});
-    assert!(with("Condition", condition)
-        .unwrap_err()
-        .contains("Condition"));
+    assert!(with("Condition", condition).is_ok());
+    let condition = json!({"IpAddress": {"aws:SourceIP": "10.0.0.0"}, "Other": {"x": "y"}});
+    assert!(with("Condition", condition).is_err());
+    assert!(with("Resource", json!("arn:aws:s3:::b/${aws:username}/*")).is_err());
     assert!(with("NotAction", json!("s3:PutObject")).is_err());
     assert!(with("Effect", json!("deny")).is_err());
     assert!(with("Principal", json!({"Service": "x"})).is_err());
@@ -155,8 +171,13 @@ fn only_a_statement_for_everybody_reaches_anonymous_requests() {
         let policy = parse(json!({"Effect": "Allow", "Principal": principal,
             "Action": "s3:GetObject", "Resource": "arn:aws:s3:::b/*"}))
         .unwrap();
-        let result =
-            PolicyEvaluator::evaluate(&policy, ANYBODY, "s3:GetObject", "arn:aws:s3:::b/k");
+        let result = PolicyEvaluator::evaluate(
+            &policy,
+            ANYBODY,
+            "s3:GetObject",
+            "arn:aws:s3:::b/k",
+            &context(),
+        );
         assert_eq!(
             PolicyEvaluator::is_public(&policy),
             result == PolicyResult::Allow
@@ -181,4 +202,34 @@ fn wildcards_work_anywhere() {
         "S3:getobject*",
         "s3:GetObjectTagging"
     ));
+}
+
+#[test]
+fn a_statement_applies_if_its_conditions_are_met() {
+    let get = |effect: &str, network: &str| {
+        let policy = parse(json!({"Effect": effect, "Principal": "*", "Action": "s3:*",
+            "Resource": "*", "Condition": {"IpAddress": {"aws:SourceIp": network}}}))
+        .unwrap();
+        // It has to survive being stored.
+        let policy = serde_json::from_str(&serde_json::to_string(&policy).unwrap()).unwrap();
+        PolicyEvaluator::evaluate(&policy, ANYBODY, "s3:GetObject", "x", &context())
+    };
+    assert_eq!(get("Allow", "192.0.2.0/24"), PolicyResult::Allow);
+    assert_eq!(get("Allow", "10.0.0.0/8"), PolicyResult::Default);
+    assert_eq!(get("Deny", "192.0.2.0/24"), PolicyResult::Deny);
+    assert_eq!(get("Deny", "10.0.0.0/8"), PolicyResult::Default);
+}
+
+/// Such a policy cannot be set, but might be in the database.
+#[test]
+fn a_condition_that_cannot_be_read_never_gives_access() {
+    let get = |effect: &str| {
+        let policy = serde_json::from_value(json!({"Version": "2012-10-17", "Statement": [{
+            "Effect": effect, "Principal": "*", "Action": "s3:*", "Resource": "*",
+            "Condition": {"Unknown": {"x": "y"}}}]}))
+        .unwrap();
+        PolicyEvaluator::evaluate(&policy, ANYBODY, "s3:GetObject", "x", &context())
+    };
+    assert_eq!(get("Allow"), PolicyResult::Default);
+    assert_eq!(get("Deny"), PolicyResult::Deny);
 }
