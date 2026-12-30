@@ -726,6 +726,32 @@ s3 s3 rm --quiet "s3://$BUCKET/ro.csv"
 want_status "removing the key" 204 "$(admin DELETE removeuser)"
 ok "S3 Select needs the right to read, not to write"
 
+step "S3 Select"
+printf 'id,name,n\n1,John,3\n2,"Doe, Jane",10\n3,,5.5\n' > "$WORK/select.csv"
+s3 s3 cp --quiet "$WORK/select.csv" "s3://$BUCKET/select.csv"
+run_select() {
+	s3 s3api select-object-content --bucket "$BUCKET" --key select.csv --expression "$1" --expression-type SQL \
+		--input-serialization "${3:-{\"CSV\":{\"FileHeaderInfo\":\"USE\"\}\}}" --output-serialization "${2:-{\"CSV\":{\}\}}" "$WORK/select.out"
+}
+selects() {
+	run_select "$1" "${3:-}" >/dev/null || fail "refused: $1"
+	[ "$(cat "$WORK/select.out")" = "$2" ] || fail "$1 returned: $(cat "$WORK/select.out")"
+}
+selects 'SELECT id FROM S3Object WHERE n > 5' $'2\n3'
+selects "SELECT id FROM S3Object s WHERE s.id = 1 OR s.name LIKE 'Doe%'" $'1\n2'
+selects 'SELECT id FROM S3Object WHERE NOT n BETWEEN 4 AND 6 LIMIT 1' 1
+selects 'SELECT name, n FROM S3Object WHERE id = 2' '{"name":"Doe, Jane","n":"10"}' '{"JSON":{}}'
+selects 'SELECT name FROM S3Object WHERE id = 2' "'Doe, Jane'" "{\"CSV\":{\"QuoteCharacter\":\"'\",\"QuoteFields\":\"ALWAYS\"}}"
+select_fails() {
+	if run_select "${@:2}" > "$WORK/settings.txt" 2>&1; then fail "accepted: $2"; fi
+	grep -q "($1)" "$WORK/settings.txt" || fail "expected $1 from $2, got: $(cat "$WORK/settings.txt")"
+}
+select_fails ParseSelectFailure 'SELECT COUNT(*) FROM S3Object'
+select_fails MissingHeaders 'SELECT nope FROM S3Object'
+select_fails NotImplemented 'SELECT * FROM S3Object' '' '{"JSON":{"Type":"LINES"}}'
+s3 s3 rm --quiet "s3://$BUCKET/select.csv"
+ok "queries return the right rows, or an error"
+
 step "Public buckets"
 printf public > "$WORK/public.txt"
 for key in pub/a.txt pub/hidden.txt private.txt; do s3 s3 cp --quiet "$WORK/public.txt" "s3://$BUCKET/$key"; done

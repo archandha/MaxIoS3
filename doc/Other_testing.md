@@ -44,7 +44,7 @@ Mint ships with the following test suites, each exercising the server through a 
 
 ### Current Results (as of 2026-12-29)
 
-A full run (`MINT_MODE=full`): 580 passed, 9 failed, 68 skipped. Only compare
+A full run (`MINT_MODE=full`): 591 passed, 8 failed, 68 skipped. Only compare
 runs of the same mode, `core` contains far fewer tests.
 
 | Suite | Passed | Failed | Skipped | Notes |
@@ -61,7 +61,7 @@ runs of the same mode, `core` contains far fewer tests.
 | `minio-js` | 247 | 0 | 0 | |
 | `minio-py` | 14 | 1 | 0 | |
 | `s3cmd` | 8 | 0 | 0 | |
-| `s3select` | 0 | 1 | 0 | Stops at its first failure |
+| `s3select` | 11 | 0 | 0 | Only the two tests of the CSV options count: the others print their failures as passed, and most of them need JSON input, which is not supported |
 | `versioning` | 0 | 0 | 18 | Bucket versioning is not implemented |
 
 ### The remaining failures
@@ -75,5 +75,4 @@ runs of the same mode, `core` contains far fewer tests.
 | `minio-java` `putObject` | Uses the storage class `INVALID`, which is refused with `InvalidArgument` |
 | `minio-java` `putObjectFanOut` | MinIO extension, not implemented |
 | `minio-py` `test_negative_put_object_with_path_segment` | Expects another error than `InvalidKey` for a key with a leading `/` |
-| `s3select` | Serialization options and most of the SQL dialect are missing, see the [road map](roadmap.md) |
 
