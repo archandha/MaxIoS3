@@ -4,7 +4,7 @@
 use crate::{S3Error, S3ErrorCode};
 use axum::{
     extract::{ConnectInfo, Query, Request, State},
-    http::{HeaderMap, StatusCode, Uri},
+    http::{header, HeaderMap, StatusCode, Uri},
     middleware::Next,
     response::{IntoResponse, Response},
 };
@@ -160,13 +160,26 @@ impl RequestContext {
     }
 }
 
+/// HTTP/2 has the name of the host in the address of a request instead of a
+/// header. Clients sign it as the header `host` all the same.
+fn restore_host(request: &mut Request) {
+    if request.headers().contains_key(header::HOST) {
+        return;
+    }
+    let host = request.uri().authority().map(|a| a.as_str().parse());
+    if let Some(Ok(host)) = host {
+        request.headers_mut().insert(header::HOST, host);
+    }
+}
+
 /// Middleware that provides `RequestContext::current` to everything behind it.
 pub async fn provide(
     State(entrance): State<Arc<Entrance>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    request: Request,
+    mut request: Request,
     next: Next,
 ) -> Response {
+    restore_host(&mut request);
     match RequestContext::new(&entrance, peer.ip(), request.uri(), request.headers()) {
         Ok(context) => CURRENT.scope(context, next.run(request)).await,
         Err(message) => S3Error::new(
@@ -293,6 +306,30 @@ mod tests {
         )
         .unwrap();
         assert!(c.secure && c.source_ip.to_string() == "192.0.2.1");
+    }
+
+    /// Regression: signed requests over HTTP/2 were all refused.
+    #[test]
+    fn a_request_without_a_host_header_gets_one() {
+        let host = |uri: &str, header: Option<&str>| {
+            let mut request = Request::builder().uri(uri);
+            if let Some(header) = header {
+                request = request.header("host", header);
+            }
+            let mut request = request.body(axum::body::Body::empty()).unwrap();
+            restore_host(&mut request);
+            let host = request.headers().get("host");
+            host.map(|value| value.to_str().unwrap().to_string())
+        };
+        assert_eq!(
+            host("https://s3.example:9000/b/k", None).unwrap(),
+            "s3.example:9000"
+        );
+        assert_eq!(
+            host("https://other/b", Some("s3.example")).unwrap(),
+            "s3.example"
+        );
+        assert_eq!(host("/b", None), None);
     }
 
     #[test]
