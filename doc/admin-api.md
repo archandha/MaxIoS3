@@ -34,16 +34,24 @@ Returns all user accounts as a JSON object keyed by `accessKey`.
     "status": "enabled",
     "readOnly": false,
     "userId": "alice",
-    "createdAt": "2026-04-09T10:00:00Z"
+    "createdAt": "2026-04-09T10:00:00Z",
+    "expiresAt": null,
+    "lastUsedAt": "2026-12-31T08:15:00Z"
   },
   "bob": {
     "status": "disabled",
     "readOnly": true,
     "userId": "bob",
-    "createdAt": "2026-04-01T08:00:00Z"
+    "createdAt": "2026-04-01T08:00:00Z",
+    "expiresAt": "2027-01-31T00:00:00Z",
+    "lastUsedAt": null
   }
 }
 ```
+
+The `status` is `enabled`, `disabled` or `expired`. `lastUsedAt` is the last
+request with a valid signature, accurate to five minutes, and `null` for a key
+that was not used since the server records it.
 
 Secret keys are **not** returned. There is no endpoint that reads a secret back
 out of the server; a secret that has been lost is replaced by calling `adduser`
@@ -90,6 +98,11 @@ policies. So a user can have a normal key and another one for a backup:
 ```json
 {"secretKey": "another-secret", "userId": "alice", "readOnly": true}
 ```
+
+`expiresAt` is optional, a time such as `"2027-01-31T00:00:00Z"`. From then on
+the key is refused, and so are URLs that were presigned with it. It is not
+removed, so that the buckets of the user stay where they are. Without
+`expiresAt`, an existing key keeps its date; `null` removes it.
 
 Without `readOnly`, a new key is a normal one, and an existing key keeps its
 restriction, so that changing the secret does not lift it. Unknown fields are
@@ -228,6 +241,38 @@ The policy stays as it is, and what it allowed to others is still allowed. A
 
 ---
 
+## Own access keys
+
+Every user can manage their own access keys at `/minio/v1/user/keys`, signed with
+one of them:
+
+| Request | Body | Effect |
+| ------- | ---- | ------ |
+| `GET /minio/v1/user/keys` | | Lists the keys like `listusers` |
+| `POST /minio/v1/user/keys` | `{"readOnly": true, "expiresAt": "2027-01-31T00:00:00Z"}`, both optional | Creates a key |
+| `PUT /minio/v1/user/keys?accessKey=X` | `{"secretKey": "the-new-secret"}` or nothing | Changes the secret of a key |
+| `DELETE /minio/v1/user/keys?accessKey=X` | | Removes a key |
+
+Creating a key returns it with its secret, which is not shown again. The same
+goes for a changed secret, unless the request contains it:
+
+```json
+{
+  "accessKey": "MX0F3A5C7E9B1D2F4A6C",
+  "secretKey": "4f0c…",
+  "readOnly": true,
+  "expiresAt": "2027-01-31T00:00:00Z"
+}
+```
+
+- With a read-only or temporary key, only listing is possible. Otherwise it could
+  be used to make one without the restriction.
+- A key cannot remove itself, so that one is always left.
+- A user can have 20 keys. An administrator can add more.
+- The keys of other users are answered with `404`, as if they did not exist.
+
+---
+
 ## Example: curl with SigV4 signing
 
 The easiest way to call the admin API from the command line is via the `aws`
@@ -282,8 +327,8 @@ they work with any HTTP client that supports AWS request signing:
   principal, for example `arn:aws:iam:::user/alice`. Access keys with the same
   `userId` are the same user, which allows changing keys. Give different people
   different ids.
-- A change that would leave no enabled administrator with a normal key is
-  refused. To replace the last one, add another first.
+- A change that would leave no administrator with an enabled, normal key without
+  an expiry is refused. To replace the last one, add another first.
 - Every change is logged with the access key of the administrator who made it, at
   the level `info`.
 - Secret keys are never returned by the API. In the database they are encrypted

@@ -10,6 +10,7 @@ use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
 use aws_lc_rs::aead::{Aad, Nonce, RandomizedNonceKey, AES_256_GCM, NONCE_LEN};
 use base64::{engine::general_purpose::STANDARD, Engine};
+use chrono::{DateTime, Utc};
 use std::sync::Arc;
 
 /// Marks an encrypted value and names its format.
@@ -83,6 +84,7 @@ impl EncryptedUsers {
                             &user.secret_key,
                             &user.user_id,
                             user.read_only,
+                            user.expires_at,
                         )
                         .await?;
                     changed += 1;
@@ -97,7 +99,13 @@ impl EncryptedUsers {
                 return Err(e);
             };
             users
-                .create_user(&user.access_key, &secret, &user.user_id, user.read_only)
+                .create_user(
+                    &user.access_key,
+                    &secret,
+                    &user.user_id,
+                    user.read_only,
+                    user.expires_at,
+                )
                 .await?;
             changed += 1;
         }
@@ -141,6 +149,7 @@ impl UserMetadataEngine for EncryptedUsers {
         secret_key: &str,
         user_id: &str,
         read_only: bool,
+        expires_at: Option<DateTime<Utc>>,
     ) -> Result<()> {
         let stored = match &self.key {
             Some(key) => key.encrypt(access_key, secret_key)?,
@@ -151,13 +160,17 @@ impl UserMetadataEngine for EncryptedUsers {
             None => secret_key.to_string(),
         };
         self.inner
-            .create_user(access_key, &stored, user_id, read_only)
+            .create_user(access_key, &stored, user_id, read_only, expires_at)
             .await
     }
 
     async fn list_users(&self) -> Result<Vec<S3User>> {
         let users = self.inner.list_users().await?;
         users.into_iter().map(|user| self.reveal(user)).collect()
+    }
+
+    async fn set_last_used(&self, access_key: &str, time: DateTime<Utc>) -> Result<()> {
+        self.inner.set_last_used(access_key, time).await
     }
 
     async fn delete_user(&self, access_key: &str) -> Result<bool> {
@@ -202,19 +215,26 @@ mod tests {
     #[tokio::test]
     async fn existing_secrets_are_encrypted_and_accounts_stay_as_they_are() {
         let db = Arc::new(SqliteMetadata::new("sqlite::memory:").await.unwrap());
-        db.create_user("alice", "secret", "a", true).await.unwrap();
+        let expiry = Some("2030-01-01T00:00:00Z".parse().unwrap());
+        db.create_user("alice", "secret", "a", true, expiry)
+            .await
+            .unwrap();
         db.set_user_active("alice", false).await.unwrap();
 
         let users = EncryptedUsers::open(db.clone(), key("a"), None)
             .await
             .unwrap();
-        users.create_user("bob", "other", "b", false).await.unwrap();
+        users
+            .create_user("bob", "other", "b", false, None)
+            .await
+            .unwrap();
         for (name, expected) in [("alice", "secret"), ("bob", "other")] {
             assert!(secret(&*db, name).await.starts_with(PREFIX));
             assert_eq!(secret(&users, name).await, expected);
         }
         let alice = users.get_user("alice").await.unwrap().unwrap();
         assert!(!alice.is_active && alice.read_only && alice.user_id == "a");
+        assert_eq!(alice.expires_at, expiry);
         assert_eq!(users.list_users().await.unwrap().len(), 2);
     }
 
@@ -225,7 +245,7 @@ mod tests {
             .await
             .unwrap();
         users
-            .create_user("alice", "secret", "a", false)
+            .create_user("alice", "secret", "a", false, None)
             .await
             .unwrap();
         let before = secret(&*db, "alice").await;
@@ -253,12 +273,12 @@ mod tests {
         let db = Arc::new(SqliteMetadata::new("sqlite::memory:").await.unwrap());
         let users = EncryptedUsers::open(db, None, None).await.unwrap();
         users
-            .create_user("alice", "secret", "a", false)
+            .create_user("alice", "secret", "a", false, None)
             .await
             .unwrap();
         assert_eq!(secret(&users, "alice").await, "secret");
         assert!(users
-            .create_user("bob", "enc:v1:x", "b", false)
+            .create_user("bob", "enc:v1:x", "b", false, None)
             .await
             .is_err());
     }

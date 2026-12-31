@@ -278,8 +278,8 @@ async fn authenticate(state: &AppState, fields: &Fields) -> Result<SigV4Params, 
         .get_user(access_key)
         .await?
         .ok_or_else(|| denied("Invalid Access Key"))?;
-    if !user.is_active {
-        return Err(denied("User account is inactive"));
+    if let Some(reason) = user.refusal(chrono::Utc::now()) {
+        return Err(denied(reason));
     }
     if user.read_only {
         return Err(denied("This access key is read-only"));
@@ -300,6 +300,7 @@ async fn authenticate(state: &AppState, fields: &Fields) -> Result<SigV4Params, 
             StatusCode::FORBIDDEN,
         ));
     }
+    super::note_use(state, access_key).await;
     Ok(SigV4Params {
         access_key: access_key.to_string(),
         credential_scope: scope.to_string(),
