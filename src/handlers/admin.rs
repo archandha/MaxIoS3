@@ -529,6 +529,7 @@ pub async fn set_bucket_owner(
             StatusCode::NOT_FOUND,
         ));
     }
+    state.reservations.forget_estimate(&user_id).await;
     tracing::info!(by = %admin.access_key, %bucket, ?former, owner = %user_id, "Bucket owner changed");
 
     Ok(StatusCode::OK)

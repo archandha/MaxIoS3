@@ -304,6 +304,38 @@ data, and with `admin:SetBucketOwner` they can take over the buckets.
 
 ---
 
+## Usage and limits
+
+| Request | Effect |
+| ------- | ------ |
+| `GET /minio/v1/admin/usage` | What each user stores, and their limits |
+| `PUT /minio/v1/admin/setlimits?userId=U` | Sets the limits: `{"maxBytes": 10737418240, "maxBuckets": 5}` |
+| `GET /minio/v1/user/usage` | The same for the user who asks |
+
+```json
+{
+  "alice": { "buckets": 2, "objects": 1500, "bytes": 734003200, "maxBytes": 10737418240, "maxBuckets": 5 }
+}
+```
+
+- The limits are replaced as a whole. A limit that is `null` or left out does not
+  apply, so `{}` removes both.
+- What is in a bucket counts for its owner, whoever has written it. That includes
+  the parts of unfinished uploads, until these are completed or aborted.
+- An upload that does not fit is refused with `403 QuotaExceeded`, another bucket
+  with `400 TooManyBuckets`. Nothing is removed if a limit is set below what is
+  there already, but the user can only delete or replace objects then, not add
+  any.
+- An object that replaces another one only needs room for the difference. A part
+  of an upload and an archive that is unpacked always need their whole size.
+- A part needs a `Content-Length` if the owner of the bucket has a limit.
+- Handing a bucket over with `setbucketowner` does not check the limits.
+- Limits do not apply to administrators, and only full ones can set them.
+- With several servers on one database, uploads at the same time can exceed the
+  limit slightly, because each server only knows of its own ones.
+
+---
+
 ## Own access keys
 
 Every user can manage their own access keys at `/minio/v1/user/keys`, signed with

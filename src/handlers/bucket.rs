@@ -1067,6 +1067,7 @@ pub async fn create_bucket(
         ));
     }
 
+    let _room = crate::limits::room_for_bucket(&state, &caller.user_id).await?;
     state
         .bucket_meta
         .create_bucket(&bucket, &caller.user_id)
