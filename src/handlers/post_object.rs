@@ -8,6 +8,7 @@
 
 use super::multipart::{metadata_from_headers, validate_amz_checksum, validate_storage_class};
 use crate::checksum::{self, CHECKSUM_ALGORITHMS, CHECKSUM_TYPE, FULL_OBJECT};
+use crate::limits;
 use crate::{AppState, S3Error, S3ErrorCode, S3ObjectMetadata, SigV4Params};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -125,6 +126,7 @@ pub async fn post_object(
     let storage_class = validate_storage_class(&object_headers)?;
 
     let _guard = state.key_locks.lock(&bucket, &key).await;
+    let _room = limits::room_for_object(state, &bucket, &key, data.len() as u64).await?;
     let (size, md5) = state
         .storage
         .put_bytes(&bucket, &key, data.into(), "UNSIGNED-PAYLOAD")

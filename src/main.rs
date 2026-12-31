@@ -83,6 +83,7 @@ async fn main() -> anyhow::Result<()> {
         access_meta,
         auth,
         key_locks: Default::default(),
+        reservations: Default::default(),
         last_used: Default::default(),
     });
 
@@ -149,6 +150,9 @@ async fn main() -> anyhow::Result<()> {
                 .put(handlers::access::set_user_policy)
                 .delete(handlers::access::remove_user_policy),
         )
+        .route("/minio/v1/admin/usage", get(handlers::usage::all))
+        .route("/minio/v1/admin/setlimits", put(handlers::usage::set_limits))
+        .route("/minio/v1/user/usage", get(handlers::usage::own))
         .route("/minio/v1/admin/listgroups", get(handlers::access::list_groups))
         .route("/minio/v1/admin/setgroup", put(handlers::access::set_group))
         .route("/minio/v1/admin/removegroup", delete(handlers::access::remove_group))

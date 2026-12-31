@@ -8,6 +8,7 @@ use crate::checksum::{
     self, Checksums, Hasher, MultipartChecksum, Wanted, CHECKSUM_ALGORITHMS, CHECKSUM_TYPE,
     COMPOSITE, FULL_OBJECT,
 };
+use crate::limits;
 use crate::{AppState, MultipartPart, S3Error, S3ErrorCode, S3ObjectMetadata};
 use axum::{
     extract::{Path, Query, State},
@@ -958,6 +959,12 @@ pub async fn put_handler(
                 None => None,
             };
 
+            let size = match range {
+                Some((first, last)) => last - first + 1,
+                None => source.meta.size,
+            };
+            let _room = limits::room_for(&state, &bucket, size).await?;
+
             let mut wanted = Vec::new();
             want_upload_checksum(&mut wanted, &upload);
             let (size, md5, checksums) = state
@@ -1021,6 +1028,9 @@ pub async fn put_handler(
             (body, expected_payload_hash.as_str())
         };
         want_upload_checksum(&mut wanted, &upload);
+        // The body is no longer in the encoding of AWS here.
+        let size = axum::body::HttpBody::size_hint(&body).exact();
+        let _room = limits::room_for_part(&state, &bucket, size).await?;
 
         // Content-MD5 is checked like any other checksum, but it is not one of
         // the x-amz-checksum-* values and is not stored or echoed as such.
@@ -1065,6 +1075,7 @@ pub async fn put_handler(
         let _guard = super::lock_for_write(&state, &headers, &bucket, &key).await?;
         let source = resolve_copy_source(&state, &params, &copy_source, &headers).await?;
         let src_meta = source.meta;
+        let _room = limits::room_for_object(&state, &bucket, &key, src_meta.size).await?;
 
         let (mut metadata, content_type) = copied_metadata(&headers, &src_meta)?;
 
@@ -1177,6 +1188,10 @@ pub async fn put_handler(
                 super::validate_policy(&state, &params, "PUT", &bucket, Some(entry_key)).await?;
             }
 
+            // For the same reason, there has to be room for all of them.
+            let size = extracted.iter().map(|(_, data)| data.len() as u64).sum();
+            let _room = limits::room_for(&state, &bucket, size).await?;
+
             for (entry_key, data_bytes) in extracted {
                 let _guard = state.key_locks.lock(&bucket, &entry_key).await;
                 let (size, md5) = state
@@ -1208,6 +1223,8 @@ pub async fn put_handler(
                 .map(|s| s.trim().to_string());
 
             tracing::info!(bucket = %bucket, key = %key, "PUT Object (Streaming)");
+            let size = limits::announced_size(&headers, &body);
+            limits::check_early(&state, &bucket, &key, size).await?;
 
             // Checksums sent up front, as headers. A trailing one arrives only
             // after the body and is collected further down.
@@ -1317,6 +1334,7 @@ pub async fn put_handler(
             // from here on the existing object is replaced.
             let size = staged.size;
             let _guard = super::lock_for_write(&state, &headers, &bucket, &key).await?;
+            let _room = limits::room_for_object(&state, &bucket, &key, size).await?;
             state
                 .storage
                 .commit(staged, &bucket, &key)
@@ -1649,6 +1667,8 @@ pub async fn post_handler(
             }
         }
 
+        // The parts already count towards the limit of the owner, and the object
+        // is not larger than they are.
         let _guard = super::lock_for_write(&state, &headers, &bucket, &key).await?;
         let part_numbers: Vec<u32> = parts.iter().map(|p| p.part_number).collect();
         tracing::info!(upload_id = %upload_id, parts = ?part_numbers, "Assembling parts");

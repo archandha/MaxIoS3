@@ -867,6 +867,37 @@ for path in smoke-worker/k smoke-worker; do want_status "removing $path" 204 "$(
 for path in smoke-shared/report smoke-shared; do want_status "removing $path" 204 "$(manage_object DELETE "$path")"; done
 want_status "removing the worker" 204 "$(manage DELETE "removeuser?accessKey=$KEY")"
 
+step "Limits of a user"
+KEY=smokelimited SECRET=smoke-limited-secret
+want_status "adding the user" 200 "$(manage PUT "adduser?accessKey=$KEY" -d "{\"secretKey\":\"$SECRET\",\"userId\":\"limited\"}")"
+want_status "setting the limits" 200 "$(manage PUT "setlimits?userId=limited" -d '{"maxBytes":100000,"maxBuckets":1}')"
+want_status "a misspelt limit" 400 "$(manage PUT "setlimits?userId=limited" -d '{"maxbytes":1}')"
+want_status "changing one's own limits" 403 "$(worker PUT "minio/v1/admin/setlimits?userId=limited" -d '{}')"
+want_status "the first bucket" 200 "$(worker PUT smoke-limited)"
+want_status "the second bucket" 400 "$(worker PUT smoke-limited2)"
+head -c 60000 /dev/zero >"$WORK/60k"
+want_status "an object below the limit" 200 "$(worker PUT smoke-limited/a -T "$WORK/60k")"
+want_status "replacing it" 200 "$(worker PUT smoke-limited/a -T "$WORK/60k")"
+want_status "an object above the limit" 403 "$(worker PUT smoke-limited/b -T "$WORK/60k")"
+grep -q QuotaExceeded "$WORK/worker.txt" || fail "unexpected answer: $(cat "$WORK/worker.txt")"
+want_status "a copy above the limit" 403 "$(worker PUT smoke-limited/b -H "x-amz-copy-source: /smoke-limited/a")"
+want_status "starting an upload in parts" 200 "$(worker POST "smoke-limited/c?uploads=")"
+upload=$(sed -n 's/.*<UploadId>\(.*\)<\/UploadId>.*/\1/p' "$WORK/worker.txt")
+want_status "a part above the limit" 403 "$(worker PUT "smoke-limited/c?partNumber=1&uploadId=$upload" -T "$WORK/60k")"
+want_status "a part below the limit" 200 "$(worker PUT "smoke-limited/c?partNumber=1&uploadId=$upload" -d small)"
+want_status "the usage" 200 "$(worker GET minio/v1/user/usage)"
+[ "$(cat "$WORK/worker.txt")" = '{"buckets":1,"objects":1,"bytes":60005,"maxBytes":100000,"maxBuckets":1}' ] || fail "unexpected usage: $(cat "$WORK/worker.txt")"
+want_status "the usage of all" 200 "$(manage GET usage)"
+grep -q '"limited":{"buckets":1' "$WORK/admin.txt" || fail "the user is missing: $(cat "$WORK/admin.txt")"
+want_status "aborting the upload" 204 "$(worker DELETE "smoke-limited/c?uploadId=$upload")"
+want_status "removing the object" 204 "$(worker DELETE smoke-limited/a)"
+want_status "an object in the free space" 200 "$(worker PUT smoke-limited/b -T "$WORK/60k")"
+want_status "removing the limits" 200 "$(manage PUT "setlimits?userId=limited" -d '{}')"
+want_status "an object without a limit" 200 "$(worker PUT smoke-limited/a -T "$WORK/60k")"
+for path in smoke-limited/a smoke-limited/b smoke-limited; do want_status "removing $path" 204 "$(worker DELETE "$path")"; done
+want_status "removing the user" 204 "$(manage DELETE "removeuser?accessKey=$KEY")"
+ok "storage and buckets of a user are limited"
+
 step "Mistakes in the user management"
 want_status "removing a missing key" 404 "$(admin DELETE removeuser)"
 want_status "disabling a missing key" 404 "$(manage PUT "setuserinfo?accessKey=$OTHER&status=disabled")"

@@ -312,6 +312,7 @@ pub mod multipart;
 pub mod object;
 pub mod post_object;
 mod select;
+pub mod usage;
 pub mod user;
 
 /// The error for a request whose time does not fit its signature.

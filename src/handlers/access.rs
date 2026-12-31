@@ -53,12 +53,14 @@ fn as_json(policy: Option<String>) -> Result<Option<Value>, S3Error> {
 }
 
 /// Finds typing errors, and keeps administrators from locking each other out.
-async fn check_users(state: &AppState, user_ids: &[String]) -> Result<(), S3Error> {
+pub(super) async fn check_users(state: &AppState, user_ids: &[String]) -> Result<(), S3Error> {
     let users = state.user_meta.list_users().await?;
     let known: HashSet<String> = users.into_iter().map(|user| user.user_id).collect();
     for user_id in user_ids {
         if user_id == "admin" {
-            return Err(invalid("Policies do not apply to administrators"));
+            return Err(invalid(
+                "Policies and limits do not apply to administrators",
+            ));
         }
         if !known.contains(user_id) {
             return Err(no_such_user(format!(

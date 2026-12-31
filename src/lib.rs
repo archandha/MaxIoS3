@@ -9,6 +9,7 @@ pub mod config;
 pub mod error;
 pub mod handlers;
 pub mod key_locks;
+pub mod limits;
 pub mod metadata;
 pub mod secrets;
 pub mod select;
@@ -35,5 +36,6 @@ pub struct AppState {
     pub access_meta: std::sync::Arc<dyn AccessMetadataEngine>,
     pub auth: SignatureValidator,
     pub key_locks: KeyLocks,
+    pub reservations: limits::Reservations,
     pub last_used: metadata::user::LastUsed,
 }

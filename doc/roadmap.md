@@ -72,6 +72,7 @@ and managed over HTTP without direct database access. See
 - `PUT    /minio/v1/admin/setbucketowner?bucket=B&userId=U` — hand a bucket over
 - `GET`, `POST`, `PUT`, `DELETE /minio/v1/user/keys` — users manage their own keys
 - `/minio/v1/admin/userpolicy`, `listgroups`, `setgroup`, `removegroup` — policies of users and groups, also for a part of the administration
+- `GET    /minio/v1/admin/usage`, `PUT /minio/v1/admin/setlimits?userId=U` — storage and buckets of the users, and limits for them
 - `PUT    /minio/v1/admin/setuserinfo?accessKey=X&status=enabled|disabled` — enable or disable a user
 
 ### MinIO compatibility extensions
@@ -128,9 +129,8 @@ allowing deletes or overwrites.
 ~~Adding a minimal `/minio/v1/admin/` API (user add/list/remove, policy attach)~~
 **Implemented.** See [doc/admin-api.md](admin-api.md) and the *Currently Implemented* section above.
 
-Remaining gaps, the most useful first:
+Remaining gaps:
 
-- No limit for the storage or the number of buckets of a user.
 - `mc admin` uses an encrypted protocol of its own, which is not supported.
 
 ### ETag for CopyObject
