@@ -252,6 +252,7 @@ pub async fn list_buckets(
 
     // As in S3, this lists what the caller owns, not what a policy lets them use.
     let caller = super::Caller::load(&state, &params).await?;
+    caller.check_not_denied("s3:ListAllMyBuckets", "arn:aws:s3:::*")?;
     let mut buckets: Vec<S3BucketMetadata> = state.bucket_meta.list_buckets().await?;
     buckets.retain(|b| caller.owns(b.owner.as_deref()));
 
@@ -1049,6 +1050,7 @@ pub async fn create_bucket(
     }
 
     let caller = super::Caller::load(&state, &params).await?;
+    caller.check_not_denied("s3:CreateBucket", &format!("arn:aws:s3:::{bucket}"))?;
     if state.bucket_meta.bucket_exists(&bucket).await? {
         let owner = state.bucket_meta.get_bucket_owner(&bucket).await?;
         if !caller.owns(owner.as_deref()) {

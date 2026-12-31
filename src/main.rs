@@ -12,10 +12,18 @@ use axum::{
     Router,
 };
 use maxios3::{
-    handlers, AppState, BucketMetadataEngine, Config, EncryptedUsers, FileSystemStorage,
-    MultipartMetadataEngine, PostgresMetadata, SignatureValidator, SqliteMetadata,
-    UserMetadataEngine,
+    handlers, AccessMetadataEngine, AppState, BucketMetadataEngine, Config, EncryptedUsers,
+    FileSystemStorage, MultipartMetadataEngine, PostgresMetadata, SignatureValidator,
+    SqliteMetadata, UserMetadataEngine,
 };
+
+/// One database, seen from four sides.
+type Engines = (
+    Arc<dyn BucketMetadataEngine>,
+    Arc<dyn MultipartMetadataEngine>,
+    Arc<dyn AccessMetadataEngine>,
+    Arc<dyn UserMetadataEngine>,
+);
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -32,21 +40,18 @@ async fn main() -> anyhow::Result<()> {
 
     // Select metadata backend based on the DATABASE_URL scheme.
     // postgres:// or postgresql:// → PostgreSQL; anything else → SQLite.
-    let (bucket_meta, multipart_meta, user_meta): (
-        Arc<dyn BucketMetadataEngine>,
-        Arc<dyn MultipartMetadataEngine>,
-        Arc<dyn UserMetadataEngine>,
-    ) = if config.database_url.starts_with("postgres://")
-        || config.database_url.starts_with("postgresql://")
-    {
-        tracing::info!("Using PostgreSQL metadata backend");
-        let meta = Arc::new(PostgresMetadata::new(&config.database_url).await?);
-        (meta.clone(), meta.clone(), meta)
-    } else {
-        tracing::info!("Using SQLite metadata backend");
-        let meta = Arc::new(SqliteMetadata::new(&config.database_url).await?);
-        (meta.clone(), meta.clone(), meta)
-    };
+    let (bucket_meta, multipart_meta, access_meta, user_meta): Engines =
+        if config.database_url.starts_with("postgres://")
+            || config.database_url.starts_with("postgresql://")
+        {
+            tracing::info!("Using PostgreSQL metadata backend");
+            let meta = Arc::new(PostgresMetadata::new(&config.database_url).await?);
+            (meta.clone(), meta.clone(), meta.clone(), meta)
+        } else {
+            tracing::info!("Using SQLite metadata backend");
+            let meta = Arc::new(SqliteMetadata::new(&config.database_url).await?);
+            (meta.clone(), meta.clone(), meta.clone(), meta)
+        };
 
     let user_meta: Arc<dyn UserMetadataEngine> = Arc::new(
         EncryptedUsers::open(
@@ -75,6 +80,7 @@ async fn main() -> anyhow::Result<()> {
         bucket_meta,
         multipart_meta,
         user_meta,
+        access_meta,
         auth,
         key_locks: Default::default(),
         last_used: Default::default(),
@@ -137,6 +143,15 @@ async fn main() -> anyhow::Result<()> {
                 .put(handlers::user::change_secret)
                 .delete(handlers::user::remove_key),
         )
+        .route(
+            "/minio/v1/admin/userpolicy",
+            get(handlers::access::get_user_policy)
+                .put(handlers::access::set_user_policy)
+                .delete(handlers::access::remove_user_policy),
+        )
+        .route("/minio/v1/admin/listgroups", get(handlers::access::list_groups))
+        .route("/minio/v1/admin/setgroup", put(handlers::access::set_group))
+        .route("/minio/v1/admin/removegroup", delete(handlers::access::remove_group))
         .route("/minio/v1/admin/listbuckets", get(handlers::admin::list_buckets))
         .route("/minio/v1/admin/setbucketowner", put(handlers::admin::set_bucket_owner))
         .route("/", get(handlers::bucket::list_buckets))

@@ -12,6 +12,7 @@ use std::collections::HashMap;
 
 pub mod condition;
 pub mod context;
+pub mod identity;
 pub mod policy;
 
 type HmacSha256 = Hmac<Sha256>;

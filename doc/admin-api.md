@@ -9,7 +9,9 @@ direct database access. All endpoints live under `/minio/v1/admin/`.
 
 Every request must be signed with **AWS Signature Version 4** using the
 credentials of a user whose `userId` is `"admin"`. Any other valid user receives
-a `403 AccessDenied` response.
+a `403 AccessDenied` response, unless a policy makes them a
+[partial administrator](#partial-administrators). Users can always manage
+[their own access keys](#own-access-keys).
 
 The first administrator comes from the configuration, or is generated on the
 first start, see [Administrator](configuration.md#administrator).
@@ -238,6 +240,67 @@ The policy stays as it is, and what it allowed to others is still allowed. A
 | 403    | `AccessDenied`    | Caller is not an admin                     |
 | 404    | `NoSuchUser`      | No access key has this `userId`            |
 | 404    | `NoSuchBucket`    | There is no such bucket                    |
+
+---
+
+## Policies of users and groups
+
+By default, users can create buckets, do everything in their own ones and nothing
+in those of others, unless a bucket policy allows it. Policies of users and groups
+change that. They look like bucket policies, but without a `Principal`:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": ["s3:GetObject", "s3:ListBucket"],
+      "Resource": ["arn:aws:s3:::reports", "arn:aws:s3:::reports/*"]
+    },
+    { "Effect": "Deny", "Action": "s3:CreateBucket", "Resource": "*" }
+  ]
+}
+```
+
+| Request | Effect |
+| ------- | ------ |
+| `GET /minio/v1/admin/userpolicy?userId=U` | Returns `{"policy": …, "groups": […]}` |
+| `PUT /minio/v1/admin/userpolicy?userId=U` | Sets the policy in the body |
+| `DELETE /minio/v1/admin/userpolicy?userId=U` | Removes the policy |
+| `GET /minio/v1/admin/listgroups` | Returns `{"<name>": {"members": […], "policy": …}}` |
+| `PUT /minio/v1/admin/setgroup?name=G` | Creates or replaces a group: `{"members": ["alice"], "policy": …}` |
+| `DELETE /minio/v1/admin/removegroup?name=G` | Removes a group |
+
+- The policy of the user, those of all their groups and the bucket policy count
+  together. A `Deny` in any of them wins, also for the owner of a bucket. An
+  `Allow` in any of them is enough. If none says anything, the owner has access.
+- An action has to start with `s3:` or `admin:`. To deny an action that this server
+  does not check is refused, because it would have no effect.
+- Requests without a signature have no user, so only the bucket policy counts.
+- `ListBuckets` still only returns the buckets a user owns. To deny
+  `s3:ListAllMyBuckets` forbids it.
+- Policies do not apply to administrators (`userId` `admin`).
+- A policy stays when the last key of the user is removed, like the buckets. It
+  applies again if the user gets a new key.
+
+### Partial administrators
+
+These actions allow a user a part of the administration:
+
+| Action | Resource | Request |
+| ------ | -------- | ------- |
+| `admin:ListUsers` | `arn:aws:iam:::user/<userId>` | `listusers`, which leaves out the others |
+| `admin:CreateUser` | `arn:aws:iam:::user/<userId>` | `adduser` |
+| `admin:DeleteUser` | `arn:aws:iam:::user/<userId>` | `removeuser` |
+| `admin:EnableUser`, `admin:DisableUser` | `arn:aws:iam:::user/<userId>` | `setuserinfo` |
+| `admin:ListBuckets` | `arn:aws:s3:::<bucket>` | `listbuckets`, which leaves out the others |
+| `admin:SetBucketOwner` | `arn:aws:s3:::<bucket>` | `setbucketowner` |
+
+Only full administrators can change policies and groups, or the keys of anybody
+who has one of these permissions. Still, choose the resources with care: with
+`admin:CreateUser` somebody can create a key for each of these users and use their
+data, and with `admin:SetBucketOwner` they can take over the buckets.
 
 ---
 

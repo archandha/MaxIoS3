@@ -71,6 +71,7 @@ and managed over HTTP without direct database access. See
 - `GET    /minio/v1/admin/listbuckets` — list all buckets and their owners
 - `PUT    /minio/v1/admin/setbucketowner?bucket=B&userId=U` — hand a bucket over
 - `GET`, `POST`, `PUT`, `DELETE /minio/v1/user/keys` — users manage their own keys
+- `/minio/v1/admin/userpolicy`, `listgroups`, `setgroup`, `removegroup` — policies of users and groups, also for a part of the administration
 - `PUT    /minio/v1/admin/setuserinfo?accessKey=X&status=enabled|disabled` — enable or disable a user
 
 ### MinIO compatibility extensions
@@ -129,9 +130,6 @@ allowing deletes or overwrites.
 
 Remaining gaps, the most useful first:
 
-- There are no permissions per user or group, only per bucket in its policy, and
-  `admin` is all or nothing. An administrator who may only manage users, for
-  example, is not possible.
 - No limit for the storage or the number of buckets of a user.
 - `mc admin` uses an encrypted protocol of its own, which is not supported.
 
@@ -343,8 +341,8 @@ The following are deliberately out of scope for MaxIOs3:
 - **S3 versioning with full delete-marker semantics** — the complexity is high
   relative to the use cases MaxIOs3 targets
 - **Multi-region replication** — MaxIOs3 is a single-site server
-- **IAM-compatible policy evaluation** — bucket policies cover the common cases;
-  full IAM with roles, groups, and session tokens is not planned
+- **Full IAM** — policies of buckets, users and groups cover the common cases;
+  roles, managed policies and permission boundaries are not planned
 - **The MinIO admin API in full** — only the subset needed for basic `mc` and
   tooling compatibility is considered
 - **S3 Glacier / storage tiering** — storage class values are stored and

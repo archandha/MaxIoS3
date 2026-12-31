@@ -2,6 +2,7 @@
 //! This file provides common functions for validating authentication and bucket policies.
 //! It acts as a central point for coordinating access control before specific handlers are executed.
 
+use crate::auth::identity::IdentityPolicies;
 use crate::auth::policy::{PolicyEvaluator, PolicyResult, ANYBODY};
 use crate::{AppState, S3Error, S3ErrorCode, S3User, SigV4Params};
 use axum::http::StatusCode;
@@ -303,6 +304,7 @@ pub fn xml_escape(s: &str) -> String {
         .replace('\'', "&apos;")
 }
 
+pub mod access;
 pub mod admin;
 pub mod bucket;
 pub mod cors;
@@ -884,14 +886,17 @@ pub async fn validate_policy(
         ("POST", Some(_)) => "s3:PutObject",
         _ => "s3:Unknown",
     };
-    let (policy, is_owner) = check_access(state, params, bucket, key, action).await?;
-    let message = match policy {
+    let access = check_access(state, params, bucket, key, action).await?;
+    let message = match access.of_user.and(access.of_bucket) {
         // An explicit Deny always wins, for the owner as much as anyone.
+        PolicyResult::Deny if access.of_user == PolicyResult::Deny => {
+            "Access denied by a policy of this user"
+        }
         PolicyResult::Deny => "Access denied by bucket policy",
         PolicyResult::Allow => return Ok(()),
         // Nobody said anything, or there is no policy. The owner keeps access,
         // so that a policy cannot lock them out by not mentioning them.
-        PolicyResult::Default if is_owner => return Ok(()),
+        PolicyResult::Default if access.is_owner => return Ok(()),
         PolicyResult::Default => "Access denied: the bucket belongs to somebody else",
     };
     Err(S3Error::new(
@@ -910,25 +915,33 @@ pub async fn validate_location(
     params: &SigV4Params,
     bucket: &str,
 ) -> Result<(), S3Error> {
-    match check_access(state, params, bucket, None, "s3:GetBucketLocation").await? {
-        (PolicyResult::Deny, _) => Err(S3Error::new(
-            S3ErrorCode::AccessDenied,
-            "Access denied by bucket policy",
-            StatusCode::FORBIDDEN,
-        )),
-        _ => Ok(()),
+    let access = check_access(state, params, bucket, None, "s3:GetBucketLocation").await?;
+    if access.of_user.and(access.of_bucket) != PolicyResult::Deny {
+        return Ok(());
     }
+    Err(S3Error::new(
+        S3ErrorCode::AccessDenied,
+        "Access denied by a policy",
+        StatusCode::FORBIDDEN,
+    ))
 }
 
-/// What the policy of a bucket says about an action, and whether the caller
-/// owns the bucket.
+/// What there is to say about an action of a user on a bucket.
+struct Access {
+    /// By the policies of the user and their groups.
+    of_user: PolicyResult,
+    /// By the policy of the bucket.
+    of_bucket: PolicyResult,
+    is_owner: bool,
+}
+
 async fn check_access(
     state: &AppState,
     params: &SigV4Params,
     bucket: &str,
     key: Option<&str>,
     action: &str,
-) -> Result<(PolicyResult, bool), S3Error> {
+) -> Result<Access, S3Error> {
     if !state.bucket_meta.bucket_exists(bucket).await? {
         return Err(S3Error::new(
             S3ErrorCode::NoSuchBucket,
@@ -942,8 +955,18 @@ async fn check_access(
     // The user, not the access key: a permission has to survive a change of
     // keys, and so has a refusal.
     let principal = format!("arn:aws:iam:::user/{}", caller.user_id);
-    let policy = ask_policy(state, &principal, bucket, key, action).await?;
-    Ok((policy, is_owner))
+    Ok(Access {
+        of_user: caller.ask(action, &resource_name(bucket, key))?,
+        of_bucket: ask_policy(state, &principal, bucket, key, action).await?,
+        is_owner,
+    })
+}
+
+fn resource_name(bucket: &str, key: Option<&str>) -> String {
+    match key {
+        Some(key) => format!("arn:aws:s3:::{bucket}/{key}"),
+        None => format!("arn:aws:s3:::{bucket}"),
+    }
 }
 
 /// What the policy of a bucket says about an action.
@@ -957,15 +980,11 @@ async fn ask_policy(
     let Some(policy) = state.bucket_meta.get_bucket_policy(bucket).await? else {
         return Ok(PolicyResult::Default);
     };
-    let resource = match key {
-        Some(key) => format!("arn:aws:s3:::{bucket}/{key}"),
-        None => format!("arn:aws:s3:::{bucket}"),
-    };
     Ok(PolicyEvaluator::evaluate(
         &policy,
         principal,
         action,
-        &resource,
+        &resource_name(bucket, key),
         &crate::auth::context::RequestContext::current()?,
     ))
 }
@@ -1069,6 +1088,19 @@ pub(crate) struct Caller {
     pub user_id: String,
     /// The ids of all users, for an administrator only.
     known_users: Option<std::collections::HashSet<String>>,
+    policies: IdentityPolicies,
+}
+
+/// The policies of a user and their groups. Administrators have none.
+pub(crate) async fn policies_of(
+    state: &AppState,
+    user_id: &str,
+) -> Result<IdentityPolicies, S3Error> {
+    if user_id == "admin" {
+        return Ok(IdentityPolicies::default());
+    }
+    let texts = state.access_meta.policies_of(user_id).await?;
+    IdentityPolicies::parse(&texts).map_err(|why| S3Error::internal(anyhow::anyhow!(why)))
 }
 
 impl Caller {
@@ -1091,9 +1123,31 @@ impl Caller {
             None
         };
         Ok(Self {
+            policies: policies_of(state, &user.user_id).await?,
             user_id: user.user_id,
             known_users,
         })
+    }
+
+    /// What the policies of the caller say about an action.
+    fn ask(&self, action: &str, resource: &str) -> Result<PolicyResult, S3Error> {
+        let request = crate::auth::context::RequestContext::current()?;
+        let result = self
+            .policies
+            .evaluate(&self.user_id, action, resource, &request);
+        Ok(result)
+    }
+
+    /// For what everybody may do, unless a policy of theirs says no.
+    pub fn check_not_denied(&self, action: &str, resource: &str) -> Result<(), S3Error> {
+        if self.ask(action, resource)? != PolicyResult::Deny {
+            return Ok(());
+        }
+        Err(S3Error::new(
+            S3ErrorCode::AccessDenied,
+            "Access denied by a policy of this user",
+            StatusCode::FORBIDDEN,
+        ))
     }
 
     /// Whether the caller is the owner, given the owner on record. Buckets
@@ -1142,6 +1196,46 @@ fn settings_action(method: &str, setting: &str) -> String {
     format!("s3:{verb}{name}")
 }
 
+/// All actions a policy of a user is asked about.
+fn checked_actions() -> Vec<String> {
+    const OTHERS: &[&str] = &[
+        "s3:ListAllMyBuckets",
+        "s3:CreateBucket",
+        "s3:DeleteBucket",
+        "s3:ListBucket",
+        "s3:GetBucketLocation",
+        "s3:GetObject",
+        "s3:PutObject",
+        "s3:DeleteObject",
+    ];
+    const SETTINGS: &[&str] = &[
+        "policy",
+        "tagging",
+        "acl",
+        "cors",
+        "website",
+        "logging",
+        "notification",
+        "requestPayment",
+        "versioning",
+        "ownershipControls",
+        "publicAccessBlock",
+        "object-lock",
+        "lifecycle",
+        "replication",
+        "accelerate",
+        "encryption",
+        "intelligent-tiering",
+        "inventory",
+        "metrics",
+    ];
+    let settings = SETTINGS.iter().flat_map(|setting| {
+        ["GET", "PUT", "DELETE"].map(|method| settings_action(method, setting))
+    });
+    let others = OTHERS.iter().map(|action| action.to_string());
+    others.chain(settings).collect()
+}
+
 /// Whether somebody may access a setting, given what the policy says about it.
 fn may_access_settings(setting: &str, policy: PolicyResult, is_owner: bool) -> bool {
     use crate::auth::policy::PolicyResult::*;
@@ -1168,8 +1262,12 @@ pub async fn validate_settings(
     setting: &str,
 ) -> Result<(), S3Error> {
     let action = settings_action(method, setting);
-    let (result, is_owner) = check_access(state, params, bucket, None, &action).await?;
-    if may_access_settings(setting, result, is_owner) {
+    let access = check_access(state, params, bucket, None, &action).await?;
+    let result = access.of_user.and(access.of_bucket);
+    // The owner can undo a mistake in the bucket policy, but not get around
+    // what an administrator denied to them.
+    let denied = access.of_user == PolicyResult::Deny;
+    if !denied && may_access_settings(setting, result, access.is_owner) {
         return Ok(());
     }
     Err(S3Error::new(
@@ -1244,6 +1342,7 @@ mod tests {
         let caller = |id: &str, known: Option<&[&str]>| Caller {
             user_id: id.into(),
             known_users: known.map(|k| k.iter().map(|u| u.to_string()).collect()),
+            policies: Default::default(),
         };
         let alice = caller("alice", None);
         assert!(alice.owns(Some("alice")));

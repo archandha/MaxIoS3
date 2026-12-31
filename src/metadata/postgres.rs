@@ -183,6 +183,8 @@ impl PostgresMetadata {
         .execute(&pool)
         .await?;
 
+        Self::create_access_tables(&pool).await?;
+
         Ok(Self { pool })
     }
 }
@@ -617,6 +619,8 @@ impl MultipartMetadataEngine for PostgresMetadata {
         Ok(rows.into_iter().map(|r| r.get("upload_id")).collect())
     }
 }
+
+crate::metadata::access::impl_access!(PostgresMetadata, sqlx::PgPool);
 
 #[async_trait]
 impl UserMetadataEngine for PostgresMetadata {
