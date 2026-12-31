@@ -115,6 +115,8 @@ impl SqliteMetadata {
                 user_id TEXT,
                 is_active BOOLEAN DEFAULT 1,
                 read_only BOOLEAN NOT NULL DEFAULT 0,
+                expires_at DATETIME,
+                last_used_at DATETIME,
                 created_at DATETIME DEFAULT CURRENT_TIMESTAMP
             )",
         )
@@ -124,6 +126,11 @@ impl SqliteMetadata {
         let _ = sqlx::query("ALTER TABLE users ADD COLUMN read_only BOOLEAN NOT NULL DEFAULT 0")
             .execute(&pool)
             .await;
+
+        for column in ["expires_at", "last_used_at"] {
+            let sql = format!("ALTER TABLE users ADD COLUMN {column} DATETIME");
+            let _ = sqlx::query(sqlx::AssertSqlSafe(sql)).execute(&pool).await;
+        }
 
         // Ownership used to be tied to the access key, and was lost with it. It
         // now belongs to the user, who may have several keys over time. Buckets
@@ -562,7 +569,7 @@ impl MultipartMetadataEngine for SqliteMetadata {
 impl UserMetadataEngine for SqliteMetadata {
     async fn get_user(&self, access_key: &str) -> Result<Option<S3User>> {
         let row = sqlx::query_as::<_, S3User>(
-            "SELECT access_key, secret_key, user_id, is_active, read_only, created_at FROM users WHERE access_key = ?"
+            "SELECT access_key, secret_key, user_id, is_active, read_only, expires_at, last_used_at, created_at FROM users WHERE access_key = ?"
         )
         .bind(access_key)
         .fetch_optional(&self.pool)
@@ -576,18 +583,22 @@ impl UserMetadataEngine for SqliteMetadata {
         secret_key: &str,
         user_id: &str,
         read_only: bool,
+        expires_at: Option<chrono::DateTime<chrono::Utc>>,
     ) -> Result<()> {
         sqlx::query(
-            "INSERT INTO users (access_key, secret_key, user_id, read_only) VALUES (?, ?, ?, ?)
+            "INSERT INTO users (access_key, secret_key, user_id, read_only, expires_at)
+             VALUES (?, ?, ?, ?, ?)
              ON CONFLICT (access_key) DO UPDATE SET
                 secret_key = excluded.secret_key,
                 user_id = excluded.user_id,
-                read_only = excluded.read_only",
+                read_only = excluded.read_only,
+                expires_at = excluded.expires_at",
         )
         .bind(access_key)
         .bind(secret_key)
         .bind(user_id)
         .bind(read_only)
+        .bind(expires_at)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -595,11 +606,24 @@ impl UserMetadataEngine for SqliteMetadata {
 
     async fn list_users(&self) -> Result<Vec<crate::metadata::user::S3User>> {
         let rows = sqlx::query_as::<_, crate::metadata::user::S3User>(
-            "SELECT access_key, secret_key, user_id, is_active, read_only, created_at FROM users",
+            "SELECT access_key, secret_key, user_id, is_active, read_only, expires_at, last_used_at, created_at FROM users",
         )
         .fetch_all(&self.pool)
         .await?;
         Ok(rows)
+    }
+
+    async fn set_last_used(
+        &self,
+        access_key: &str,
+        time: chrono::DateTime<chrono::Utc>,
+    ) -> Result<()> {
+        sqlx::query("UPDATE users SET last_used_at = ? WHERE access_key = ?")
+            .bind(time)
+            .bind(access_key)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
     }
 
     async fn delete_user(&self, access_key: &str) -> Result<bool> {
@@ -737,7 +761,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let url = format!("sqlite://{}", dir.path().join("old.db").display());
         let old = SqliteMetadata::new(&url).await.unwrap();
-        old.create_user("KEY1", "secret", "alice", false)
+        old.create_user("KEY1", "secret", "alice", false, None)
             .await
             .unwrap();
         sqlx::query("INSERT INTO buckets (name, owner) VALUES ('kept', 'KEY1'), ('lost', 'GONE')")
@@ -762,10 +786,10 @@ mod tests {
     #[tokio::test]
     async fn test_list_users_returns_created_user() {
         let db = in_memory_db().await;
-        db.create_user("KEY1", "secret1", "alice", false)
+        db.create_user("KEY1", "secret1", "alice", false, None)
             .await
             .unwrap();
-        db.create_user("KEY2", "secret2", "bob", false)
+        db.create_user("KEY2", "secret2", "bob", false, None)
             .await
             .unwrap();
 
@@ -779,7 +803,7 @@ mod tests {
     #[tokio::test]
     async fn test_delete_user_removes_it() {
         let db = in_memory_db().await;
-        db.create_user("KEY1", "secret", "alice", false)
+        db.create_user("KEY1", "secret", "alice", false, None)
             .await
             .unwrap();
         assert!(db.get_user("KEY1").await.unwrap().is_some());
@@ -799,7 +823,7 @@ mod tests {
     #[tokio::test]
     async fn test_set_user_active_disables_user() {
         let db = in_memory_db().await;
-        db.create_user("KEY1", "secret", "alice", false)
+        db.create_user("KEY1", "secret", "alice", false, None)
             .await
             .unwrap();
 
@@ -811,7 +835,7 @@ mod tests {
     #[tokio::test]
     async fn test_set_user_active_re_enables_user() {
         let db = in_memory_db().await;
-        db.create_user("KEY1", "secret", "alice", false)
+        db.create_user("KEY1", "secret", "alice", false, None)
             .await
             .unwrap();
         db.set_user_active("KEY1", false).await.unwrap();
@@ -826,7 +850,7 @@ mod tests {
         let db = in_memory_db().await;
 
         // Create
-        db.create_user("KEY1", "secret", "alice", false)
+        db.create_user("KEY1", "secret", "alice", false, None)
             .await
             .unwrap();
         assert_eq!(db.list_users().await.unwrap().len(), 1);

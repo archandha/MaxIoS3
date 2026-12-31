@@ -34,4 +34,5 @@ pub struct AppState {
     pub user_meta: std::sync::Arc<dyn UserMetadataEngine>,
     pub auth: SignatureValidator,
     pub key_locks: KeyLocks,
+    pub last_used: metadata::user::LastUsed,
 }

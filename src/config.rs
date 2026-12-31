@@ -17,10 +17,10 @@ pub struct Credentials {
 
 impl Credentials {
     /// Random credentials, from the random numbers of the operating system.
-    pub fn generate() -> Self {
+    pub fn generate(prefix: &str) -> Self {
         let random = || uuid::Uuid::new_v4().simple().to_string();
         Self {
-            access_key: format!("ADMIN{}", random()[..15].to_uppercase()),
+            access_key: format!("{prefix}{}", random()[..18].to_uppercase()),
             secret_key: random() + &random(),
         }
     }

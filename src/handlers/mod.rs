@@ -310,6 +310,7 @@ pub mod multipart;
 pub mod object;
 pub mod post_object;
 mod select;
+pub mod user;
 
 /// The error for a request whose time does not fit its signature.
 fn age_error(e: crate::auth::AgeError) -> S3Error {
@@ -457,8 +458,8 @@ async fn find_signer(
         .get_user(access_key)
         .await?
         .ok_or_else(|| denied("Invalid Access Key"))?;
-    if !user.is_active {
-        return Err(denied("User account is inactive"));
+    if let Some(reason) = user.refusal(chrono::Utc::now()) {
+        return Err(denied(reason));
     }
     if user.read_only && !only_reads(method, query) {
         return Err(denied("This access key is read-only"));
@@ -486,7 +487,34 @@ pub(crate) fn is_select(query: &[(String, String)]) -> bool {
         })
 }
 
+/// Checks the signature of a request, and returns it with the hash of the body
+/// it covers.
 pub async fn validate_auth(
+    state: &AppState,
+    method: &str,
+    uri: &str,
+    query: &[(String, String)],
+    headers: &axum::http::HeaderMap,
+    payload_hash: &str,
+) -> Result<(SigV4Params, String), S3Error> {
+    let valid = check_signature(state, method, uri, query, headers, payload_hash).await?;
+    note_use(state, &valid.0.access_key).await;
+    Ok(valid)
+}
+
+/// Writes down now and then that a key was used. Call it only once the
+/// signature is known to be valid.
+async fn note_use(state: &AppState, access_key: &str) {
+    let now = chrono::Utc::now();
+    if state.last_used.note(access_key, now) {
+        if let Err(error) = state.user_meta.set_last_used(access_key, now).await {
+            // No reason to refuse the request.
+            tracing::warn!(?error, "The last use of an access key could not be stored");
+        }
+    }
+}
+
+async fn check_signature(
     state: &AppState,
     method: &str,
     uri: &str,

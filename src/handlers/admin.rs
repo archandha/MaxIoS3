@@ -32,14 +32,33 @@ use std::sync::Arc;
 /// ListUsers omits it for the same reason. maxios3 offers no way to read a
 /// secret back out — a lost secret is replaced with `adduser`.
 #[derive(Serialize)]
-struct UserInfo {
+#[serde(rename_all = "camelCase")]
+pub(super) struct UserInfo {
+    /// `expired` only for a key that would work otherwise.
     status: &'static str,
-    #[serde(rename = "readOnly")]
     read_only: bool,
-    #[serde(rename = "userId")]
     user_id: String,
-    #[serde(rename = "createdAt")]
     created_at: DateTime<Utc>,
+    expires_at: Option<DateTime<Utc>>,
+    /// Accurate to some minutes. Nothing for a key that was never used.
+    last_used_at: Option<DateTime<Utc>>,
+}
+
+impl From<S3User> for UserInfo {
+    fn from(user: S3User) -> Self {
+        Self {
+            status: match (user.is_active, user.refusal(Utc::now())) {
+                (false, _) => "disabled",
+                (true, Some(_)) => "expired",
+                (true, None) => "enabled",
+            },
+            read_only: user.read_only,
+            user_id: user.user_id,
+            created_at: user.created_at,
+            expires_at: user.expires_at,
+            last_used_at: user.last_used_at,
+        }
+    }
 }
 
 // ── Request body for add_user ─────────────────────────────────────────────────
@@ -55,6 +74,16 @@ struct AddUserRequest {
     /// Left out, an existing key keeps its restriction.
     #[serde(rename = "readOnly")]
     read_only: Option<bool>,
+    /// Left out, an existing key keeps its date. `null` removes it.
+    #[serde(rename = "expiresAt", default, deserialize_with = "given")]
+    expires_at: Option<Option<DateTime<Utc>>>,
+}
+
+/// Tells `null` from a field that is not there.
+fn given<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Option<DateTime<Utc>>>, D::Error> {
+    Option::deserialize(deserializer).map(Some)
 }
 
 // ── Admin auth guard ──────────────────────────────────────────────────────────
@@ -94,7 +123,7 @@ async fn require_admin(
 
 // ── Checks ────────────────────────────────────────────────────────────────────
 
-fn invalid(message: impl Into<String>) -> S3Error {
+pub(super) fn invalid(message: impl Into<String>) -> S3Error {
     S3Error::new(
         S3ErrorCode::InvalidArgument,
         message,
@@ -106,7 +135,7 @@ fn no_such_user(message: String) -> S3Error {
     S3Error::new(S3ErrorCode::NoSuchUser, message, StatusCode::NOT_FOUND)
 }
 
-fn parameter(query: &[(String, String)], name: &str) -> Result<String, S3Error> {
+pub(super) fn parameter(query: &[(String, String)], name: &str) -> Result<String, S3Error> {
     query
         .iter()
         .find(|(known, _)| known == name)
@@ -127,16 +156,27 @@ fn check_name(what: &str, name: &str) -> Result<(), S3Error> {
 }
 
 /// Whoever sees a signed request can try out secrets at leisure.
-fn check_secret(secret: &str) -> Result<(), S3Error> {
+pub(super) fn check_secret(secret: &str) -> Result<(), S3Error> {
     if secret.chars().count() < 8 {
         return Err(invalid("The secretKey needs at least 8 characters"));
     }
     Ok(())
 }
 
+pub(super) fn no_such_key(access_key: &str) -> S3Error {
+    no_such_user(format!("No access key {access_key}"))
+}
+
+pub(super) fn check_expiry(end: Option<DateTime<Utc>>) -> Result<(), S3Error> {
+    match end {
+        Some(end) if end <= Utc::now() => Err(invalid("expiresAt must be in the future")),
+        _ => Ok(()),
+    }
+}
+
 /// One change at a time, so that two of them cannot remove the last two
 /// administrators.
-static CHANGES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+pub(super) static CHANGES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Refuses a change that would leave nobody to undo it. `after` is what becomes
 /// of the access key, or nothing if it is removed.
@@ -161,7 +201,7 @@ fn has_admin(users: &[S3User], access_key: &str, after: Option<&S3User>) -> bool
         .iter()
         .filter(|user| user.access_key != access_key)
         .chain(after)
-        .any(|user| user.user_id == "admin" && user.is_active && !user.read_only)
+        .any(S3User::is_lasting_admin)
 }
 
 // ── Handlers ──────────────────────────────────────────────────────────────────
@@ -183,23 +223,14 @@ pub async fn list_users(
         .map_err(S3Error::internal)?;
     let map: HashMap<String, UserInfo> = users
         .into_iter()
-        .map(|u| {
-            let status = if u.is_active { "enabled" } else { "disabled" };
-            let info = UserInfo {
-                status,
-                read_only: u.read_only,
-                user_id: u.user_id,
-                created_at: u.created_at,
-            };
-            (u.access_key, info)
-        })
+        .map(|user| (user.access_key.clone(), user.into()))
         .collect();
 
     Ok(axum::Json(map))
 }
 
 /// PUT /minio/v1/admin/adduser?accessKey=X
-/// Body: {"secretKey": "...", "userId": "...", "readOnly": false}
+/// Body: {"secretKey": "...", "userId": "...", "readOnly": false, "expiresAt": null}
 pub async fn add_user(
     method: axum::http::Method,
     axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
@@ -217,6 +248,7 @@ pub async fn add_user(
     check_name("accessKey", &access_key)?;
     check_name("userId", &req.user_id)?;
     check_secret(&req.secret_key)?;
+    check_expiry(req.expires_at.flatten())?;
 
     let _guard = CHANGES.lock().await;
     let existing = state.user_meta.get_user(&access_key).await?;
@@ -224,6 +256,10 @@ pub async fn add_user(
         read_only: req
             .read_only
             .unwrap_or(existing.as_ref().is_some_and(|user| user.read_only)),
+        expires_at: req
+            .expires_at
+            .unwrap_or(existing.as_ref().and_then(|user| user.expires_at)),
+        last_used_at: None,
         is_active: existing.as_ref().is_none_or(|user| user.is_active),
         access_key,
         secret_key: req.secret_key,
@@ -238,6 +274,7 @@ pub async fn add_user(
             &user.secret_key,
             &user.user_id,
             user.read_only,
+            user.expires_at,
         )
         .await?;
     tracing::info!(
@@ -245,6 +282,7 @@ pub async fn add_user(
         access_key = %user.access_key,
         user_id = %user.user_id,
         read_only = user.read_only,
+        expires_at = ?user.expires_at,
         replaced = existing.is_some(),
         "Access key set"
     );
@@ -267,7 +305,7 @@ pub async fn remove_user(
     keep_an_admin(&state, &access_key, None).await?;
     // Somebody who withdraws a key must not take a typing error for a success.
     if !state.user_meta.delete_user(&access_key).await? {
-        return Err(no_such_user(format!("No access key {access_key}")));
+        return Err(no_such_key(&access_key));
     }
     tracing::info!(by = %admin.access_key, access_key = %access_key, "Access key removed");
 
@@ -295,7 +333,7 @@ pub async fn set_user_status(
     };
 
     let _guard = CHANGES.lock().await;
-    let missing = || no_such_user(format!("No access key {access_key}"));
+    let missing = || no_such_key(&access_key);
     let mut user = state
         .user_meta
         .get_user(&access_key)
@@ -409,6 +447,21 @@ mod tests {
     }
 
     #[test]
+    fn an_expiry_can_be_kept_set_and_removed() {
+        let parse = |field: &str| {
+            let json = format!(r#"{{"secretKey":"s","userId":"alice"{field}}}"#);
+            serde_json::from_str::<AddUserRequest>(&json).map(|r| r.expires_at)
+        };
+        let time = "2030-01-01T00:00:00Z";
+        assert_eq!(parse("").unwrap(), None);
+        assert_eq!(parse(r#","expiresAt":null"#).unwrap(), Some(None));
+        let set = parse(&format!(r#","expiresAt":"{time}""#)).unwrap();
+        assert_eq!(set, Some(Some(time.parse().unwrap())));
+        assert!(parse(r#","expiresAt":"tomorrow""#).is_err());
+        assert!(check_expiry(Some(Utc::now())).is_err() && check_expiry(None).is_ok());
+    }
+
+    #[test]
     fn a_misspelt_restriction_is_refused() {
         let parse = |field: &str| {
             let json = format!(r#"{{"secretKey":"s","userId":"alice","{field}":true}}"#);
@@ -461,6 +514,8 @@ mod tests {
             user_id: id.into(),
             is_active,
             read_only,
+            expires_at: None,
+            last_used_at: None,
             created_at: Utc::now(),
         };
         let admin = user("root", "admin", true, false);
@@ -479,7 +534,11 @@ mod tests {
         }
         assert!(has_admin(&users, "root", Some(&admin)));
         assert!(has_admin(&users, "alice", None));
-        users.push(user("root2", "admin", true, false));
+        let mut temporary = user("root2", "admin", true, false);
+        temporary.expires_at = Some(Utc::now() + chrono::Duration::days(1));
+        users.push(temporary);
+        assert!(!has_admin(&users, "root", None));
+        users.push(user("root3", "admin", true, false));
         assert!(has_admin(&users, "root", None));
     }
 
@@ -492,6 +551,8 @@ mod tests {
             read_only: false,
             user_id: "alice".into(),
             created_at: Utc::now(),
+            expires_at: None,
+            last_used_at: None,
         };
         let json = serde_json::to_value(&info).unwrap();
         assert!(json.get("userId").is_some(), "expected userId");
@@ -515,6 +576,8 @@ mod tests {
             read_only: false,
             user_id: "u".into(),
             created_at: Utc::now(),
+            expires_at: None,
+            last_used_at: None,
         };
         let json = serde_json::to_value(&info).unwrap();
         assert_eq!(json["status"], "enabled");
@@ -527,6 +590,8 @@ mod tests {
             read_only: true,
             user_id: "u".into(),
             created_at: Utc::now(),
+            expires_at: None,
+            last_used_at: None,
         };
         let json = serde_json::to_value(&info).unwrap();
         assert_eq!(json["status"], "disabled");

@@ -77,6 +77,7 @@ async fn main() -> anyhow::Result<()> {
         user_meta,
         auth,
         key_locks: Default::default(),
+        last_used: Default::default(),
     });
 
     // Spawn background Garbage Collection task
@@ -129,6 +130,13 @@ async fn main() -> anyhow::Result<()> {
         .route("/minio/v1/admin/adduser",     put(handlers::admin::add_user))
         .route("/minio/v1/admin/removeuser",  delete(handlers::admin::remove_user))
         .route("/minio/v1/admin/setuserinfo", put(handlers::admin::set_user_status))
+        .route(
+            "/minio/v1/user/keys",
+            get(handlers::user::list_keys)
+                .post(handlers::user::create_key)
+                .put(handlers::user::change_secret)
+                .delete(handlers::user::remove_key),
+        )
         .route("/minio/v1/admin/listbuckets", get(handlers::admin::list_buckets))
         .route("/minio/v1/admin/setbucketowner", put(handlers::admin::set_bucket_owner))
         .route("/", get(handlers::bucket::list_buckets))

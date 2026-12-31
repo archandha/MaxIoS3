@@ -757,6 +757,56 @@ want_status "taking it back" 200 "$(manage PUT "setbucketowner?bucket=$MOVED&use
 s3 s3 rb --force "s3://$MOVED" >/dev/null
 ok "an administrator can hand a bucket over, and the former owner loses it"
 
+step "Managing one's own access keys"
+want_status "adding a user" 200 "$(admin PUT adduser -d '{"secretKey":"smoke-other-secret","userId":"other"}')"
+KEY=$OTHER SECRET=smoke-other-secret
+keys() { # method, query, curl arguments; signed with $KEY and $SECRET
+	curl -s -o "$WORK/key.txt" -w '%{http_code}' --aws-sigv4 "aws:amz:${AWS_DEFAULT_REGION:-us-east-1}:s3" --user "$KEY:$SECRET" \
+		-H "x-amz-content-sha256: UNSIGNED-PAYLOAD" -X "$1" "${@:3}" "$ENDPOINT/minio/v1/user/keys$2"
+}
+answer() { python3 -c 'import json, sys; print(eval("d" + sys.argv[2], {"d": json.load(open(sys.argv[1]))}))' "$WORK/key.txt" "$1"; }
+in_seconds() { python3 -c 'import datetime as d, sys; print((d.datetime.now(d.timezone.utc) + d.timedelta(seconds=int(sys.argv[1]))).isoformat())' "$1"; }
+want_status "creating a key" 200 "$(keys POST "")"
+second=$(answer '["accessKey"]') second_secret=$(answer '["secretKey"]')
+want_status "creating a read-only key" 200 "$(keys POST "" -d '{"readOnly":true}')"
+reader=$(answer '["accessKey"]') reader_secret=$(answer '["secretKey"]')
+want_status "creating a temporary key" 200 "$(keys POST "" -d "{\"expiresAt\":\"$(in_seconds 6)\"}")"
+short=$(answer '["accessKey"]') short_secret=$(answer '["secretKey"]')
+want_status "a date in the past" 400 "$(keys POST "" -d '{"expiresAt":"2020-01-01T00:00:00Z"}')"
+want_status "a key for somebody else" 400 "$(keys POST "" -d '{"userId":"admin"}')"
+want_status "the temporary key works" 200 "$(KEY=$short SECRET=$short_secret keys GET "")"
+[ "$(answer '.__len__()')" = 4 ] || fail "expected four keys: $(cat "$WORK/key.txt")"
+grep -q "$AWS_ACCESS_KEY_ID\|ecret" "$WORK/key.txt" && fail "the list shows too much: $(cat "$WORK/key.txt")"
+# A restricted key must not get rid of its restriction.
+for key in "$reader $reader_secret" "$short $short_secret"; do
+	read -r KEY SECRET <<< "$key"
+	want_status "restricted: creating a key" 403 "$(keys POST "")"
+	want_status "restricted: posing as S3 Select" 403 "$(keys POST "?select=")"
+	want_status "restricted: changing a secret" 403 "$(keys PUT "?accessKey=$OTHER" -d '{"secretKey":"stolen-secret"}')"
+	want_status "restricted: removing a key" 403 "$(keys DELETE "?accessKey=$OTHER")"
+done
+KEY=$second SECRET=$second_secret
+want_status "changing the secret of somebody else" 404 "$(keys PUT "?accessKey=$AWS_ACCESS_KEY_ID" -d '{"secretKey":"stolen-secret"}')"
+want_status "removing the key of somebody else" 404 "$(keys DELETE "?accessKey=$AWS_ACCESS_KEY_ID")"
+want_status "removing oneself" 409 "$(keys DELETE "?accessKey=$second")"
+want_status "a secret of one's choice" 200 "$(keys PUT "?accessKey=$second" -d '{"secretKey":"smoke-second-secret"}')"
+want_status "the former secret" 403 "$(keys GET "")"
+SECRET=smoke-second-secret
+want_status "the new secret" 200 "$(keys GET "")"
+want_status "removing another key" 204 "$(keys DELETE "?accessKey=$OTHER")"
+ok "users create, renew and remove their own keys, and only those"
+want_status "listing all keys" 200 "$(manage GET listusers)"
+used() { python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))[sys.argv[2]]["lastUsedAt"] is not None)' "$WORK/admin.txt" "$1"; }
+[ "$(used "$second")" = True ] || fail "the last use is missing: $(cat "$WORK/admin.txt")"
+sleep 6
+want_status "the temporary key after its end" 403 "$(KEY=$short SECRET=$short_secret keys GET "")"
+manage GET listusers >/dev/null
+grep -q '"expired"' "$WORK/admin.txt" || fail "the key is not listed as expired"
+want_status "extending it" 200 "$(manage PUT "adduser?accessKey=$short" -d "{\"secretKey\":\"$short_secret\",\"userId\":\"other\",\"expiresAt\":null}")"
+want_status "the extended key" 200 "$(KEY=$short SECRET=$short_secret keys GET "")"
+for key in "$second" "$reader" "$short"; do want_status "removing $key" 204 "$(manage DELETE "removeuser?accessKey=$key")"; done
+ok "a key stops working when it expires, and its last use is known"
+
 step "Mistakes in the user management"
 want_status "removing a missing key" 404 "$(admin DELETE removeuser)"
 want_status "disabling a missing key" 404 "$(manage PUT "setuserinfo?accessKey=$OTHER&status=disabled")"

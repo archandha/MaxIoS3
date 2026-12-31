@@ -42,27 +42,28 @@ pub async fn ensure_admin(
         }
         let current = users.get_user(&admin.access_key).await?;
         if !current.is_some_and(|u| {
-            u.secret_key == admin.secret_key && u.user_id == "admin" && !u.read_only
+            u.secret_key == admin.secret_key
+                && u.user_id == "admin"
+                && !u.read_only
+                && u.expires_at.is_none()
         }) {
             users
-                .create_user(&admin.access_key, &admin.secret_key, "admin", false)
+                .create_user(&admin.access_key, &admin.secret_key, "admin", false, None)
                 .await?;
         }
         users.set_user_active(&admin.access_key, true).await?;
         return Ok(None);
     }
 
-    let somebody = users
-        .list_users()
-        .await?
-        .iter()
-        .any(|u| u.user_id == "admin" && !u.read_only && u.access_key != EXAMPLE.0);
+    let somebody = users.list_users().await?.iter().any(|u| {
+        u.user_id == "admin" && !u.read_only && u.expires_at.is_none() && u.access_key != EXAMPLE.0
+    });
     if somebody {
         return Ok(None);
     }
-    let admin = Credentials::generate();
+    let admin = Credentials::generate("ADMIN");
     users
-        .create_user(&admin.access_key, &admin.secret_key, "admin", false)
+        .create_user(&admin.access_key, &admin.secret_key, "admin", false, None)
         .await?;
     Ok(Some(admin))
 }
@@ -95,7 +96,7 @@ mod tests {
         assert!(may_sign_in(&db, &admin.access_key, &admin.secret_key).await);
         assert!(ensure_admin(&db, None).await.unwrap().is_none());
         assert_eq!(db.list_users().await.unwrap().len(), 1);
-        assert_ne!(admin.secret_key, Credentials::generate().secret_key);
+        assert_ne!(admin.secret_key, Credentials::generate("ADMIN").secret_key);
     }
 
     #[tokio::test]
@@ -116,7 +117,7 @@ mod tests {
     #[tokio::test]
     async fn the_well_known_account_is_disabled_and_replaced() {
         let db = db().await;
-        db.create_user(EXAMPLE.0, EXAMPLE.1, "admin", false)
+        db.create_user(EXAMPLE.0, EXAMPLE.1, "admin", false, None)
             .await
             .unwrap();
         assert!(ensure_admin(&db, None).await.unwrap().is_some());
@@ -128,7 +129,7 @@ mod tests {
         assert!(may_sign_in(&db, EXAMPLE.0, EXAMPLE.1).await);
 
         // With a secret of its own the account is as good as any.
-        db.create_user(EXAMPLE.0, "changed", "admin", false)
+        db.create_user(EXAMPLE.0, "changed", "admin", false, None)
             .await
             .unwrap();
         ensure_admin(&db, None).await.unwrap();
