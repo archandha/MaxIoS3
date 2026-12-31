@@ -807,6 +807,66 @@ want_status "the extended key" 200 "$(KEY=$short SECRET=$short_secret keys GET "
 for key in "$second" "$reader" "$short"; do want_status "removing $key" 204 "$(manage DELETE "removeuser?accessKey=$key")"; done
 ok "a key stops working when it expires, and its last use is known"
 
+step "Policies of users and groups"
+KEY=smokeworker SECRET=smoke-worker-secret
+worker() { # method, path with query, curl arguments; signed with $KEY and $SECRET
+	curl -s -o "$WORK/worker.txt" -w '%{http_code}' --aws-sigv4 "aws:amz:${AWS_DEFAULT_REGION:-us-east-1}:s3" --user "$KEY:$SECRET" \
+		-H "x-amz-content-sha256: UNSIGNED-PAYLOAD" -X "$1" "${@:3}" "$ENDPOINT/$2"
+}
+manage_object() { (KEY=$AWS_ACCESS_KEY_ID SECRET=$AWS_SECRET_ACCESS_KEY; worker "$@"); }
+policy() { # effect, action, resource
+	printf '{"Version":"2012-10-17","Statement":[{"Effect":"%s","Action":%s,"Resource":"%s"}]}' "$@"
+}
+want_status "adding the worker" 200 "$(manage PUT "adduser?accessKey=$KEY" -d "{\"secretKey\":\"$SECRET\",\"userId\":\"worker\"}")"
+want_status "a bucket of the administrator" 200 "$(manage_object PUT smoke-shared)"
+want_status "an object of the administrator" 200 "$(manage_object PUT smoke-shared/report -d content)"
+want_status "reading it without permission" 403 "$(worker GET smoke-shared/report)"
+want_status "a group that may read" 200 "$(manage PUT "setgroup?name=readers" \
+	-d "{\"members\":[\"worker\"],\"policy\":$(policy Allow '["s3:GetObject","s3:ListBucket"]' 'arn:aws:s3:::smoke-shared*')}")"
+want_status "reading as a member" 200 "$(worker GET smoke-shared/report)"
+want_status "listing as a member" 200 "$(worker GET smoke-shared)"
+want_status "writing as a member" 403 "$(worker PUT smoke-shared/report -d changed)"
+want_status "an own bucket" 200 "$(worker PUT smoke-worker)"
+want_status "a policy that denies" 200 "$(manage PUT "userpolicy?userId=worker" -d "$(policy Deny '["s3:CreateBucket","s3:DeleteObject","s3:*BucketPolicy"]' '*')")"
+want_status "another bucket" 403 "$(worker PUT smoke-worker2)"
+want_status "writing to the own bucket" 200 "$(worker PUT smoke-worker/k -d content)"
+want_status "deleting there" 403 "$(worker DELETE smoke-worker/k)"
+want_status "changing the policy of the own bucket" 403 "$(worker PUT "smoke-worker?policy=" -d '{}')"
+want_status "changing one's own policy" 403 "$(worker DELETE "minio/v1/admin/userpolicy?userId=worker")"
+want_status "reading the policy" 200 "$(manage GET "userpolicy?userId=worker")"
+grep -q '"groups":\["readers"\]' "$WORK/admin.txt" || fail "unexpected answer: $(cat "$WORK/admin.txt")"
+ok "policies of users and groups allow and deny"
+want_status "a partial administrator" 200 "$(manage PUT "userpolicy?userId=worker" \
+	-d "$(policy Allow '["admin:ListUsers","admin:CreateUser","admin:DeleteUser"]' 'arn:aws:iam:::user/team-*')")"
+want_status "creating a user of the team" 200 "$(worker PUT "minio/v1/admin/adduser?accessKey=team1" -d '{"secretKey":"team-secret","userId":"team-a"}')"
+want_status "listing users" 200 "$(worker GET minio/v1/admin/listusers)"
+grep -q team1 "$WORK/worker.txt" || fail "the user is missing: $(cat "$WORK/worker.txt")"
+grep -q "$AWS_ACCESS_KEY_ID" "$WORK/worker.txt" && fail "the list shows other users: $(cat "$WORK/worker.txt")"
+for request in "PUT adduser?accessKey=x {\"secretKey\":\"team-secret\",\"userId\":\"admin\"}" \
+	"PUT adduser?accessKey=x {\"secretKey\":\"team-secret\",\"userId\":\"worker\"}" \
+	"PUT adduser?accessKey=$AWS_ACCESS_KEY_ID {\"secretKey\":\"team-secret\",\"userId\":\"team-a\"}" \
+	"DELETE removeuser?accessKey=$AWS_ACCESS_KEY_ID {}" \
+	"PUT setuserinfo?accessKey=team1&status=disabled {}" \
+	"PUT setbucketowner?bucket=smoke-shared&userId=worker {}" \
+	"PUT userpolicy?userId=worker $(policy Allow '"admin:*"' '*')" \
+	"PUT setgroup?name=readers {\"members\":[]}" "DELETE removegroup?name=readers {}" "GET listgroups {}"; do
+	read -r method path body <<< "$request"
+	want_status "partial administrator: $method $path" 403 "$(worker "$method" "minio/v1/admin/$path" -d "$body")"
+done
+want_status "allowing everything" 200 "$(manage PUT "userpolicy?userId=worker" -d "$(policy Allow '"admin:*"' '*')")"
+want_status "becoming a full administrator" 403 "$(worker PUT "minio/v1/admin/adduser?accessKey=x" -d '{"secretKey":"team-secret","userId":"admin"}')"
+want_status "removing the user of the team" 204 "$(worker DELETE "minio/v1/admin/removeuser?accessKey=team1")"
+ok "a partial administrator cannot become a full one"
+want_status "an unknown action" 400 "$(manage PUT "userpolicy?userId=worker" -d "$(policy Deny '"s3:DeleteObjekt"' '*')")"
+want_status "a policy for administrators" 400 "$(manage PUT "userpolicy?userId=admin" -d "$(policy Deny '"s3:*"' '*')")"
+want_status "a policy for nobody" 404 "$(manage PUT "userpolicy?userId=nobody" -d "$(policy Deny '"s3:*"' '*')")"
+want_status "removing the group" 204 "$(manage DELETE "removegroup?name=readers")"
+want_status "reading without the group" 403 "$(worker GET smoke-shared/report)"
+want_status "removing the policy" 204 "$(manage DELETE "userpolicy?userId=worker")"
+for path in smoke-worker/k smoke-worker; do want_status "removing $path" 204 "$(worker DELETE "$path")"; done
+for path in smoke-shared/report smoke-shared; do want_status "removing $path" 204 "$(manage_object DELETE "$path")"; done
+want_status "removing the worker" 204 "$(manage DELETE "removeuser?accessKey=$KEY")"
+
 step "Mistakes in the user management"
 want_status "removing a missing key" 404 "$(admin DELETE removeuser)"
 want_status "disabling a missing key" 404 "$(manage PUT "setuserinfo?accessKey=$OTHER&status=disabled")"

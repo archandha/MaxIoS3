@@ -194,6 +194,8 @@ impl SqliteMetadata {
         .execute(&pool)
         .await?;
 
+        Self::create_access_tables(&pool).await?;
+
         Ok(Self { pool })
     }
 }
@@ -564,6 +566,8 @@ impl MultipartMetadataEngine for SqliteMetadata {
         Ok(rows.into_iter().map(|r| r.get("upload_id")).collect())
     }
 }
+
+crate::metadata::access::impl_access!(SqliteMetadata, sqlx::SqlitePool);
 
 #[async_trait]
 impl UserMetadataEngine for SqliteMetadata {

@@ -183,11 +183,22 @@ impl PolicyEvaluator {
     }
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum PolicyResult {
     Allow,
     Deny,
     Default,
+}
+
+impl PolicyResult {
+    /// What two policies say together. A refusal wins.
+    pub fn and(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Deny, _) | (_, Self::Deny) => Self::Deny,
+            (Self::Allow, _) | (_, Self::Allow) => Self::Allow,
+            _ => Self::Default,
+        }
+    }
 }
 
 #[cfg(test)]

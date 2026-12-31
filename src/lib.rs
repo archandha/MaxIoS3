@@ -19,8 +19,8 @@ pub use config::{Config, Credentials};
 pub use error::{S3Error, S3ErrorCode};
 pub use key_locks::KeyLocks;
 pub use metadata::{
-    BucketMetadataEngine, MultipartMetadataEngine, MultipartPart, MultipartUpload,
-    PostgresMetadata, S3BucketMetadata, S3ObjectMetadata, S3User, SqliteMetadata,
+    AccessMetadataEngine, BucketMetadataEngine, MultipartMetadataEngine, MultipartPart,
+    MultipartUpload, PostgresMetadata, S3BucketMetadata, S3ObjectMetadata, S3User, SqliteMetadata,
     UserMetadataEngine,
 };
 pub use secrets::{EncryptedUsers, MasterKey};
@@ -32,6 +32,7 @@ pub struct AppState {
     pub bucket_meta: std::sync::Arc<dyn BucketMetadataEngine>,
     pub multipart_meta: std::sync::Arc<dyn MultipartMetadataEngine>,
     pub user_meta: std::sync::Arc<dyn UserMetadataEngine>,
+    pub access_meta: std::sync::Arc<dyn AccessMetadataEngine>,
     pub auth: SignatureValidator,
     pub key_locks: KeyLocks,
     pub last_used: metadata::user::LastUsed,

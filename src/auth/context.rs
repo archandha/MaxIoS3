@@ -80,6 +80,12 @@ tokio::task_local! {
 }
 
 impl RequestContext {
+    #[cfg(test)]
+    pub fn for_tests() -> Self {
+        let (uri, headers) = (Default::default(), Default::default());
+        Self::new(&Default::default(), [192, 0, 2, 1].into(), &uri, &headers).unwrap()
+    }
+
     /// The context of the request this task is working on.
     ///
     /// It is not handed from function to function, so that no handler can
