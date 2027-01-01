@@ -117,6 +117,9 @@ impl SqliteMetadata {
                 read_only BOOLEAN NOT NULL DEFAULT 0,
                 expires_at DATETIME,
                 last_used_at DATETIME,
+                created_by TEXT,
+                secret_changed_at DATETIME,
+                secret_changed_by TEXT,
                 created_at DATETIME DEFAULT CURRENT_TIMESTAMP
             )",
         )
@@ -127,8 +130,14 @@ impl SqliteMetadata {
             .execute(&pool)
             .await;
 
-        for column in ["expires_at", "last_used_at"] {
-            let sql = format!("ALTER TABLE users ADD COLUMN {column} DATETIME");
+        for column in [
+            "expires_at DATETIME",
+            "last_used_at DATETIME",
+            "created_by TEXT",
+            "secret_changed_at DATETIME",
+            "secret_changed_by TEXT",
+        ] {
+            let sql = format!("ALTER TABLE users ADD COLUMN {column}");
             let _ = sqlx::query(sqlx::AssertSqlSafe(sql)).execute(&pool).await;
         }
 
@@ -573,7 +582,8 @@ crate::metadata::access::impl_access!(SqliteMetadata, sqlx::SqlitePool);
 impl UserMetadataEngine for SqliteMetadata {
     async fn get_user(&self, access_key: &str) -> Result<Option<S3User>> {
         let row = sqlx::query_as::<_, S3User>(
-            "SELECT access_key, secret_key, user_id, is_active, read_only, expires_at, last_used_at, created_at FROM users WHERE access_key = ?"
+            "SELECT access_key, secret_key, user_id, is_active, read_only, expires_at, last_used_at,
+                    created_by, secret_changed_at, secret_changed_by, created_at FROM users WHERE access_key = ?"
         )
         .bind(access_key)
         .fetch_optional(&self.pool)
@@ -588,21 +598,26 @@ impl UserMetadataEngine for SqliteMetadata {
         user_id: &str,
         read_only: bool,
         expires_at: Option<chrono::DateTime<chrono::Utc>>,
+        by: Option<&str>,
     ) -> Result<()> {
         sqlx::query(
-            "INSERT INTO users (access_key, secret_key, user_id, read_only, expires_at)
-             VALUES (?, ?, ?, ?, ?)
+            "INSERT INTO users (access_key, secret_key, user_id, read_only, expires_at, created_by)
+             VALUES (?, ?, ?, ?, ?, ?)
              ON CONFLICT (access_key) DO UPDATE SET
                 secret_key = excluded.secret_key,
                 user_id = excluded.user_id,
                 read_only = excluded.read_only,
-                expires_at = excluded.expires_at",
+                expires_at = excluded.expires_at,
+                secret_changed_by = COALESCE(excluded.created_by, users.secret_changed_by),
+                secret_changed_at = CASE WHEN excluded.created_by IS NULL
+                    THEN users.secret_changed_at ELSE CURRENT_TIMESTAMP END",
         )
         .bind(access_key)
         .bind(secret_key)
         .bind(user_id)
         .bind(read_only)
         .bind(expires_at)
+        .bind(by)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -610,7 +625,8 @@ impl UserMetadataEngine for SqliteMetadata {
 
     async fn list_users(&self) -> Result<Vec<crate::metadata::user::S3User>> {
         let rows = sqlx::query_as::<_, crate::metadata::user::S3User>(
-            "SELECT access_key, secret_key, user_id, is_active, read_only, expires_at, last_used_at, created_at FROM users",
+            "SELECT access_key, secret_key, user_id, is_active, read_only, expires_at, last_used_at,
+                    created_by, secret_changed_at, secret_changed_by, created_at FROM users",
         )
         .fetch_all(&self.pool)
         .await?;
@@ -628,6 +644,14 @@ impl UserMetadataEngine for SqliteMetadata {
             .execute(&self.pool)
             .await?;
         Ok(())
+    }
+
+    async fn disable_keys_of(&self, user_id: &str) -> Result<Vec<String>> {
+        let sql = "UPDATE users SET is_active = false WHERE user_id = $1 RETURNING access_key";
+        Ok(sqlx::query_scalar(sql)
+            .bind(user_id)
+            .fetch_all(&self.pool)
+            .await?)
     }
 
     async fn delete_user(&self, access_key: &str) -> Result<bool> {
@@ -765,7 +789,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let url = format!("sqlite://{}", dir.path().join("old.db").display());
         let old = SqliteMetadata::new(&url).await.unwrap();
-        old.create_user("KEY1", "secret", "alice", false, None)
+        old.create_user("KEY1", "secret", "alice", false, None, None)
             .await
             .unwrap();
         sqlx::query("INSERT INTO buckets (name, owner) VALUES ('kept', 'KEY1'), ('lost', 'GONE')")
@@ -790,10 +814,10 @@ mod tests {
     #[tokio::test]
     async fn test_list_users_returns_created_user() {
         let db = in_memory_db().await;
-        db.create_user("KEY1", "secret1", "alice", false, None)
+        db.create_user("KEY1", "secret1", "alice", false, None, None)
             .await
             .unwrap();
-        db.create_user("KEY2", "secret2", "bob", false, None)
+        db.create_user("KEY2", "secret2", "bob", false, None, None)
             .await
             .unwrap();
 
@@ -807,7 +831,7 @@ mod tests {
     #[tokio::test]
     async fn test_delete_user_removes_it() {
         let db = in_memory_db().await;
-        db.create_user("KEY1", "secret", "alice", false, None)
+        db.create_user("KEY1", "secret", "alice", false, None, None)
             .await
             .unwrap();
         assert!(db.get_user("KEY1").await.unwrap().is_some());
@@ -827,7 +851,7 @@ mod tests {
     #[tokio::test]
     async fn test_set_user_active_disables_user() {
         let db = in_memory_db().await;
-        db.create_user("KEY1", "secret", "alice", false, None)
+        db.create_user("KEY1", "secret", "alice", false, None, None)
             .await
             .unwrap();
 
@@ -839,7 +863,7 @@ mod tests {
     #[tokio::test]
     async fn test_set_user_active_re_enables_user() {
         let db = in_memory_db().await;
-        db.create_user("KEY1", "secret", "alice", false, None)
+        db.create_user("KEY1", "secret", "alice", false, None, None)
             .await
             .unwrap();
         db.set_user_active("KEY1", false).await.unwrap();
@@ -854,7 +878,7 @@ mod tests {
         let db = in_memory_db().await;
 
         // Create
-        db.create_user("KEY1", "secret", "alice", false, None)
+        db.create_user("KEY1", "secret", "alice", false, None, None)
             .await
             .unwrap();
         assert_eq!(db.list_users().await.unwrap().len(), 1);

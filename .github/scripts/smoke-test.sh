@@ -776,7 +776,7 @@ want_status "a date in the past" 400 "$(keys POST "" -d '{"expiresAt":"2020-01-0
 want_status "a key for somebody else" 400 "$(keys POST "" -d '{"userId":"admin"}')"
 want_status "the temporary key works" 200 "$(KEY=$short SECRET=$short_secret keys GET "")"
 [ "$(answer '.__len__()')" = 4 ] || fail "expected four keys: $(cat "$WORK/key.txt")"
-grep -q "$AWS_ACCESS_KEY_ID\|ecret" "$WORK/key.txt" && fail "the list shows too much: $(cat "$WORK/key.txt")"
+grep -q "$AWS_ACCESS_KEY_ID\|secretKey\|$second_secret\|$SECRET" "$WORK/key.txt" && fail "the list shows too much: $(cat "$WORK/key.txt")"
 # A restricted key must not get rid of its restriction.
 for key in "$reader $reader_secret" "$short $short_secret"; do
 	read -r KEY SECRET <<< "$key"
@@ -897,6 +897,40 @@ want_status "an object without a limit" 200 "$(worker PUT smoke-limited/a -T "$W
 for path in smoke-limited/a smoke-limited/b smoke-limited; do want_status "removing $path" 204 "$(worker DELETE "$path")"; done
 want_status "removing the user" 204 "$(manage DELETE "removeuser?accessKey=$KEY")"
 ok "storage and buckets of a user are limited"
+
+step "Withdrawing all keys of a user"
+KEY=smokeleaked SECRET=smoke-leaked-secret
+want_status "adding the user" 200 "$(manage PUT "adduser?accessKey=$KEY" -d "{\"secretKey\":\"$SECRET\",\"userId\":\"leaked\"}")"
+want_status "another key of the user" 200 "$(manage PUT "adduser?accessKey=smokeleaked2" -d '{"secretKey":"smoke-leaked-secret2","userId":"leaked"}')"
+want_status "a policy against own keys" 200 "$(manage PUT "userpolicy?userId=leaked" -d "$(policy Deny '"user:ManageKeys"' '*')")"
+want_status "forbidden: creating a key" 403 "$(worker POST minio/v1/user/keys)"
+want_status "forbidden: changing a secret" 403 "$(worker PUT "minio/v1/user/keys?accessKey=$KEY")"
+want_status "forbidden: removing a key" 403 "$(worker DELETE "minio/v1/user/keys?accessKey=smokeleaked2")"
+want_status "listing keys all the same" 200 "$(worker GET minio/v1/user/keys)"
+grep -q "$AWS_ACCESS_KEY_ID" "$WORK/worker.txt" && fail "the user sees the key of the administrator: $(cat "$WORK/worker.txt")"
+want_status "removing the policy" 204 "$(manage DELETE "userpolicy?userId=leaked")"
+want_status "creating a key" 200 "$(worker POST minio/v1/user/keys)"
+planted=$(python3 -c 'import json, sys; d = json.load(open(sys.argv[1])); print(d["accessKey"], d["secretKey"])' "$WORK/worker.txt")
+want_status "taking over the other key" 200 "$(worker PUT "minio/v1/user/keys?accessKey=smokeleaked2" -d '{"secretKey":"smoke-stolen-secret"}')"
+want_status "listing users" 200 "$(manage GET listusers)"
+python3 - "$WORK/admin.txt" "$AWS_ACCESS_KEY_ID" ${planted% *} <<-'PY' || fail "the changes are not recorded: $(cat "$WORK/admin.txt")"
+	import json, sys
+	keys, admin, planted = json.load(open(sys.argv[1])), sys.argv[2], sys.argv[3]
+	old, new = keys["smokeleaked2"], keys[planted]
+	assert old["createdBy"] == admin and old["secretChangedBy"] == "smokeleaked" and old["secretChangedAt"]
+	assert new["createdBy"] == "smokeleaked" and not new["secretChangedAt"]
+PY
+want_status "enabling all keys" 400 "$(manage PUT "setuserinfo?userId=leaked&status=enabled")"
+want_status "disabling all administrators" 409 "$(manage PUT "setuserinfo?userId=admin&status=disabled")"
+want_status "disabling nobody" 404 "$(manage PUT "setuserinfo?userId=nobody&status=disabled")"
+want_status "disabling all keys" 200 "$(manage PUT "setuserinfo?userId=leaked&status=disabled")"
+for key in "$KEY $SECRET" "smokeleaked2 smoke-stolen-secret" "$planted"; do
+	read -r name secret <<< "$key"
+	want_status "using $name" 403 "$(KEY=$name SECRET=$secret worker GET "")"
+	want_status "creating a key with $name" 403 "$(KEY=$name SECRET=$secret worker POST minio/v1/user/keys)"
+	want_status "removing $name" 204 "$(manage DELETE "removeuser?accessKey=$name")"
+done
+ok "a user can be shut out at once, whatever keys they have"
 
 step "Mistakes in the user management"
 want_status "removing a missing key" 404 "$(admin DELETE removeuser)"

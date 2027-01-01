@@ -20,6 +20,11 @@ pub struct S3User {
     pub expires_at: Option<DateTime<Utc>>,
     /// Only accurate to some minutes, see `LastUsed`.
     pub last_used_at: Option<DateTime<Utc>>,
+    /// The access key that created this one. Nothing for the configuration.
+    pub created_by: Option<String>,
+    /// When the secret was last replaced, and with which access key.
+    pub secret_changed_at: Option<DateTime<Utc>>,
+    pub secret_changed_by: Option<String>,
     pub created_at: DateTime<Utc>,
 }
 
@@ -66,6 +71,8 @@ impl LastUsed {
 pub trait UserMetadataEngine: Send + Sync {
     async fn get_user(&self, access_key: &str) -> Result<Option<S3User>>;
     /// Creates or replaces an access key. Whether it is enabled stays as it is.
+    /// Creates a key or replaces what is known about it. `by` is the access key
+    /// that sets a new secret, if it is a new one.
     async fn create_user(
         &self,
         access_key: &str,
@@ -73,7 +80,10 @@ pub trait UserMetadataEngine: Send + Sync {
         user_id: &str,
         read_only: bool,
         expires_at: Option<DateTime<Utc>>,
+        by: Option<&str>,
     ) -> Result<()>;
+    /// Disables all keys of a user, and returns them.
+    async fn disable_keys_of(&self, user_id: &str) -> Result<Vec<String>>;
     async fn set_last_used(&self, access_key: &str, time: DateTime<Utc>) -> Result<()>;
     async fn list_users(&self) -> Result<Vec<S3User>>;
     /// Returns whether the access key existed.
@@ -97,6 +107,9 @@ mod tests {
             read_only: false,
             expires_at: None,
             last_used_at: None,
+            created_by: None,
+            secret_changed_at: None,
+            secret_changed_by: None,
             created_at: now,
         };
         assert!(key.refusal(now).is_none() && key.is_lasting_admin());

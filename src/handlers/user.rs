@@ -7,9 +7,10 @@
 //!   DELETE /minio/v1/user/keys?accessKey=X   — remove it
 
 use super::admin::{
-    check_expiry, check_secret, invalid, no_such_key, parameter, UserInfo, CHANGES,
+    check_expiry, check_secret, hide_others, invalid, no_such_key, parameter, UserInfo, CHANGES,
 };
 use super::validate_auth;
+use crate::auth::{context::RequestContext, identity::MANAGE_KEYS, policy::PolicyResult};
 use crate::{AppState, Credentials, S3Error, S3ErrorCode, S3User};
 use axum::{
     extract::{OriginalUri, Query, State},
@@ -70,6 +71,15 @@ async fn signer(state: &AppState, access_key: &str) -> Result<S3User, S3Error> {
 async fn manager(state: &AppState, access_key: &str) -> Result<S3User, S3Error> {
     let user = signer(state, access_key).await?;
     may_manage(&user).map_err(denied)?;
+    let result = super::policies_of(state, &user.user_id).await?.evaluate(
+        &user.user_id,
+        MANAGE_KEYS,
+        &format!("arn:aws:iam:::user/{}", user.user_id),
+        &RequestContext::current()?,
+    );
+    if result == PolicyResult::Deny {
+        return Err(denied("A policy forbids this user to manage access keys"));
+    }
     Ok(user)
 }
 
@@ -116,11 +126,12 @@ pub async fn list_keys(
         validate_auth(&state, method.as_str(), uri.path(), &query, &headers, HASH).await?;
     let caller = signer(&state, &params.access_key).await?;
     let users = state.user_meta.list_users().await?;
-    let keys: BTreeMap<String, UserInfo> = users
+    let mut keys: BTreeMap<String, UserInfo> = users
         .into_iter()
         .filter(|key| key.user_id == caller.user_id)
         .map(|key| (key.access_key.clone(), key.into()))
         .collect();
+    hide_others(&mut keys);
     Ok(axum::Json(keys))
 }
 
@@ -160,6 +171,7 @@ pub async fn create_key(
             &caller.user_id,
             new.read_only,
             new.expires_at,
+            Some(&caller.access_key),
         )
         .await?;
     tracing::info!(
@@ -210,6 +222,7 @@ pub async fn change_secret(
             &key.user_id,
             key.read_only,
             key.expires_at,
+            (secret != key.secret_key).then_some(&caller.access_key),
         )
         .await?;
     tracing::info!(by = %caller.access_key, access_key = %key.access_key, "Secret changed by its user");
@@ -263,6 +276,9 @@ mod tests {
             read_only,
             expires_at,
             last_used_at: None,
+            created_by: None,
+            secret_changed_at: None,
+            secret_changed_by: None,
             created_at: Utc::now(),
         };
         let later = Some(Utc::now() + chrono::Duration::days(1));
