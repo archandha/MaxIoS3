@@ -85,6 +85,7 @@ impl EncryptedUsers {
                             &user.user_id,
                             user.read_only,
                             user.expires_at,
+                            None,
                         )
                         .await?;
                     changed += 1;
@@ -105,6 +106,7 @@ impl EncryptedUsers {
                     &user.user_id,
                     user.read_only,
                     user.expires_at,
+                    None,
                 )
                 .await?;
             changed += 1;
@@ -150,6 +152,7 @@ impl UserMetadataEngine for EncryptedUsers {
         user_id: &str,
         read_only: bool,
         expires_at: Option<DateTime<Utc>>,
+        by: Option<&str>,
     ) -> Result<()> {
         let stored = match &self.key {
             Some(key) => key.encrypt(access_key, secret_key)?,
@@ -160,7 +163,7 @@ impl UserMetadataEngine for EncryptedUsers {
             None => secret_key.to_string(),
         };
         self.inner
-            .create_user(access_key, &stored, user_id, read_only, expires_at)
+            .create_user(access_key, &stored, user_id, read_only, expires_at, by)
             .await
     }
 
@@ -171,6 +174,10 @@ impl UserMetadataEngine for EncryptedUsers {
 
     async fn set_last_used(&self, access_key: &str, time: DateTime<Utc>) -> Result<()> {
         self.inner.set_last_used(access_key, time).await
+    }
+
+    async fn disable_keys_of(&self, user_id: &str) -> Result<Vec<String>> {
+        self.inner.disable_keys_of(user_id).await
     }
 
     async fn delete_user(&self, access_key: &str) -> Result<bool> {
@@ -216,7 +223,7 @@ mod tests {
     async fn existing_secrets_are_encrypted_and_accounts_stay_as_they_are() {
         let db = Arc::new(SqliteMetadata::new("sqlite::memory:").await.unwrap());
         let expiry = Some("2030-01-01T00:00:00Z".parse().unwrap());
-        db.create_user("alice", "secret", "a", true, expiry)
+        db.create_user("alice", "secret", "a", true, expiry, None)
             .await
             .unwrap();
         db.set_user_active("alice", false).await.unwrap();
@@ -225,7 +232,7 @@ mod tests {
             .await
             .unwrap();
         users
-            .create_user("bob", "other", "b", false, None)
+            .create_user("bob", "other", "b", false, None, None)
             .await
             .unwrap();
         for (name, expected) in [("alice", "secret"), ("bob", "other")] {
@@ -245,7 +252,7 @@ mod tests {
             .await
             .unwrap();
         users
-            .create_user("alice", "secret", "a", false, None)
+            .create_user("alice", "secret", "a", false, None, None)
             .await
             .unwrap();
         let before = secret(&*db, "alice").await;
@@ -273,12 +280,12 @@ mod tests {
         let db = Arc::new(SqliteMetadata::new("sqlite::memory:").await.unwrap());
         let users = EncryptedUsers::open(db, None, None).await.unwrap();
         users
-            .create_user("alice", "secret", "a", false, None)
+            .create_user("alice", "secret", "a", false, None, None)
             .await
             .unwrap();
         assert_eq!(secret(&users, "alice").await, "secret");
         assert!(users
-            .create_user("bob", "enc:v1:x", "b", false, None)
+            .create_user("bob", "enc:v1:x", "b", false, None, None)
             .await
             .is_err());
     }

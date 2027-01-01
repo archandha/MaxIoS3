@@ -55,6 +55,12 @@ The `status` is `enabled`, `disabled` or `expired`. `lastUsedAt` is the last
 request with a valid signature, accurate to five minutes, and `null` for a key
 that was not used since the server records it.
 
+`createdBy` is the access key that created this one, `secretChangedAt` and
+`secretChangedBy` tell when and with which key its secret was last replaced. They
+are `null` for what happened before the server recorded it or comes from the
+configuration. Users and partial administrators only see the names of keys that
+are in their list.
+
 Secret keys are **not** returned. There is no endpoint that reads a secret back
 out of the server; a secret that has been lost is replaced by calling `adduser`
 again for the same `accessKey`.
@@ -158,7 +164,12 @@ last key with its `userId`, the buckets fall to the administrators, who can
 
 ```
 PUT /minio/v1/admin/setuserinfo?accessKey=<access-key>&status=enabled|disabled
+PUT /minio/v1/admin/setuserinfo?userId=<user-id>&status=disabled
 ```
+
+With a `userId`, all access keys of the user are disabled at once and returned as
+`{"disabled": ["…"]}`. There is no way to enable them together, because some may
+not be theirs, see [A leaked access key](#a-leaked-access-key).
 
 Toggles the `is_active` flag on a user account. A disabled user's credentials
 are rejected at the authentication layer — all S3 requests return `403
@@ -168,8 +179,9 @@ AccessDenied`.
 
 | Parameter   | Required | Description                            |
 | ----------- | -------- | -------------------------------------- |
-| `accessKey` | yes      | Access key of the user to update       |
-| `status`    | yes      | `enabled` or `disabled`               |
+| `accessKey` | either   | Access key to update                   |
+| `userId`    | or       | User whose keys are all disabled       |
+| `status`    | yes      | `enabled` or `disabled`                |
 
 **Response `200 OK`** (empty body on success)
 
@@ -275,7 +287,7 @@ change that. They look like bucket policies, but without a `Principal`:
 - The policy of the user, those of all their groups and the bucket policy count
   together. A `Deny` in any of them wins, also for the owner of a bucket. An
   `Allow` in any of them is enough. If none says anything, the owner has access.
-- An action has to start with `s3:` or `admin:`. To deny an action that this server
+- An action has to start with `s3:` or `admin:`, or be `user:ManageKeys`. To deny an action that this server
   does not check is refused, because it would have no effect.
 - Requests without a signature have no user, so only the bucket policy counts.
 - `ListBuckets` still only returns the buckets a user owns. To deny
@@ -362,9 +374,41 @@ goes for a changed secret, unless the request contains it:
 
 - With a read-only or temporary key, only listing is possible. Otherwise it could
   be used to make one without the restriction.
+- To keep a user or a group from managing their own keys, for example the account
+  of an application, deny the action `user:ManageKeys` in
+  [their policy](#policies-of-users-and-groups). A `Condition` can also limit it
+  to an internal network.
 - A key cannot remove itself, so that one is always left.
 - A user can have 20 keys. An administrator can add more.
 - The keys of other users are answered with `404`, as if they did not exist.
+
+---
+
+## A leaked access key
+
+To disable only the leaked key is not enough. With a normal key, somebody can
+create further keys of the same user and change the secrets of the others.
+
+1. Disable all keys of the user:
+   `PUT /minio/v1/admin/setuserinfo?userId=<user-id>&status=disabled`
+2. Look at `listusers`: `createdBy` and `secretChangedBy` show what was done with
+   the leaked key, `lastUsedAt` when each key was in use.
+3. Check the policies of the user's buckets. Whoever had the key could also have
+   allowed access to others, or to everybody.
+4. Give the user a new key with `adduser` and the same `userId`, and remove the
+   old ones. Buckets, policies and limits belong to the user and stay.
+
+If it was the key of an administrator, every user may be affected. The keys of
+administrators cannot be disabled all at once, because nobody would be left:
+
+1. Create a new administrator key with `adduser` and go on with that one only.
+2. Remove all other keys with the `userId` `admin`, including the one from the
+   configuration, and change that in the configuration as well.
+3. Check `listusers`, `listgroups`, the policies of the users and the owners in
+   `listbuckets`. The server log has all changes with the key that made them.
+
+To limit the damage beforehand, give applications read-only keys, keys with an
+expiry date, or deny them `user:ManageKeys`. None of these can create others.
 
 ---
 

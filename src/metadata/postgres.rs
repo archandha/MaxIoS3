@@ -104,6 +104,9 @@ impl PostgresMetadata {
                 read_only BOOLEAN NOT NULL DEFAULT false,
                 expires_at TIMESTAMPTZ,
                 last_used_at TIMESTAMPTZ,
+                created_by TEXT,
+                secret_changed_at TIMESTAMPTZ,
+                secret_changed_by TEXT,
                 created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
             )",
         )
@@ -116,8 +119,14 @@ impl PostgresMetadata {
         .execute(&pool)
         .await?;
 
-        for column in ["expires_at", "last_used_at"] {
-            let sql = format!("ALTER TABLE users ADD COLUMN IF NOT EXISTS {column} TIMESTAMPTZ");
+        for column in [
+            "expires_at TIMESTAMPTZ",
+            "last_used_at TIMESTAMPTZ",
+            "created_by TEXT",
+            "secret_changed_at TIMESTAMPTZ",
+            "secret_changed_by TEXT",
+        ] {
+            let sql = format!("ALTER TABLE users ADD COLUMN IF NOT EXISTS {column}");
             sqlx::query(sqlx::AssertSqlSafe(sql)).execute(&pool).await?;
         }
 
@@ -626,7 +635,8 @@ crate::metadata::access::impl_access!(PostgresMetadata, sqlx::PgPool);
 impl UserMetadataEngine for PostgresMetadata {
     async fn get_user(&self, access_key: &str) -> Result<Option<S3User>> {
         let row = sqlx::query(
-            "SELECT access_key, secret_key, user_id, is_active, read_only, expires_at, last_used_at, created_at
+            "SELECT access_key, secret_key, user_id, is_active, read_only, expires_at, last_used_at,
+                    created_by, secret_changed_at, secret_changed_by, created_at
              FROM users WHERE access_key = $1",
         )
         .bind(access_key)
@@ -640,6 +650,9 @@ impl UserMetadataEngine for PostgresMetadata {
             read_only: r.get("read_only"),
             expires_at: r.get("expires_at"),
             last_used_at: r.get("last_used_at"),
+            created_by: r.get("created_by"),
+            secret_changed_at: r.get("secret_changed_at"),
+            secret_changed_by: r.get("secret_changed_by"),
             created_at: r.get("created_at"),
         }))
     }
@@ -651,21 +664,26 @@ impl UserMetadataEngine for PostgresMetadata {
         user_id: &str,
         read_only: bool,
         expires_at: Option<chrono::DateTime<chrono::Utc>>,
+        by: Option<&str>,
     ) -> Result<()> {
         sqlx::query(
-            "INSERT INTO users (access_key, secret_key, user_id, read_only, expires_at)
-             VALUES ($1, $2, $3, $4, $5)
+            "INSERT INTO users (access_key, secret_key, user_id, read_only, expires_at, created_by)
+             VALUES ($1, $2, $3, $4, $5, $6)
              ON CONFLICT (access_key) DO UPDATE SET
                 secret_key = EXCLUDED.secret_key,
                 user_id = EXCLUDED.user_id,
                 read_only = EXCLUDED.read_only,
-                expires_at = EXCLUDED.expires_at",
+                expires_at = EXCLUDED.expires_at,
+                secret_changed_by = COALESCE(EXCLUDED.created_by, users.secret_changed_by),
+                secret_changed_at = CASE WHEN EXCLUDED.created_by IS NULL
+                    THEN users.secret_changed_at ELSE CURRENT_TIMESTAMP END",
         )
         .bind(access_key)
         .bind(secret_key)
         .bind(user_id)
         .bind(read_only)
         .bind(expires_at)
+        .bind(by)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -673,7 +691,8 @@ impl UserMetadataEngine for PostgresMetadata {
 
     async fn list_users(&self) -> Result<Vec<crate::metadata::user::S3User>> {
         let rows = sqlx::query(
-            "SELECT access_key, secret_key, user_id, is_active, read_only, expires_at, last_used_at, created_at FROM users",
+            "SELECT access_key, secret_key, user_id, is_active, read_only, expires_at, last_used_at,
+                    created_by, secret_changed_at, secret_changed_by, created_at FROM users",
         )
         .fetch_all(&self.pool)
         .await?;
@@ -687,6 +706,9 @@ impl UserMetadataEngine for PostgresMetadata {
                 read_only: r.get("read_only"),
                 expires_at: r.get("expires_at"),
                 last_used_at: r.get("last_used_at"),
+                created_by: r.get("created_by"),
+                secret_changed_at: r.get("secret_changed_at"),
+                secret_changed_by: r.get("secret_changed_by"),
                 created_at: r.get("created_at"),
             })
             .collect())
@@ -703,6 +725,14 @@ impl UserMetadataEngine for PostgresMetadata {
             .execute(&self.pool)
             .await?;
         Ok(())
+    }
+
+    async fn disable_keys_of(&self, user_id: &str) -> Result<Vec<String>> {
+        let sql = "UPDATE users SET is_active = false WHERE user_id = $1 RETURNING access_key";
+        Ok(sqlx::query_scalar(sql)
+            .bind(user_id)
+            .fetch_all(&self.pool)
+            .await?)
     }
 
     async fn delete_user(&self, access_key: &str) -> Result<bool> {

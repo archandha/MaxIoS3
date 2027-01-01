@@ -21,7 +21,7 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 // ── Response type ─────────────────────────────────────────────────────────────
@@ -44,6 +44,21 @@ pub(super) struct UserInfo {
     expires_at: Option<DateTime<Utc>>,
     /// Accurate to some minutes. Nothing for a key that was never used.
     last_used_at: Option<DateTime<Utc>>,
+    /// The access keys that created this one and last changed its secret.
+    created_by: Option<String>,
+    secret_changed_at: Option<DateTime<Utc>>,
+    secret_changed_by: Option<String>,
+}
+
+/// Leaves out the names of keys that are not in the list itself, such as those
+/// of administrators.
+pub(super) fn hide_others(keys: &mut BTreeMap<String, UserInfo>) {
+    let known: HashSet<String> = keys.keys().cloned().collect();
+    for key in keys.values_mut() {
+        for by in [&mut key.created_by, &mut key.secret_changed_by] {
+            by.take_if(|by| !known.contains(by));
+        }
+    }
 }
 
 impl From<S3User> for UserInfo {
@@ -59,6 +74,9 @@ impl From<S3User> for UserInfo {
             created_at: user.created_at,
             expires_at: user.expires_at,
             last_used_at: user.last_used_at,
+            created_by: user.created_by,
+            secret_changed_at: user.secret_changed_at,
+            secret_changed_by: user.secret_changed_by,
         }
     }
 }
@@ -262,11 +280,15 @@ async fn keep_an_admin(
     if has_admin(&users, access_key, after) {
         return Ok(());
     }
-    Err(S3Error::new(
+    Err(no_admin_left())
+}
+
+fn no_admin_left() -> S3Error {
+    S3Error::new(
         S3ErrorCode::InvalidRequest,
         "This would leave no enabled administrator who may make changes",
         StatusCode::CONFLICT,
-    ))
+    )
 }
 
 fn has_admin(users: &[S3User], access_key: &str, after: Option<&S3User>) -> bool {
@@ -290,13 +312,16 @@ pub async fn list_users(
     let admin =
         require_some_admin(&state, method.as_str(), uri.path(), &all_query, &headers).await?;
 
-    let mut map: HashMap<String, UserInfo> = HashMap::new();
+    let mut map: BTreeMap<String, UserInfo> = BTreeMap::new();
     for user in state.user_meta.list_users().await? {
         if admin.may_see_user("admin:ListUsers", &user.user_id)? {
             map.insert(user.access_key.clone(), user.into());
         }
     }
 
+    if admin.policies.is_some() {
+        hide_others(&mut map);
+    }
     Ok(axum::Json(map))
 }
 
@@ -338,6 +363,9 @@ pub async fn add_user(
             .expires_at
             .unwrap_or(existing.as_ref().and_then(|user| user.expires_at)),
         last_used_at: None,
+        created_by: None,
+        secret_changed_at: None,
+        secret_changed_by: None,
         is_active: existing.as_ref().is_none_or(|user| user.is_active),
         access_key,
         secret_key: req.secret_key,
@@ -353,6 +381,10 @@ pub async fn add_user(
             &user.user_id,
             user.read_only,
             user.expires_at,
+            existing
+                .as_ref()
+                .is_none_or(|former| former.secret_key != user.secret_key)
+                .then_some(&admin.access_key),
         )
         .await?;
     tracing::info!(
@@ -396,17 +428,43 @@ pub async fn remove_user(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Disables all keys of a user at once. Whoever has got hold of one of them may
+/// have created others, or changed their secrets.
+async fn disable_user(
+    state: &AppState,
+    admin: &Admin,
+    user_id: &str,
+) -> Result<axum::response::Response, S3Error> {
+    let _guard = CHANGES.lock().await;
+    admin
+        .check_user(state, "admin:DisableUser", user_id)
+        .await?;
+    let users = state.user_meta.list_users().await?;
+    if !users.iter().any(|user| user.user_id == user_id) {
+        return Err(no_such_user(format!(
+            "No access key has the userId {user_id}"
+        )));
+    }
+    // All administrators share this userId.
+    if user_id == "admin" {
+        return Err(no_admin_left());
+    }
+    let disabled = state.user_meta.disable_keys_of(user_id).await?;
+    tracing::info!(by = %admin.access_key, %user_id, ?disabled, "All access keys of a user disabled");
+    Ok(axum::Json(serde_json::json!({ "disabled": disabled })).into_response())
+}
+
 /// PUT /minio/v1/admin/setuserinfo?accessKey=X&status=enabled|disabled
+/// PUT /minio/v1/admin/setuserinfo?userId=U&status=disabled
 pub async fn set_user_status(
     method: axum::http::Method,
     axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
     Query(all_query): Query<Vec<(String, String)>>,
     State(state): State<Arc<AppState>>,
     headers: axum::http::HeaderMap,
-) -> Result<impl IntoResponse, S3Error> {
+) -> Result<axum::response::Response, S3Error> {
     let admin =
         require_some_admin(&state, method.as_str(), uri.path(), &all_query, &headers).await?;
-    let access_key = parameter(&all_query, "accessKey")?;
     let is_active = match parameter(&all_query, "status")?.as_str() {
         "enabled" => true,
         "disabled" => false,
@@ -416,6 +474,16 @@ pub async fn set_user_status(
             )))
         }
     };
+    if let Ok(user_id) = parameter(&all_query, "userId") {
+        // Nobody can want to enable the keys of an attacker along with the others.
+        if is_active || parameter(&all_query, "accessKey").is_ok() {
+            return Err(invalid(
+                "With a userId, the only status is disabled. Enable single keys by accessKey",
+            ));
+        }
+        return disable_user(&state, &admin, &user_id).await;
+    }
+    let access_key = parameter(&all_query, "accessKey")?;
 
     let _guard = CHANGES.lock().await;
     let missing = || no_such_key(&access_key);
@@ -441,7 +509,7 @@ pub async fn set_user_status(
     }
     tracing::info!(by = %admin.access_key, access_key = %access_key, is_active, "Access key changed");
 
-    Ok(StatusCode::OK)
+    Ok(StatusCode::OK.into_response())
 }
 
 /// What `listbuckets` reports about a bucket.
@@ -621,6 +689,9 @@ mod tests {
             read_only,
             expires_at: None,
             last_used_at: None,
+            created_by: None,
+            secret_changed_at: None,
+            secret_changed_by: None,
             created_at: Utc::now(),
         };
         let admin = user("root", "admin", true, false);
@@ -658,6 +729,9 @@ mod tests {
             created_at: Utc::now(),
             expires_at: None,
             last_used_at: None,
+            created_by: None,
+            secret_changed_at: None,
+            secret_changed_by: None,
         };
         let json = serde_json::to_value(&info).unwrap();
         assert!(json.get("userId").is_some(), "expected userId");
@@ -683,6 +757,9 @@ mod tests {
             created_at: Utc::now(),
             expires_at: None,
             last_used_at: None,
+            created_by: None,
+            secret_changed_at: None,
+            secret_changed_by: None,
         };
         let json = serde_json::to_value(&info).unwrap();
         assert_eq!(json["status"], "enabled");
@@ -697,6 +774,9 @@ mod tests {
             created_at: Utc::now(),
             expires_at: None,
             last_used_at: None,
+            created_by: None,
+            secret_changed_at: None,
+            secret_changed_by: None,
         };
         let json = serde_json::to_value(&info).unwrap();
         assert_eq!(json["status"], "disabled");

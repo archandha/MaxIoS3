@@ -22,6 +22,9 @@ const ADMIN_ACTIONS: &[&str] = &[
     "admin:SetBucketOwner",
 ];
 
+/// To manage their own access keys. Everybody may, unless it is denied.
+pub const MANAGE_KEYS: &str = "user:ManageKeys";
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Document {
@@ -132,10 +135,12 @@ pub fn validate(text: &str, s3_actions: &[String]) -> Result<(), String> {
                 if !ADMIN_ACTIONS.iter().any(|name| known(name)) {
                     return Err(format!("Unknown action: {action}"));
                 }
+            } else if action.to_ascii_lowercase().starts_with("user:") && known(MANAGE_KEYS) {
+                continue;
             } else if !action.to_ascii_lowercase().starts_with("s3:") {
                 // A plain `*` would make somebody an administrator by accident.
                 return Err(format!(
-                    "Invalid action: {action}, it must start with s3: or admin:"
+                    "Invalid action: {action}, it must be {MANAGE_KEYS} or start with s3: or admin:"
                 ));
             } else if statement.effect == "Deny" && !s3_actions.iter().any(|name| known(name)) {
                 return Err(format!(
@@ -172,6 +177,9 @@ mod tests {
         assert!(check("Deny", "s3:PutObjekt").is_err());
         assert!(check("Allow", "admin:createuser").is_ok());
         assert!(check("Allow", "admin:SetPolicy").is_err());
+        assert!(check("Deny", "user:ManageKeys").is_ok());
+        assert!(check("Deny", "user:ManageKey").is_err());
+        assert!(check("Deny", "*:*").is_err());
         assert!(check("Allow", "*").is_err());
         assert!(check("Maybe", "s3:PutObject").is_err());
         assert!(validate(&policy("Allow", "s3:*", "bucket/*"), &[]).is_err());

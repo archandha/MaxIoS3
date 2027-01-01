@@ -48,7 +48,14 @@ pub async fn ensure_admin(
                 && u.expires_at.is_none()
         }) {
             users
-                .create_user(&admin.access_key, &admin.secret_key, "admin", false, None)
+                .create_user(
+                    &admin.access_key,
+                    &admin.secret_key,
+                    "admin",
+                    false,
+                    None,
+                    None,
+                )
                 .await?;
         }
         users.set_user_active(&admin.access_key, true).await?;
@@ -63,7 +70,14 @@ pub async fn ensure_admin(
     }
     let admin = Credentials::generate("ADMIN");
     users
-        .create_user(&admin.access_key, &admin.secret_key, "admin", false, None)
+        .create_user(
+            &admin.access_key,
+            &admin.secret_key,
+            "admin",
+            false,
+            None,
+            None,
+        )
         .await?;
     Ok(Some(admin))
 }
@@ -117,7 +131,7 @@ mod tests {
     #[tokio::test]
     async fn the_well_known_account_is_disabled_and_replaced() {
         let db = db().await;
-        db.create_user(EXAMPLE.0, EXAMPLE.1, "admin", false, None)
+        db.create_user(EXAMPLE.0, EXAMPLE.1, "admin", false, None, None)
             .await
             .unwrap();
         assert!(ensure_admin(&db, None).await.unwrap().is_some());
@@ -129,7 +143,7 @@ mod tests {
         assert!(may_sign_in(&db, EXAMPLE.0, EXAMPLE.1).await);
 
         // With a secret of its own the account is as good as any.
-        db.create_user(EXAMPLE.0, "changed", "admin", false, None)
+        db.create_user(EXAMPLE.0, "changed", "admin", false, None, None)
             .await
             .unwrap();
         ensure_admin(&db, None).await.unwrap();
