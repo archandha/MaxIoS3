@@ -198,6 +198,60 @@ Key design areas:
 Shared-filesystem approaches (NFS, SMB) are explicitly not the target here;
 the goal is an architecture where each node owns local storage for its shard.
 
+### Performance
+
+Measured on 2027-01-02 with release builds on a laptop (Intel i7-8565U without SHA
+instructions, NVMe, ext4), client and server on the same machine. The figures are
+good for comparing, not as a promise. In the order of benefit:
+
+| Step | Before | With the change |
+| ---- | ------ | --------------- |
+| SQLite in WAL mode with `synchronous=NORMAL`: small uploads, 8 connections | 80/s, and some fail with 500 `database is locked` | 2500/s, no failures |
+| WAL mode alone, every commit still reaches the disk | 80/s | 225/s |
+| `TCP_NODELAY`: small downloads, per request | 42 ms | 1.5 ms (8 connections) |
+| Read files in pieces of 256 KiB instead of 4 KiB: large downloads | 0.21 GB/s | 3.0 GB/s |
+| No SHA-256 for uploads that do not send one: large uploads | 0.12 GB/s | 0.47 GB/s |
+| SHA-256 from `aws-lc-rs` for those that do | 0.12 GB/s | 0.20 GB/s |
+
+- With `synchronous=NORMAL`, a power failure can undo the last uploads that were
+  already confirmed. The files of the objects are not synced to disk today either,
+  so this does not make matters worse, but it should be a deliberate decision.
+- **Listing** loads all objects of the bucket for every page: 0.2 s with 20,000
+  objects, whether 10 or 1000 are asked for. The database should return the page.
+- A small request costs the server about 1 ms of processor time. Where it goes has
+  not been examined.
+
+#### Directory layout
+
+Within the server, files named after keys and files named after hashes perform the
+same. Without it, with 1,000,000 objects and 400 MB of memory, so that the
+directories do not fit into the cache:
+
+| Layout | Random reads | Directories | For a bucket with 2000 objects |
+| ------ | -----------: | ----------: | -----------------------------: |
+| Named after the key, one directory | 4346/s | 33 MiB | 0.1 MiB |
+| Hash, one level `ab/` | 2319/s | 103 MiB | 1.0 MiB |
+| Hash, two levels `ab/cd/` (current) | 1068/s | 257 MiB | 8.7 MiB |
+
+One level is better up to at least this size. Changing it needs a new layout
+version, so the sooner the better.
+
+#### Zero-copy transfers
+
+Downloads go from the file through a buffer of the server to the socket. With
+`sendfile`, the kernel does this alone, and the network card can fetch the data
+from the page cache itself. A minimal test server with `sendfile` reached 7 GB/s
+instead of 3 with a seventh of the processor time (0.07 instead of 0.49 s/GB).
+
+- hyper has no way to hand over a file, so this needs a path of its own around it
+  for large, unencrypted downloads. It pays off from about 25 Gbit/s; below that,
+  the larger buffer is enough.
+- With TLS, `sendfile` needs kernel TLS (`ktls`), and network cards with TLS
+  offload can then encrypt as well. Today: 0.7 GB/s at 1.4 s/GB in user space.
+- Uploads cannot bypass the server: the ETag is the MD5 of the content, and the
+  checksums have to be verified. Copies inside the server could use
+  `copy_file_range` if no new checksum is wanted.
+
 ### Content-addressable object storage
 
 Store object data under the SHA-256 content hash rather than the bucket/key
