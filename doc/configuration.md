@@ -114,9 +114,10 @@ Object data is stored as plain files under `STORAGE_ROOT`:
 
 ```
 data/
-  <bucket-name>/
-    <object-key>           # regular objects
-    some/prefix/<key>      # keys with slashes become directory paths
+  layout                   # version of this layout, currently 2
+  objects/
+    <bucket-name>/
+      2c/f2/2cf24dba…      # an object, named after the SHA-256 of its key
   .temp/
     <upload-id>/
       1                    # part files during multipart upload
@@ -124,9 +125,103 @@ data/
       ...
 ```
 
+A key never becomes a path, so it may contain anything, and the objects spread
+evenly over the directories however they are named.
+
+**Only the database knows which key a file belongs to.** Without it, the contents
+are still there, but nobody can tell what they are, see
+[Backup and restore](#backup-and-restore). To find the file of an object:
+
+```bash
+printf %s 'photos/cat.jpg' | sha256sum
+```
+
+The other way round, with PostgreSQL:
+
+```sql
+SELECT bucket, key FROM objects
+WHERE encode(sha256(convert_to(key, 'UTF8')), 'hex') = '2cf24dba…';
+```
+
+and with SQLite:
+
+```bash
+python3 - metadata.db 2cf24dba… <<'EOF'
+import hashlib, sqlite3, sys
+for bucket, key in sqlite3.connect(sys.argv[1]).execute("SELECT bucket, key FROM objects"):
+    if hashlib.sha256(key.encode()).hexdigest() == sys.argv[2]:
+        print(bucket, key)
+EOF
+```
+
+### Data of earlier versions
+
+Up to January 2027, files were named after the keys. The server refuses to start
+with such a `STORAGE_ROOT`, and there is no conversion. To keep the data, run the
+former version alongside the new one, each with its own `STORAGE_ROOT`, database
+and port, and copy the buckets with an S3 client, for example with `aws s3 sync`
+by way of a local directory. Users, policies and the settings of the buckets have
+to be set up again.
+
 Temporary part files are removed automatically after `CompleteMultipartUpload`
 or `AbortMultipartUpload`. The background garbage collector also cleans up
 uploads that have been open for more than 24 hours.
+
+## Backup and restore
+
+A backup needs all three of these. One without the others is of little use:
+
+| What | Without it |
+| ---- | ---------- |
+| The metadata database | The files have no names. A hash cannot be turned back into a key, only known keys can be tried. Users, policies, content types and all settings are lost as well |
+| `STORAGE_ROOT` with `objects/` and the file `layout` | The objects are listed, but have no content |
+| `MASTER_KEY`, if it is set | The secret keys in the database cannot be read, and the server does not start. Keep it in another place than the backup |
+
+`.temp/` only contains unfinished uploads and can be left out.
+
+### Backup
+
+Database and files have to be from the same moment. The safe way is to stop the
+server, copy both and start it again, or to take one snapshot of a file system
+that contains both.
+
+If the server has to keep running, **save the database first and the files
+afterwards**:
+
+```bash
+# SQLite. Do not copy the file of a running server with cp.
+python3 -c 'import sqlite3, sys
+sqlite3.connect(sys.argv[1]).backup(sqlite3.connect(sys.argv[2]))' metadata.db backup/metadata.db
+# PostgreSQL
+pg_dump "$DATABASE_URL" > backup/metadata.sql
+
+rsync -a --delete --exclude=/.temp ./data/ backup/data/
+```
+
+In this order, an object that is uploaded in between is missing in the backup, but
+its file does no harm. An object that is deleted in between is listed without
+content, and one that is replaced has the new content with the former ETag and
+size. In the other order, every new object would be listed without content.
+
+### Restore
+
+Stop the server, put back the database and the files, and start it with the same
+`MASTER_KEY`. Afterwards, check that they fit together. This lists the objects
+whose file is missing or has another size:
+
+```bash
+python3 - metadata.db ./data <<'EOF'
+import hashlib, os, sqlite3, sys
+database, root = sys.argv[1:]
+for bucket, key, size in sqlite3.connect(database).execute("SELECT bucket, key, size FROM objects"):
+    name = hashlib.sha256(key.encode()).hexdigest()
+    path = os.path.join(root, "objects", bucket, name[:2], name[2:4], name)
+    if not os.path.exists(path):
+        print("missing:", bucket, key)
+    elif os.path.getsize(path) != size:
+        print("other size:", bucket, key)
+EOF
+```
 
 ## Administrator
 

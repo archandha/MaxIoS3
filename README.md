@@ -27,7 +27,9 @@ file system for object data.
 - **Pluggable metadata backend** — SQLite (zero-dependency, default) or
   PostgreSQL (production, concurrent writes); selected automatically from the
   `DATABASE_URL` scheme, schema created on first run
-- **File system storage** — objects stored as plain files under `STORAGE_ROOT`
+- **File system storage** — objects stored as plain files under `STORAGE_ROOT`, named after
+  a hash of their key. Only the database knows the names, so
+  [back up both together](doc/configuration.md#backup-and-restore)
 - **MinIO compatibility extensions** — health/readiness endpoints, Prometheus
   metrics stubs, `x-minio-force-delete` header, pre-signed POST policies
 

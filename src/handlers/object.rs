@@ -596,6 +596,32 @@ fn find_part(requested: &str, metadata: Option<&str>) -> Result<Option<ObjectPar
     }))
 }
 
+fn is_below(key: &str, prefix: &str) -> bool {
+    key.strip_prefix(prefix)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// Decides whether a slash in front of a path belongs to the keys. If there are
+/// objects for both, nothing is deleted rather than the wrong ones.
+fn forced_prefix<'a>(
+    keys: impl Iterator<Item = &'a str> + Clone,
+    literal: &'a str,
+) -> Result<&'a str, S3Error> {
+    let trimmed = literal.trim_start_matches('/');
+    let any = |prefix: &str| keys.clone().any(|key| is_below(key, prefix));
+    if trimmed == literal || !any(literal) {
+        return Ok(trimmed);
+    }
+    if any(trimmed) {
+        return Err(S3Error::new(
+            S3ErrorCode::InvalidRequest,
+            format!("Both {literal} and {trimmed} have objects, delete them one by one"),
+            StatusCode::CONFLICT,
+        ));
+    }
+    Ok(literal)
+}
+
 /// Handler for DELETE Object requests
 pub async fn delete_object(
     method: axum::http::Method,
@@ -606,11 +632,11 @@ pub async fn delete_object(
     headers: axum::http::HeaderMap,
 ) -> Result<impl IntoResponse, S3Error> {
     // MinIO extension: deletes the object named by the key and everything below
-    // it. This takes a path rather than a key, so MinIO's clients may well put
-    // slashes around it.
+    // it. This takes a path rather than a key, and minio-js puts a slash in
+    // front of it. The same path can mean a key that starts with one.
     if super::is_force_delete(&headers) {
-        let prefix = key.trim_matches('/');
-        super::validate_names(&bucket, Some(prefix))?;
+        let literal = key.trim_end_matches('/');
+        super::validate_names(&bucket, Some(literal))?;
         super::reject_sub_resource_strictly(&all_query)?;
         let (params, _) = validate_auth(
             &state,
@@ -621,11 +647,18 @@ pub async fn delete_object(
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
         )
         .await?;
+        // Before anything is said about what is there.
+        let trimmed = literal.trim_start_matches('/');
+        super::validate_policy(&state, &params, method.as_str(), &bucket, Some(trimmed)).await?;
+        let all = state.bucket_meta.list_objects(&bucket).await?;
+        let prefix = forced_prefix(all.iter().map(|o| o.key.as_str()), literal)?;
         super::validate_policy(&state, &params, method.as_str(), &bucket, Some(prefix)).await?;
 
-        let below = format!("{prefix}/");
-        let mut objects = state.bucket_meta.list_objects(&bucket).await?;
-        objects.retain(|o| o.key == prefix || o.key.starts_with(&below));
+        let objects: Vec<_> = all
+            .iter()
+            .filter(|o| is_below(&o.key, prefix))
+            .cloned()
+            .collect();
         super::delete_all(&state, &params, &bucket, &objects).await?;
         return Ok(StatusCode::NO_CONTENT);
     }
@@ -900,5 +933,16 @@ mod tests {
         for n in ["0", "-1", "x", "", "10001"] {
             assert_eq!(code(find_part(n, None)), "InvalidArgument", "{n:?}");
         }
+    }
+
+    #[test]
+    fn a_forced_delete_never_guesses() {
+        let prefix =
+            |keys: &[&'static str], path: &'static str| forced_prefix(keys.iter().copied(), path);
+        assert_eq!(prefix(&["tree/a", "tree-2"], "/tree").unwrap(), "tree");
+        assert_eq!(prefix(&["/tree/a", "/tree-2"], "/tree").unwrap(), "/tree");
+        assert_eq!(prefix(&["/tree/a", "tree/a"], "tree").unwrap(), "tree");
+        assert!(prefix(&["/tree/a", "tree/a"], "/tree").is_err());
+        assert!(is_below("tree", "tree") && !is_below("tree-2", "tree"));
     }
 }

@@ -932,6 +932,76 @@ for key in "$KEY $SECRET" "smokeleaked2 smoke-stolen-secret" "$planted"; do
 done
 ok "a user can be shut out at once, whatever keys they have"
 
+step "Any name will do for an object"
+# Keys used to be paths: `a/b` failed if there was an object `a`, and names such
+# as `..` were refused. A bucket `.temp` was where running uploads are kept.
+python3 - "$ENDPOINT" <<'PY' || fail "unusual names"
+import datetime, hashlib, hmac, http.client, os, re, sys, urllib.parse
+host = urllib.parse.urlsplit(sys.argv[1]).netloc
+region = os.environ.get("AWS_DEFAULT_REGION", "us-east-1")
+quote = lambda text: urllib.parse.quote(text, safe="/")
+def call(method, path, query={}, headers={}, body=b""):
+    date = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    headers = {"host": host, "x-amz-content-sha256": "UNSIGNED-PAYLOAD", "x-amz-date": date, **headers}
+    query = "&".join(k + "=" + urllib.parse.quote(v, safe="") for k, v in sorted(query.items()))
+    names = sorted(headers)
+    canonical = "\n".join([method, quote(path), query] + [n + ":" + headers[n] for n in names]
+                          + ["", ";".join(names), "UNSIGNED-PAYLOAD"])
+    scope = [date[:8], region, "s3", "aws4_request"]
+    text = "\n".join(["AWS4-HMAC-SHA256", date, "/".join(scope), hashlib.sha256(canonical.encode()).hexdigest()])
+    key = ("AWS4" + os.environ["AWS_SECRET_ACCESS_KEY"]).encode()
+    for part in scope + [text]:
+        key = hmac.new(key, part.encode(), hashlib.sha256).digest()
+    headers["authorization"] = "AWS4-HMAC-SHA256 Credential=%s/%s, SignedHeaders=%s, Signature=%s" % (
+        os.environ["AWS_ACCESS_KEY_ID"], "/".join(scope), ";".join(names), key.hex())
+    c = http.client.HTTPConnection(host, timeout=30)
+    c.request(method, quote(path) + ("?" + query if query else ""), body, headers)
+    r = c.getresponse()
+    return r.status, r.read()
+def check(what, got, want):
+    if got != want:
+        sys.exit("    %s: expected %r, got %r" % (what, want, got))
+b = "/smoke-names/"
+check("bucket", call("PUT", b[:-1])[0], 200)
+keys = ["a", "a/", "a/b", "a//b", "A", "..", ".", "/", "../../escaped", "a/../b", "/etc/passwd", "a\\b",
+        "$folder$", "a/$folder$", "x" * 1024, "q?x=1#y", "ü ö"]
+for key in keys:
+    check("PUT " + key, call("PUT", b + key, body=key.encode())[0], 200)
+for key in keys:
+    check("GET " + key, call("GET", b + key), (200, key.encode()))
+def listed(**query):
+    xml = call("GET", b[:-1], {"list-type": "2", "encoding-type": "url", **query})[1].decode()
+    return sorted(urllib.parse.unquote_plus(k) for k in re.findall("<Key>(.*?)</Key>", xml))
+check("list", listed(), sorted(keys))
+check("list of a/", listed(prefix="a/"), sorted(k for k in keys if k.startswith("a/")))
+check("copy", call("PUT", b + "../copy", headers={"x-amz-copy-source": b + quote("a/../b")})[0], 200)
+check("the copy", call("GET", b + "../copy"), (200, b"a/../b"))
+upload = re.search("<UploadId>(.*?)<", call("POST", b + "../parts", {"uploads": ""})[1].decode()).group(1)
+part = {"uploadId": upload, "partNumber": "1"}
+check("part", call("PUT", b + "../parts", part, body=b"in parts")[0], 200)
+check("bucket .temp", call("PUT", "/.temp")[0], 200)
+check("removing it", call("DELETE", "/.temp")[0], 204)
+done = ("<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>%s</ETag></Part></CompleteMultipartUpload>"
+        % hashlib.md5(b"in parts").hexdigest())
+check("complete", call("POST", b + "../parts", {"uploadId": upload}, body=done.encode())[0], 200)
+check("the upload", call("GET", b + "../parts"), (200, b"in parts"))
+# One slash more or less is another object.
+force = {"x-minio-force-delete": "true"}
+check("PUT etc/passwd", call("PUT", b + "etc/passwd")[0], 200)
+check("removing below /etc or etc", call("DELETE", b + "/etc", headers=force)[0], 409)
+check("removing below etc", call("DELETE", b + "etc", headers=force)[0], 204)
+check("/etc/passwd is still there", call("GET", b + "/etc/passwd")[0], 200)
+check("removing below /etc", call("DELETE", b + "/etc/", headers=force)[0], 204)
+check("/etc/passwd is gone", call("GET", b + "/etc/passwd")[0], 404)
+check("removing everything by accident", call("DELETE", b + "/", headers=force)[0], 400)
+keys.remove("/etc/passwd")
+for key in keys + ["../copy", "../parts"]:
+    check("DELETE " + key, call("DELETE", b + key)[0], 204)
+check("empty", listed(), [])
+check("removing the bucket", call("DELETE", b[:-1])[0], 204)
+PY
+ok "names of objects and buckets do not become paths"
+
 step "Mistakes in the user management"
 want_status "removing a missing key" 404 "$(admin DELETE removeuser)"
 want_status "disabling a missing key" 404 "$(manage PUT "setuserinfo?accessKey=$OTHER&status=disabled")"

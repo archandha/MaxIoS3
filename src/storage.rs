@@ -4,7 +4,7 @@
 //! including support for multipart uploads and checksum verification.
 
 use crate::checksum::{Checksums, Digests, Wanted};
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use async_trait::async_trait;
 use axum::body::Body;
 use futures::StreamExt;
@@ -41,19 +41,11 @@ pub fn validate_bucket_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Rejects an object key that would escape the bucket directory.
+/// Rejects an object key that cannot be stored.
 ///
-/// In S3 a key is an opaque string, so `a/../b` is a perfectly legal *name*.
-/// This backend stores keys as filesystem paths, though, where the same string
-/// is a traversal. Rather than silently rewriting the caller's key we refuse
-/// it, which is what MinIO does as well.
-///
-/// Three distinct escapes are blocked:
-///   - an absolute key, because `PathBuf::push("/etc/passwd")` discards the
-///     prefix built so far and yields `/etc/passwd` outright,
-///   - any `..` component, which walks upwards,
-///   - a backslash, which is a separator on Windows and would make the check
-///     platform-dependent.
+/// A key is an opaque string, as in S3: `a/../b` or `/etc/passwd` are names like
+/// any other. They never become part of a path, see [`FileSystemStorage`]. Only
+/// a NUL byte is refused, which PostgreSQL cannot store.
 pub fn validate_object_key(key: &str) -> Result<()> {
     if key.is_empty() {
         return Err(anyhow!("Invalid object key: must not be empty"));
@@ -63,20 +55,6 @@ pub fn validate_object_key(key: &str) -> Result<()> {
     }
     if key.contains('\0') {
         return Err(anyhow!("Invalid object key: must not contain NUL"));
-    }
-    if key.starts_with('/') {
-        return Err(anyhow!("Invalid object key: must not be absolute"));
-    }
-    if key.contains('\\') {
-        return Err(anyhow!("Invalid object key: must not contain a backslash"));
-    }
-    if key
-        .split('/')
-        .any(|component| component == ".." || component == ".")
-    {
-        return Err(anyhow!(
-            "Invalid object key: must not contain a '.' or '..' path component"
-        ));
     }
     Ok(())
 }
@@ -228,19 +206,32 @@ pub trait StorageEngine: Send + Sync {
     async fn cleanup_staged(&self, idle: std::time::Duration) -> Result<usize>;
 }
 
+/// Version of the directory layout below the storage root.
+const LAYOUT: &str = "2";
+
 /// A filesystem implementation of the StorageEngine.
+///
+/// An object is the file `objects/<bucket>/ab/cd/abcd…`, named after the SHA-256
+/// of its key. So any key will do, `a` and `a/b` do not get in each other's way,
+/// and no directory gets too large. Only the metadata knows the keys.
 pub struct FileSystemStorage {
-    root: std::path::PathBuf,
+    /// Contains a directory for each bucket and nothing else, so that no name
+    /// of a bucket can mean something else.
+    objects: std::path::PathBuf,
     temp: std::path::PathBuf,
 }
 
 impl FileSystemStorage {
-    pub fn new(root: &str) -> Self {
-        let root = std::path::PathBuf::from(root);
-        let temp = root.join(".temp");
-        std::fs::create_dir_all(&root).ok();
-        std::fs::create_dir_all(&temp).ok();
-        Self { root, temp }
+    /// Opens the storage below `root`, which is created if necessary.
+    pub fn open(root: &str) -> Result<Self> {
+        let root = std::path::Path::new(root);
+        std::fs::create_dir_all(root)
+            .with_context(|| format!("Cannot create the storage root {}", root.display()))?;
+        check_layout(root)?;
+        let (objects, temp) = (root.join("objects"), root.join(".temp"));
+        std::fs::create_dir_all(&objects)?;
+        std::fs::create_dir_all(&temp)?;
+        Ok(Self { objects, temp })
     }
 
     /// Maps an upload id onto its directory below the temp root.
@@ -261,41 +252,80 @@ impl FileSystemStorage {
         Ok(self.temp.join(upload_id))
     }
 
-    /// Maps a bucket and key onto a path below the storage root.
-    ///
-    /// Returns an error rather than a path for any name that would escape the
-    /// root. Every filesystem operation in this engine goes through here, so
-    /// this is the single place that has to hold: a handler that forgets to
-    /// validate cannot reach the filesystem around it.
-    fn get_path(&self, bucket: &str, key: &str) -> Result<std::path::PathBuf> {
+    fn bucket_dir(&self, bucket: &str) -> Result<std::path::PathBuf> {
         validate_bucket_name(bucket)?;
-        validate_object_key(key)?;
+        Ok(self.objects.join(bucket))
+    }
 
-        let mut path = self.root.join(bucket);
-        if key.ends_with('/') {
-            // If the key ends with a slash, it's a directory marker in S3.
-            // We store it as a file named "$folder$" inside the directory to avoid "Is a directory" errors.
-            path.push(key);
-            path.push("$folder$");
-        } else {
-            path.push(key);
-        }
+    /// Maps a bucket and key onto the path of the object.
+    ///
+    /// Every filesystem operation on an object goes through here. The key only
+    /// goes into the hash, so nothing in it can lead anywhere else.
+    fn get_path(&self, bucket: &str, key: &str) -> Result<std::path::PathBuf> {
+        validate_object_key(key)?;
+        let name = hex::encode(Sha256::digest(key.as_bytes()));
+        let mut path = self.bucket_dir(bucket)?;
+        path.extend([&name[..2], &name[2..4], &name]);
         Ok(path)
     }
+
+    /// Moves a finished file to the place of an object, replacing any existing
+    /// one in a single step.
+    async fn place(&self, file: &std::path::Path, bucket: &str, key: &str) -> Result<()> {
+        let path = self.get_path(bucket, key)?;
+        match tokio::fs::rename(file, &path).await {
+            // Usually the directory is there already.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(parent) = path.parent() {
+                    tokio::fs::create_dir_all(parent).await?;
+                }
+                Ok(tokio::fs::rename(file, &path).await?)
+            }
+            result => Ok(result?),
+        }
+    }
+}
+
+/// Makes sure that the files below `root` are where this version looks for them.
+/// Otherwise all objects would be listed, but none of them found.
+fn check_layout(root: &std::path::Path) -> Result<()> {
+    let marker = root.join("layout");
+    match std::fs::read_to_string(&marker) {
+        Ok(version) if version.trim() == LAYOUT => return Ok(()),
+        Ok(version) => bail!(
+            "The storage root {} has the layout {:?}, this version needs {LAYOUT:?}",
+            root.display(),
+            version.trim()
+        ),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).with_context(|| format!("Cannot read {}", marker.display())),
+    }
+    for entry in std::fs::read_dir(root)? {
+        let entry = entry?;
+        // The root may be a file system of its own, or contain the database.
+        let name = entry.file_name();
+        if entry.file_type()?.is_dir() && name != ".temp" && name != "lost+found" {
+            bail!(
+                "The storage root {} contains {name:?}, which comes from an earlier version \
+                 or another program. Objects are stored differently now: start with an empty \
+                 STORAGE_ROOT and a new database, see doc/configuration.md",
+                root.display()
+            );
+        }
+    }
+    std::fs::write(&marker, format!("{LAYOUT}\n"))
+        .with_context(|| format!("Cannot write {}", marker.display()))
 }
 
 #[async_trait]
 impl StorageEngine for FileSystemStorage {
     async fn create_bucket(&self, name: &str) -> Result<()> {
-        validate_bucket_name(name)?;
-        let bucket_path = self.root.join(name);
-        tokio::fs::create_dir_all(bucket_path).await?;
+        tokio::fs::create_dir_all(self.bucket_dir(name)?).await?;
         Ok(())
     }
 
     async fn delete_bucket(&self, name: &str) -> Result<()> {
-        validate_bucket_name(name)?;
-        let bucket_path = self.root.join(name);
+        let bucket_path = self.bucket_dir(name)?;
         if bucket_path.exists() {
             tokio::fs::remove_dir_all(bucket_path).await?;
         }
@@ -337,12 +367,7 @@ impl StorageEngine for FileSystemStorage {
     }
 
     async fn commit(&self, staged: StagedObject, bucket: &str, key: &str) -> Result<()> {
-        let file_path = self.get_path(bucket, key)?;
-        if let Some(parent) = file_path.parent() {
-            tokio::fs::create_dir_all(parent).await?;
-        }
-        tokio::fs::rename(&staged.path, &file_path).await?;
-        Ok(())
+        self.place(&staged.path, bucket, key).await
     }
 
     async fn get(&self, bucket: &str, key: &str) -> Result<Body> {
@@ -464,7 +489,6 @@ impl StorageEngine for FileSystemStorage {
         part_numbers: Vec<u32>,
         wanted: &[Wanted],
     ) -> Result<(u64, Checksums)> {
-        let file_path = self.get_path(bucket, key)?;
         let upload_path = self.upload_dir(upload_id)?;
 
         // Sort part numbers to ensure they are merged in the correct order
@@ -495,10 +519,7 @@ impl StorageEngine for FileSystemStorage {
             file.flush().await?;
             let checksums = digests.finish()?;
 
-            if let Some(parent) = file_path.parent() {
-                tokio::fs::create_dir_all(parent).await?;
-            }
-            tokio::fs::rename(&tmp_path, &file_path).await?;
+            self.place(&tmp_path, bucket, key).await?;
             Ok((total_size, checksums))
         }
         .await;
@@ -517,11 +538,6 @@ impl StorageEngine for FileSystemStorage {
         wanted: &[Wanted],
     ) -> Result<Checksums> {
         let src_path = self.get_path(src_bucket, src_key)?;
-        let dst_path = self.get_path(dst_bucket, dst_key)?;
-
-        if let Some(parent) = dst_path.parent() {
-            tokio::fs::create_dir_all(parent).await?;
-        }
 
         // Copy to a temporary file and rename it into place. fs::copy truncates
         // the destination before it reads the source, so copying an object onto
@@ -543,7 +559,7 @@ impl StorageEngine for FileSystemStorage {
                 }
             }
             let checksums = digests.finish()?;
-            tokio::fs::rename(&tmp_path, &dst_path).await?;
+            self.place(&tmp_path, dst_bucket, dst_key).await?;
             Ok(checksums)
         }
         .await;
@@ -620,7 +636,7 @@ mod tests {
 
     fn make_storage() -> (FileSystemStorage, tempfile::TempDir) {
         let dir = tempfile::TempDir::new().unwrap();
-        let storage = FileSystemStorage::new(dir.path().to_str().unwrap());
+        let storage = FileSystemStorage::open(dir.path().to_str().unwrap()).unwrap();
         (storage, dir)
     }
 
@@ -778,16 +794,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_get_range_rejects_traversal_key() {
-        let (storage, _dir) = make_storage();
-        seeded(&storage, "0123456789").await;
-        assert!(storage
-            .get_range("bkt", "../../etc/passwd", 0, 1)
-            .await
-            .is_err());
-    }
-
-    #[tokio::test]
     async fn test_size_reports_byte_length() {
         let (storage, _dir) = make_storage();
         seeded(&storage, "0123456789").await;
@@ -795,49 +801,130 @@ mod tests {
         assert!(storage.size("bkt", "missing").await.is_err());
     }
 
-    // ── Path traversal ────────────────────────────────────────────────────────
+    // ── Keys and paths ────────────────────────────────────────────────────────
 
-    #[test]
-    fn test_key_with_parent_component_is_rejected() {
-        assert!(validate_object_key("../escaped.txt").is_err());
-        assert!(validate_object_key("a/../../escaped.txt").is_err());
-        assert!(validate_object_key("a/b/..").is_err());
-        assert!(validate_object_key("..").is_err());
+    /// All files below a directory, relative to it.
+    fn files(dir: &std::path::Path) -> Vec<String> {
+        let mut found = Vec::new();
+        let mut open = vec![dir.to_path_buf()];
+        while let Some(next) = open.pop() {
+            for entry in std::fs::read_dir(next).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    open.push(path);
+                } else {
+                    let path = path.strip_prefix(dir).unwrap();
+                    found.push(path.to_str().unwrap().to_string());
+                }
+            }
+        }
+        found.sort();
+        found
+    }
+
+    #[tokio::test]
+    async fn any_key_is_stored_below_the_bucket() {
+        let outer = tempfile::TempDir::new().unwrap();
+        let root = outer.path().join("a/b");
+        let storage = FileSystemStorage::open(root.to_str().unwrap()).unwrap();
+        let long = "x".repeat(1024);
+        let keys = [
+            "a",
+            "a/",
+            "a/b",
+            "a//b",
+            "A",
+            "..",
+            ".",
+            "/",
+            "//",
+            "../../escaped",
+            "a/../b",
+            "/etc/passwd",
+            "/tmp/maxios3-should-not-exist",
+            "a\\b",
+            "$folder$",
+            "a/$folder$",
+            "ü",
+            "\n",
+            "-rf *",
+            &long,
+        ];
+        for key in keys {
+            let data = bytes::Bytes::from(format!("content of {key}"));
+            let put = storage.put_bytes("bkt", key, data, "UNSIGNED-PAYLOAD");
+            put.await.unwrap();
+        }
+        for key in keys {
+            let body = storage.get("bkt", key).await.unwrap();
+            assert_eq!(
+                read_body(body).await,
+                format!("content of {key}").as_bytes()
+            );
+        }
+        let found = files(outer.path());
+        assert_eq!(found.len(), keys.len() + 1, "{found:?}");
+        for file in &found {
+            let name = file.strip_prefix("a/b/objects/bkt/");
+            let hashed = name.is_some_and(|name| {
+                let hash = &name[6..];
+                hash.len() == 64 && name[..6] == format!("{}/{}/", &hash[..2], &hash[2..4])
+            });
+            assert!(hashed || file == "a/b/layout", "{file}");
+        }
+        for key in keys {
+            storage.delete("bkt", key).await.unwrap();
+            assert!(!storage.exists("bkt", key).await.unwrap());
+        }
+        assert_eq!(files(outer.path()), ["a/b/layout"]);
     }
 
     #[test]
-    fn test_absolute_key_is_rejected() {
-        // PathBuf::push with an absolute path discards everything before it,
-        // so this would otherwise resolve to /etc/passwd exactly.
-        assert!(validate_object_key("/etc/passwd").is_err());
-        assert!(validate_object_key("/").is_err());
+    fn the_place_of_an_object_does_not_change() {
+        // Changing it makes all stored objects unreachable and needs another
+        // LAYOUT.
+        let (storage, dir) = make_storage();
+        let path = storage.get_path("bkt", "hello").unwrap();
+        let expected = "objects/bkt/2c/f2/\
+            2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
+        assert_eq!(path, dir.path().join(expected));
+        assert_eq!(LAYOUT, "2");
     }
 
     #[test]
-    fn test_key_with_current_dir_component_is_rejected() {
-        assert!(validate_object_key("./x").is_err());
-        assert!(validate_object_key("a/./b").is_err());
+    fn keys_that_cannot_be_stored_are_refused() {
+        for key in ["", "a\0b", &"x".repeat(1025)] {
+            assert!(validate_object_key(key).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn the_name_of_a_bucket_means_nothing_else() {
+        let (storage, _dir) = make_storage();
+        let staged = storage.stage(Body::from("x"), "UNSIGNED-PAYLOAD").await;
+        for name in [".temp", "objects", "layout"] {
+            storage.create_bucket(name).await.unwrap();
+            storage.delete_bucket(name).await.unwrap();
+        }
+        storage.commit(staged.unwrap(), "bkt", "k").await.unwrap();
     }
 
     #[test]
-    fn test_key_with_backslash_is_rejected() {
-        assert!(validate_object_key("a\\..\\b").is_err());
-    }
+    fn another_layout_is_not_touched() {
+        let open = |dir: &tempfile::TempDir| FileSystemStorage::open(dir.path().to_str().unwrap());
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(dir.path().join(".temp")).unwrap();
+        std::fs::create_dir_all(dir.path().join("lost+found")).unwrap();
+        std::fs::write(dir.path().join("metadata.db"), "").unwrap();
+        assert!(open(&dir).is_ok());
+        assert!(open(&dir).is_ok(), "a second time");
+        std::fs::write(dir.path().join("layout"), "3").unwrap();
+        assert!(open(&dir).is_err());
 
-    #[test]
-    fn test_key_with_nul_is_rejected() {
-        assert!(validate_object_key("a\0b").is_err());
-    }
-
-    #[test]
-    fn test_ordinary_keys_are_accepted() {
-        // Dots are fine as long as they are not a whole path component.
-        assert!(validate_object_key("file.txt").is_ok());
-        assert!(validate_object_key("dir/sub/file.tar.gz").is_ok());
-        assert!(validate_object_key("..hidden").is_ok());
-        assert!(validate_object_key("a..b/c").is_ok());
-        assert!(validate_object_key("prefix/").is_ok());
-        assert!(validate_object_key("ümlaut übergreifend").is_ok());
+        let old = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(old.path().join("bucket")).unwrap();
+        assert!(open(&old).is_err());
+        assert_eq!(std::fs::read_dir(old.path()).unwrap().count(), 1);
     }
 
     #[test]
@@ -850,86 +937,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_put_bytes_cannot_escape_storage_root() {
-        let (storage, dir) = make_storage();
-        storage.create_bucket("bkt").await.unwrap();
-
-        let data = bytes::Bytes::from("PWNED");
-        let result = storage
-            .put_bytes("bkt", "../../escaped.txt", data, "UNSIGNED-PAYLOAD")
-            .await;
-
-        assert!(result.is_err(), "traversal key must be refused");
-        // Nothing may have been written outside the root, at any depth.
-        let parent = dir.path().parent().unwrap();
-        assert!(!parent.join("escaped.txt").exists());
-        assert!(!dir.path().join("escaped.txt").exists());
-    }
-
-    #[tokio::test]
-    async fn test_put_stream_cannot_escape_storage_root() {
-        let (storage, dir) = make_storage();
-        storage.create_bucket("bkt").await.unwrap();
-
-        let result = storage
-            .put(
-                "bkt",
-                "a/../../escaped.txt",
-                Body::from("PWNED"),
-                "UNSIGNED-PAYLOAD",
-            )
-            .await;
-
-        assert!(result.is_err(), "traversal key must be refused");
-        assert!(!dir.path().parent().unwrap().join("escaped.txt").exists());
-    }
-
-    #[tokio::test]
-    async fn test_absolute_key_cannot_replace_the_path() {
+    async fn a_bucket_cannot_lead_out_of_the_storage_root() {
         let (storage, _dir) = make_storage();
-        storage.create_bucket("bkt").await.unwrap();
-
-        let data = bytes::Bytes::from("PWNED");
-        assert!(storage
-            .put_bytes(
-                "bkt",
-                "/tmp/maxios3-should-not-exist",
-                data,
-                "UNSIGNED-PAYLOAD"
-            )
-            .await
-            .is_err());
-        assert!(!std::path::Path::new("/tmp/maxios3-should-not-exist").exists());
-    }
-
-    #[tokio::test]
-    async fn test_get_and_delete_reject_traversal_keys() {
-        let (storage, _dir) = make_storage();
-        storage.create_bucket("bkt").await.unwrap();
-
-        assert!(storage.get("bkt", "../../../etc/passwd").await.is_err());
-        assert!(storage.delete("bkt", "../../../etc/passwd").await.is_err());
-        assert!(storage.exists("bkt", "../../../etc/passwd").await.is_err());
-    }
-
-    #[tokio::test]
-    async fn test_copy_rejects_traversal_in_either_side() {
-        let (storage, _dir) = make_storage();
-        storage.create_bucket("bkt").await.unwrap();
         let data = bytes::Bytes::from("x");
-        storage
-            .put_bytes("bkt", "src.txt", data, "UNSIGNED-PAYLOAD")
-            .await
-            .unwrap();
-
-        assert!(storage
-            .copy("bkt", "src.txt", "bkt", "../out.txt", &[])
-            .await
-            .is_err());
-        assert!(storage
-            .copy("bkt", "../../etc/passwd", "bkt", "out.txt", &[])
-            .await
-            .is_err());
+        for bucket in ["..", "../x", "/tmp"] {
+            let put = storage.put_bytes(bucket, "k", data.clone(), "UNSIGNED-PAYLOAD");
+            assert!(put.await.is_err());
+            assert!(storage.get(bucket, "k").await.is_err());
+            assert!(storage.delete_bucket(bucket).await.is_err());
+        }
     }
 
     // ── FileSystemStorage ─────────────────────────────────────────────────────
@@ -1009,26 +1025,6 @@ mod tests {
 
         storage.delete("bkt", "gone.txt").await.unwrap();
         assert!(!storage.exists("bkt", "gone.txt").await.unwrap());
-    }
-
-    #[tokio::test]
-    async fn test_directory_marker_key_stored_as_folder_sentinel() {
-        let (storage, dir) = make_storage();
-        storage.create_bucket("bkt").await.unwrap();
-
-        let data = bytes::Bytes::from("");
-        storage
-            .put_bytes("bkt", "prefix/", data, "UNSIGNED-PAYLOAD")
-            .await
-            .unwrap();
-
-        // The file should be stored at bkt/prefix/$folder$, not as a directory.
-        let sentinel = dir.path().join("bkt").join("prefix").join("$folder$");
-        assert!(
-            sentinel.exists(),
-            "expected $folder$ sentinel file at {:?}",
-            sentinel
-        );
     }
 
     async fn read_object(storage: &FileSystemStorage, key: &str) -> Vec<u8> {

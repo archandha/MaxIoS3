@@ -42,9 +42,9 @@ Mint ships with the following test suites, each exercising the server through a 
 | `versioning` | S3 bucket versioning API |
 | `s3select` | S3 Select (SQL queries on objects) |
 
-### Current Results (as of 2026-12-29)
+### Current Results (as of 2027-01-02)
 
-A full run (`MINT_MODE=full`): 591 passed, 8 failed, 68 skipped. Only compare
+A full run (`MINT_MODE=full`): 618 passed, 7 failed, 77 skipped. Only compare
 runs of the same mode, `core` contains far fewer tests.
 
 | Suite | Passed | Failed | Skipped | Notes |
@@ -59,7 +59,7 @@ runs of the same mode, `core` contains far fewer tests.
 | `minio-go` | 123 | 3 | 27 | |
 | `minio-java` | 86 | 3 | 23 | |
 | `minio-js` | 247 | 0 | 0 | |
-| `minio-py` | 14 | 1 | 0 | |
+| `minio-py` | 41 | 0 | 9 | The skipped ones need bucket versioning |
 | `s3cmd` | 8 | 0 | 0 | |
 | `s3select` | 11 | 0 | 0 | Only the two tests of the CSV options count: the others print their failures as passed, and most of them need JSON input, which is not supported |
 | `versioning` | 0 | 0 | 18 | Bucket versioning is not implemented |
@@ -74,5 +74,4 @@ runs of the same mode, `core` contains far fewer tests.
 | `minio-java` `listenBucketNotification` | Signs repeated query parameters against the specification, see [s3-compatibility.md](s3-compatibility.md) |
 | `minio-java` `putObject` | Uses the storage class `INVALID`, which is refused with `InvalidArgument` |
 | `minio-java` `putObjectFanOut` | MinIO extension, not implemented |
-| `minio-py` `test_negative_put_object_with_path_segment` | Expects another error than `InvalidKey` for a key with a leading `/` |
 
