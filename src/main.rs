@@ -36,7 +36,7 @@ async fn main() -> anyhow::Result<()> {
 
     tracing::info!("Starting S3 server with config: {:?}", config);
 
-    let storage = Arc::new(FileSystemStorage::new(&config.storage_root));
+    let storage = Arc::new(FileSystemStorage::open(&config.storage_root)?);
 
     // Select metadata backend based on the DATABASE_URL scheme.
     // postgres:// or postgresql:// → PostgreSQL; anything else → SQLite.

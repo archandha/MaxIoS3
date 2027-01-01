@@ -80,7 +80,9 @@ and managed over HTTP without direct database access. See
 - Health endpoints: `GET /minio/health/live`, `GET /minio/health/ready`
 - Prometheus metrics stubs: `/minio/v2/metrics/{cluster,node,bucket,resource}`
 - Force-delete header: `x-minio-force-delete: true` on `DELETE /{bucket}` or `DELETE /{bucket}/{prefix}`
-  deletes all matching objects recursively, or none if the bucket policy protects one of them
+  deletes all matching objects recursively, or none if the bucket policy protects one of them. A slash in
+  front of the prefix is ignored, unless there are only objects whose keys start with it. If there are both,
+  nothing is deleted
 - Snowball auto-extract: `x-amz-meta-snowball-auto-extract: true` on `PUT` unpacks a tar archive (plain, gzip or Snappy) into individual objects
 
 ### Metadata backends
@@ -216,32 +218,6 @@ observable in production.
 Per-request structured logs that record who accessed what, suitable for
 compliance use cases.
 
-### Decouple the on-disk layout from S3 key names
-
-Objects are currently stored as files whose path mirrors the S3 key. That is
-pleasant to debug but ties the storage layout to a namespace it does not fit:
-
-- S3 keys are flat strings and may contain `.`, `..` or a leading `/`, none of
-  which can be a filesystem path component. maxios3 therefore rejects such keys
-  with `InvalidKey` — a deliberate, documented deviation from S3 (see
-  "Known limitations" below).
-- A key may be 1024 bytes with no separator, while a single path component is
-  capped at 255 bytes by the filesystem.
-- Case-insensitive filesystems alias `Foo` and `foo` onto one object.
-- A flat prefix with many objects produces a directory with a correspondingly
-  huge entry list, which degrades lookups on ext4 and XFS.
-
-The intended fix is to address blobs by a hash of the key rather than by the key
-itself, with the hash fanned out over nested directories (`ab/cd/abcdef…`) so no
-single directory grows without bound — the approach Ceph took for its object
-store. The metadata database already holds the authoritative key, so it can also
-carry the key-to-hash mapping, which keeps the store debuggable: an operator can
-still answer "which object is this file?" with a query.
-
-This removes every restriction above at once and makes the key namespace fully
-S3-faithful. It is a storage-format change and needs a migration path for
-existing data, so it is its own piece of work rather than a patch.
-
 ### Replace chrono
 
 RUSTSEC-2026-0543 marks `chrono` as unmaintained. It is an informational
@@ -259,16 +235,12 @@ turns into an actual advisory.
 
 ### Object keys are restricted
 
-Keys that cannot be mapped safely onto a filesystem path are rejected with
-HTTP 400 `InvalidKey`:
+Keys are opaque strings as in S3, up to 1024 bytes. Only a NUL byte is refused
+with HTTP 400 `InvalidKey`, because PostgreSQL cannot store it.
 
-- a `.` or `..` path component
-- a leading `/` (an absolute path)
-- a backslash or a NUL byte
-
-Real S3 treats keys as opaque strings and accepts all of these. In practice no
-common client produces them. The restriction disappears once the storage layout
-is hash-based, as described above.
+Keys with a `.` or `..` component or with several slashes in a row work, but many
+HTTP clients and proxies rewrite such paths before they send them. The signature
+does not match then.
 
 ### Bucket ownership is coarse
 
