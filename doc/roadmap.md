@@ -206,20 +206,37 @@ good for comparing, not as a promise. In the order of benefit:
 
 | Step | Before | With the change |
 | ---- | ------ | --------------- |
-| SQLite in WAL mode with `synchronous=NORMAL`: small uploads, 8 connections | 80/s, and some fail with 500 `database is locked` | 2500/s, no failures |
-| WAL mode alone, every commit still reaches the disk | 80/s | 225/s |
+| SQLite in WAL mode: small uploads, 8 connections | 80/s, and some fail with 500 `database is locked` | see below |
 | `TCP_NODELAY`: small downloads, per request | 42 ms | 1.5 ms (8 connections) |
 | Read files in pieces of 256 KiB instead of 4 KiB: large downloads | 0.21 GB/s | 3.0 GB/s |
 | No SHA-256 for uploads that do not send one: large uploads | 0.12 GB/s | 0.47 GB/s |
 | SHA-256 from `aws-lc-rs` for those that do | 0.12 GB/s | 0.20 GB/s |
 
-- With `synchronous=NORMAL`, a power failure can undo the last uploads that were
-  already confirmed. The files of the objects are not synced to disk today either,
-  so this does not make matters worse, but it should be a deliberate decision.
 - **Listing** loads all objects of the bucket for every page: 0.2 s with 20,000
   objects, whether 10 or 1000 are asked for. The database should return the page.
 - A small request costs the server about 1 ms of processor time. Where it goes has
   not been examined.
+
+#### Uploads that survive a power failure
+
+An upload is confirmed before its file is synced to disk. After a power failure,
+the database can know an object whose file is empty or missing. A crash of the
+server alone does no harm. Small uploads per second with SQLite in WAL mode:
+
+| What is on disk when the upload is confirmed | 1 connection | 8 | 32 |
+| -------------------------------------------- | -----------: | -: | -: |
+| Nothing for certain (`synchronous=NORMAL`) | 900 | 2500 | 2800 |
+| The entry in the database, not the file | 200 | 210 | 235 |
+| The file and its directory, not the entry | 117 | 475 | 1350 |
+| Both | 82 | 130 | 200, some fail with `database is locked` |
+
+For large uploads, the difference is within the variation of the measurement.
+
+S3 promises that a confirmed object is stored, so both should be on disk by
+default. Syncing files works in parallel, but SQLite syncs every entry on its
+own, and the connections block each other. A single writer that commits the
+entries of all waiting uploads together should get close to the third row and
+remove the lock errors. That is not measured yet, and neither is PostgreSQL.
 
 #### Directory layout
 
